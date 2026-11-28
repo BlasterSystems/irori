@@ -1,7 +1,7 @@
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import { JobDispatchError } from "./jobs-service.js";
-import { deriveTopology, expectedPeersOf, fabricHostsFor, nodeForFabricIp, pushTransportFor, type HardwareSnapshot, type LinkProbe, type NetworkEntry, type SetupInfo, type Topology } from "@irori/core";
+import { deriveTopology, directFabricHostsFor, expectedPeersOf, fabricHostsFor, nodeForFabricIp, pushTransportFor, type HardwareSnapshot, type LinkProbe, type NetworkEntry, type SetupInfo, type Topology } from "@irori/core";
 
 /**
  * IRI-162 (ADR-0021): the hub's view of the RoCE fabric. The topology is
@@ -141,6 +141,9 @@ export async function rewritePushHosts(
   deps: { listNodes: () => Promise<NetworkNodeRecord[]>; network: Pick<NetworkService, "topology"> | null },
   sourceId: string,
   params: Record<string, unknown>,
+  /** IRI-181: chooses the data transport; consulted only when every dialled
+   *  address is on a direct link (ADR-0025: never on a switched subnet). */
+  decideTransport?: (params: Record<string, unknown>) => Promise<Record<string, unknown>>,
 ): Promise<Record<string, unknown>> {
   const raw = Array.isArray(params.hosts) ? params.hosts : [];
   const hosts = raw.filter((h): h is string => typeof h === "string" && h.length > 0);
@@ -155,6 +158,7 @@ export async function rewritePushHosts(
   }
   const nameOf = (id: string): string => nodes.find((n) => n.id === id)?.name ?? id;
   const out: string[] = [];
+  let allDirect = true;
   for (const target of hosts) {
     const at = target.indexOf("@");
     const user = at >= 0 ? target.slice(0, at) : null;
@@ -170,16 +174,22 @@ export async function rewritePushHosts(
         `push refused: ${nameOf(sourceId)} has no up fabric link to ${nameOf(destId)}. A push never uses the LAN (ADR-0024) — push from a node cabled to ${nameOf(destId)}.`,
       );
     }
-    for (const ip of ips.includes(host) ? [host] : ips) {
+    const dialled = ips.includes(host) ? [host] : ips;
+    const direct = directFabricHostsFor(topology, sourceId, destId);
+    if (!dialled.every((ip) => direct.includes(ip))) allDirect = false;
+    for (const ip of dialled) {
       const addr = user === null ? ip : `${user}@${ip}`;
       if (!out.includes(addr)) out.push(addr);
     }
   }
-  // Legacy markers from the removed LAN retry must not reach the agent.
-  const { _lanHosts: _l, _fabricFallback: _f, ...rest } = params;
+  // Legacy markers from the removed LAN retry must not reach the agent, and
+  // the data transport is never the caller's choice.
+  const { _lanHosts: _l, _fabricFallback: _f, transport: _t, ...rest } = params;
   void _l;
   void _f;
-  return { ...rest, hosts: out };
+  void _t;
+  const routed = { ...rest, hosts: out };
+  return decideTransport !== undefined && allDirect ? decideTransport(routed) : routed;
 }
 
 const SSH_USER_RE = /^[a-z_][a-z0-9_.-]{0,31}$/i;
@@ -190,7 +200,8 @@ const NO_TOPOLOGY = "the fabric topology is unavailable, and a push never uses t
  * at the one dispatch point — never the caller, whose `transport` param is
  * dropped. `rsyncd` (a one-shot, unencrypted rsync daemon on the fabric) is
  * used only when the owner switched it on AND the source's reported modelctl
- * supports it. Any doubt — a setting or version that cannot be read — is ssh.
+ * supports it AND (decided by rewritePushHosts) the push runs on a direct
+ * link. Any doubt — a setting or version that cannot be read — is ssh.
  */
 export async function applyPushTransport(
   deps: { setting: () => Promise<"ssh" | "rsyncd">; sourceVersion: () => Promise<string | null> },

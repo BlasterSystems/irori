@@ -16,6 +16,8 @@ A push stream is one `rsync` over one `ssh` connection (ADR-0004, ADR-0014). The
 
 ADR-0024 already guarantees that a push only travels on fabric addresses between two cabled Sparks.
 
+This record changes the data path that ADR-0014 describes (one rsync over one ssh per stream) for pushes that opt in. ADR-0014's preflight, repair and key handling are untouched, and the ssh path stays the default.
+
 Measurements and their limits are in `tasks/research-push-source-nearest-and-remediation-display.md` ("Spike results"). Two things were **not** measured, because the implementing session had no shell on the nodes: per-core CPU during a push, and the NVMe write ceiling. This record is Proposed until the owner has those numbers or accepts the decision without them.
 
 ## Decision drivers
@@ -53,9 +55,9 @@ Rejected: a standing listener with standing credentials, for a transfer that hap
    - accepts connections only from the address the source routes to it from (`hosts allow`, everything else denied);
    - serves one module, write-only, not listable, rooted at this transfer's staging directory, which must be a modelctl staging directory inside the cache;
    - requires a random per-transfer secret, sent on the ssh channel's stdin and never on a command line.
-4. **Integrity is unchanged.** `receive-cache` verifies every file against its retained Hugging Face ETag before anything is published, exactly as for an ssh push.
-5. **Not encrypted.** Model data crosses the fabric in clear. That is accepted for point-to-point fabric cables between Sparks the owner controls. It is **not** decided for a switched fabric shared with other hosts: there the owner should leave the setting off.
-6. **Opt-in, hub-decided.** A new network setting `pushTransport` (`ssh` by default, `rsyncd` to enable) is the switch. The hub alone sets the job's `transport` at dispatch, drops any value a caller sent, and uses `rsyncd` only when the setting is on and the source's reported modelctl is 0.26.0 or newer. A destination on an older modelctl is pushed to over ssh by modelctl itself.
+4. **What is published is verified against values the clear path could not alter.** Only the repository files travel through the daemon. The object metadata (`.modelctl.json`) and the retained Hugging Face ETags follow over ssh, after the listener is closed. `receive-cache` then verifies every file against those ETags before anything is published, as for an ssh push.
+5. **Not encrypted, and only on a direct cable.** Model data crosses the fabric in clear. That is accepted for point-to-point fabric cables between Sparks the owner controls. The hub enforces it: the transport is considered only when every address the push dials is on a direct link. A push that ADR-0024 allows over a switched fabric subnet always stays on ssh, whatever the setting says.
+6. **Opt-in, hub-decided.** A new network setting `pushTransport` (`ssh` by default, `rsyncd` to enable) is the switch. The hub alone sets the job's `transport` at dispatch, drops any value a caller sent, and uses `rsyncd` only when the setting is on, the push runs on a direct link, and the source's reported modelctl is 0.26.0 or newer. modelctl itself falls back to ssh for a destination on an older modelctl and when the listener cannot be opened.
 7. **Streams are balanced by size** on both transports, so they finish together.
 
 ## Consequences
@@ -75,14 +77,17 @@ Rejected: a standing listener with standing credentials, for a transfer that hap
 ### Risks and mitigations
 
 - *Another host on the fabric subnet connects to the listener.* It must be the allowed address and know a 48-byte random secret that only travelled over ssh. On a point-to-point cable there is no other host.
-- *The listener outlives the push.* It is tied to the ssh session's stdin, to signals, to its parent's death and to a timeout; all four are tested in modelctl, including against a real daemon.
-- *A writer escapes the staging directory.* The module path is validated to be a staging directory of the cache, symlinks are munged, and the module is write-only. Whatever lands there is validated before publication.
+- *The listener outlives the push.* It is tied to the ssh session's stdin, to signals, to its parent's death and to a timeout. Each is tested in modelctl against the real command and a real daemon (stdin close, SIGTERM, SIGHUP, timeout, parent killed). Two gaps remain: when `receive-listen` is killed with SIGKILL its daemon stops but its private directory with the spent secret stays in the temp directory, and a connection already in flight is not cut. A half-dead ssh session that never closes stdin is ended by the timeout, 6 hours by default.
+- *A local user on the destination holds the port range, or a firewall blocks it.* With no free port, modelctl falls back to ssh. A firewall between two cabled Sparks that drops ports 18730 to 18793 makes the push fail; the range is documented next to the setting.
+- *The destination's cache user is root* (ADR-0011, unset = root). The daemon is told to keep root; without that rsync would drop to `nobody` and could not write the cache.
+- *A writer escapes the staging directory.* The module path is validated to be a `<commit>-<selection>` staging directory of the cache, symlinks are munged, and the module is write-only. A modelctl test drives a hostile client against a real daemon (backup, temp and partial directories outside the module, `..` in the destination, a symlink out and a write through it) and finds nothing written outside. Whatever lands inside is validated before publication.
 - *rsync daemon authentication is a challenge-response over a clear channel.* The secret is single-use and random; it authenticates a writer to a directory whose content is verified afterwards. It is not relied on for confidentiality.
 - *The disks, not the link, become the limit.* Expected. The spike's open measurement decides whether more work is worthwhile.
 
 ## Implementation and validation
 
-- modelctl (`BlasterSystems/modelctl`, branch `feat/push-rsyncd-transport`): `receive-listen`, `push --transport rsyncd`, size-balanced streams, `transports` in the probe payload. Tests run a real rsync daemon on loopback: wrong secret, a peer that is not allowed, read-back, a second module, stdin close, timeout, and a full push through the real receive CLI.
+- modelctl (`BlasterSystems/modelctl`, branch `feat/push-rsyncd-transport`): `receive-listen`, `push --transport rsyncd`, size-balanced streams, `transports` in the probe payload. Tests run a real rsync daemon on loopback: wrong secret, a peer that is not allowed, read-back, a second module, two addresses at once, a hostile writer, every way the listener can end, the ssh fallback, and a full push through the real receive CLI. They ran on rsync 3.5.0 as an unprivileged user; root and the fleet's rsync version are not covered.
+- The gate constant `MODELCTL_PUSH_RSYNCD` is `0.26.0` on the assumption that the modelctl branch is released under that number. The agent reports only `major.minor.patch`, so a pre-release build of 0.26.0 would pass the gate.
 - irori: `pushTransport` in the network settings, `pushTransportFor` and `MODELCTL_PUSH_RSYNCD` in `packages/core`, `applyPushTransport` at the push dispatch point, `--transport rsyncd` in the agent's push command.
 - To validate before acceptance, on the fleet: release modelctl 0.26.0, raise the pin, set `pushTransport` to `rsyncd`, push the reference model between two cabled Sparks with 8 streams, and record link rate, per-core CPU and disk write rate next to the ssh baseline.
 

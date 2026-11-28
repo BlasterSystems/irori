@@ -44,6 +44,7 @@ This branch carries the Irori stories, one commit per ticket.
 ### IR-297 / IRI-181: an opt-in fast data path (ADR-0025, Proposed)
 
 - With the network setting `pushTransport` set to `rsyncd`, a push keeps its control on ssh and sends the model data to a short-lived rsync daemon on the destination's fabric addresses.
+- It is used only on a direct cable between two Sparks, never on a switched fabric, and the information used to verify the files stays on ssh.
 - The data is **not encrypted** on that path, so it ships switched off. It also needs modelctl 0.26.0 on the source, which is not released yet.
 - The job sheet says when a push ran that way.
 - The modelctl side is on the branch `feat/push-rsyncd-transport` of the modelctl repository.
@@ -86,11 +87,12 @@ This branch carries the Irori stories, one commit per ticket.
 
 ## Verification
 
-- `IRORI_TEST_DATABASE_URL=… pnpm test`: core 162, proxy 24, db 16, web 624, agent 413, server 575 passed (2026-11-28, Docker Postgres 17).
+- `IRORI_TEST_DATABASE_URL=… pnpm test`: core 163, proxy 24, db 16, web 624, agent 414, server 579 passed (2026-11-28, Docker Postgres 17).
 - `pnpm build`: passed.
 
 ## Changelog
 
+- 2026-11-28: Review fixes (IR-297): direct links only, corrected ADR-0025 claims, port range documented.
 - 2026-11-28: IR-297 / IRI-181: opt-in `rsyncd` data transport (setting, version gate, hub decision, agent flag).
 - 2026-11-28: IR-296 / IRI-180: spike results and ADR-0025 (Proposed).
 - 2026-11-28: Review fixes (IR-293, IR-294): idle holder first, breadth-first waves that prefer real holders, dependent pushes skipped, cancel during a repair, real give-up reasons, re-run wording, destination user check.

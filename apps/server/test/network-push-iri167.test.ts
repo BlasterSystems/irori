@@ -150,20 +150,38 @@ describe("push remediation over the fabric", () => {
 /** IRI-181 (ADR-0025): the data transport is the hub's decision, off by default. */
 describe("push data transport", () => {
   const params = { name: "m", hosts: ["op@10.100.112.1"], jobs: 8 };
-  const deps = (setting: "ssh" | "rsyncd", version: string | null) => ({ setting: async () => setting, sourceVersion: async () => version });
+  const gate = (setting: "ssh" | "rsyncd", version: string | null) => ({ setting: async () => setting, sourceVersion: async () => version });
 
   it("uses rsyncd only when switched on and the source modelctl supports it", async () => {
-    expect(await applyPushTransport(deps("rsyncd", "0.26.0"), params)).toEqual({ ...params, transport: "rsyncd" });
-    expect(await applyPushTransport(deps("rsyncd", "1.2.0"), params)).toEqual({ ...params, transport: "rsyncd" });
-    for (const version of ["0.25.1", null, "garbage", "0.26"]) expect(await applyPushTransport(deps("rsyncd", version), params)).toEqual(params);
-    expect(await applyPushTransport(deps("ssh", "0.26.0"), params)).toEqual(params);
+    expect(await applyPushTransport(gate("rsyncd", "0.26.0"), params)).toEqual({ ...params, transport: "rsyncd" });
+    expect(await applyPushTransport(gate("rsyncd", "1.2.0"), params)).toEqual({ ...params, transport: "rsyncd" });
+    for (const version of ["0.25.1", null, "garbage", "0.26"]) expect(await applyPushTransport(gate("rsyncd", version), params)).toEqual(params);
+    expect(await applyPushTransport(gate("ssh", "0.26.0"), params)).toEqual(params);
   });
 
   it("never lets the caller choose the transport", async () => {
     const asked = { ...params, transport: "rsyncd" };
-    expect(await applyPushTransport(deps("ssh", "0.26.0"), asked)).toEqual(params);
-    expect(await applyPushTransport(deps("rsyncd", "0.25.1"), asked)).toEqual(params);
-    expect(await applyPushTransport(deps("rsyncd", "0.26.0"), { ...params, transport: "anything" })).toEqual({ ...params, transport: "rsyncd" });
+    expect(await applyPushTransport(gate("ssh", "0.26.0"), asked)).toEqual(params);
+    expect(await applyPushTransport(gate("rsyncd", "0.25.1"), asked)).toEqual(params);
+    expect(await applyPushTransport(gate("rsyncd", "0.26.0"), { ...params, transport: "anything" })).toEqual({ ...params, transport: "rsyncd" });
+  });
+
+  it("is consulted only for a push on a direct link, and a caller's value never survives", async () => {
+    const decide = async (p: Record<string, unknown>) => ({ ...p, transport: "rsyncd" });
+    // Ring fixture: DGX-1 and DGX-2 share a cable.
+    const direct = await rewritePushHosts(deps, id("DGX-1"), { name: "m", hosts: [`op@${host("DGX-2")}`], transport: "ssh" }, decide);
+    expect(direct).toEqual({ name: "m", hosts: ["op@10.100.112.1", "op@10.100.113.1"], transport: "rsyncd" });
+    // Without a decider, or for a caller that asked, there is no transport.
+    expect(await rewritePushHosts(deps, id("DGX-1"), { name: "m", hosts: [host("DGX-2")], transport: "rsyncd" })).toEqual({ name: "m", hosts: ["10.100.112.1", "10.100.113.1"] });
+    // A switched subnet is a fabric path for ADR-0024 but not a private cable.
+    const sw = { id: "sw", subnet: "10.9.0.0/24", members: [
+      { nodeId: id("DGX-1"), iface: "p9", ip: "10.9.0.1", mac: null, mtu: null, speedMbps: null, operState: "up", rdma: null },
+      { nodeId: id("DGX-3"), iface: "p9", ip: "10.9.0.3", mac: null, mtu: null, speedMbps: null, operState: "up", rdma: null },
+    ] };
+    const switched = { listNodes: async () => fixture.nodes, network: { topology: async () => ({ ...topology, switches: [sw], generatedAt: "x" }) } };
+    const called = vi.fn(decide);
+    expect(await rewritePushHosts(switched, id("DGX-1"), { name: "m", hosts: [host("DGX-3")], transport: "rsyncd" }, called)).toEqual({ name: "m", hosts: ["10.9.0.3"] });
+    expect(called).not.toHaveBeenCalled();
   });
 
   it("falls back to ssh when the setting or the version cannot be read", async () => {

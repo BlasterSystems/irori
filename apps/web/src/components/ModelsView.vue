@@ -902,7 +902,8 @@ const jobContext = computed(() => {
     const streams = jobStreams(j.kind, j.params);
     parts.push(`${streams} ${streams === 1 ? "stream" : "streams"}`);
     // IRI-181: say so when the data travels outside ssh.
-    if (j.params["transport"] === "rsyncd") parts.push("data off ssh (not encrypted)");
+    // The hub asked for it; an older agent or destination still uses ssh.
+    if (j.params["transport"] === "rsyncd") parts.push("rsyncd data path requested (not encrypted)");
   }
   return parts.length > 0 ? parts.join(" · ") : null;
 });

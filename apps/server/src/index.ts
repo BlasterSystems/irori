@@ -412,14 +412,15 @@ async function boot(): Promise<void> {
     // IRI-028: a job starts from many places (download queue, setups, web
     // pages) — the Activity drawer must learn about all of them.
     sse.send({ type: "job", serverTimeMs: Date.now(), nodeId: e.nodeId, jobId: e.jobId, kind: e.kind, status: "running", params: e.params, exitCode: null, durationMs: null });
-  }, () => (state.modelctlPin === null ? Promise.resolve(null) : state.modelctlPin.get()), (e) => pushRemediation?.(e), async (sourceId, params) => {
-    const rewritten = await rewritePushHosts({ listNodes: () => store.list(), network: state.network }, sourceId, params);
-    return applyPushTransport(
-      {
-        setting: async () => (state.networkSettings === null ? "ssh" : (await state.networkSettings.get()).pushTransport),
-        sourceVersion: async () => jobsService.syncModelctlVersion(sourceId, (await store.get(sourceId))?.cacheUser ?? null),
-      },
-      rewritten,
+  }, () => (state.modelctlPin === null ? Promise.resolve(null) : state.modelctlPin.get()), (e) => pushRemediation?.(e), (sourceId, params) => {
+    return rewritePushHosts({ listNodes: () => store.list(), network: state.network }, sourceId, params, (routed) =>
+      applyPushTransport(
+        {
+          setting: async () => (state.networkSettings === null ? "ssh" : (await state.networkSettings.get()).pushTransport),
+          sourceVersion: async () => jobsService.syncModelctlVersion(sourceId, (await store.get(sourceId))?.cacheUser ?? null),
+        },
+        routed,
+      ),
     );
   });
 

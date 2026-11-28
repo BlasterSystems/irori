@@ -910,14 +910,19 @@ RoCE fabric between Sparks only; the NAS and the management LAN never appear.
   cancelled during the repair stops the re-run.
 - **Push data transport (IRI-181, ADR-0025 Proposed).** With the network
   setting `pushTransport: "rsyncd"`, the hub adds `transport: "rsyncd"` to a
-  push job whose source reports modelctl 0.26.0 or newer for the user the
-  push runs as. The agent then runs `modelctl push --transport rsyncd`:
+  push job that runs on a direct fabric link (never a switched subnet) and
+  whose source reports modelctl 0.26.0 or newer for the user the push runs
+  as. The agent then runs `modelctl push --transport rsyncd`:
   control stays on ssh, the bulk data goes to a one-shot rsync daemon on the
-  destination's fabric addresses and is not encrypted. The hub drops any
-  `transport` a caller sends; with the setting at `ssh` (the default), an
-  unknown or older source version, or an unreadable setting, the push runs
-  entirely over ssh. A destination on an older modelctl is pushed to over
-  ssh by modelctl.
+  destination's fabric addresses (TCP 18730–18793, open only during the
+  push) and is not encrypted; the metadata used to verify the files stays
+  on ssh. The hub drops any `transport` a caller sends; with the setting at
+  `ssh` (the default), an unknown or older source version, or an unreadable
+  setting, the push runs entirely over ssh. modelctl falls back to ssh for
+  a destination on an older modelctl or when the listener cannot be opened.
+  A firewall that blocks the port range makes such a push fail. The job's
+  `transport` param records what the hub asked for, not what was used: the
+  job output says "over rsyncd (not encrypted)" when it was.
 - **Push streams (IRI-179).** A push job's `jobs` param is the number of
   parallel rsync streams of that one transfer (modelctl `--jobs`). The hub
   validates it at dispatch for every entry point: a whole number from 1 to

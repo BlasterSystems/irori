@@ -510,13 +510,7 @@ export function expectedPeersOf(topology: Pick<Topology, "links">, nodeId: strin
  */
 export function fabricHostsFor(topology: Pick<Topology, "links"> & Partial<Pick<Topology, "switches">>, sourceId: string, destId: string): string[] {
   if (sourceId === destId) return [];
-  const out: string[] = [];
-  const link = topology.links.find((l) => (l.a === sourceId && l.b === destId) || (l.a === destId && l.b === sourceId));
-  for (const lane of link?.lanes ?? []) {
-    if (!lane.up) continue;
-    const dest = lane.a.nodeId === destId ? lane.a : lane.b;
-    if (dest.ip !== null && IPV4_RE.test(dest.ip) && !out.includes(dest.ip)) out.push(dest.ip);
-  }
+  const out = directFabricHostsFor(topology, sourceId, destId);
   const portUp = (ep: TopologyEndpoint): boolean => ep.operState === "up";
   for (const sw of topology.switches ?? []) {
     if (!sw.members.some((m) => m.nodeId === sourceId && portUp(m))) continue;
@@ -524,6 +518,23 @@ export function fabricHostsFor(topology: Pick<Topology, "links"> & Partial<Pick<
       if (m.nodeId !== destId || !portUp(m)) continue;
       if (m.ip !== null && IPV4_RE.test(m.ip) && !out.includes(m.ip)) out.push(m.ip);
     }
+  }
+  return out;
+}
+
+/**
+ * IRI-181 (ADR-0025): the destination's addresses on the up lanes of a
+ * DIRECT link only — a cable with no other host on it. The unencrypted push
+ * data path is used on these and never on a switched subnet.
+ */
+export function directFabricHostsFor(topology: Pick<Topology, "links">, sourceId: string, destId: string): string[] {
+  if (sourceId === destId) return [];
+  const out: string[] = [];
+  const link = topology.links.find((l) => (l.a === sourceId && l.b === destId) || (l.a === destId && l.b === sourceId));
+  for (const lane of link?.lanes ?? []) {
+    if (!lane.up) continue;
+    const dest = lane.a.nodeId === destId ? lane.a : lane.b;
+    if (dest.ip !== null && IPV4_RE.test(dest.ip) && !out.includes(dest.ip)) out.push(dest.ip);
   }
   return out;
 }

@@ -51,6 +51,7 @@ so its throughput is no longer capped by ssh.
 
 - The hub alone chooses the transport at the push dispatch point and drops any value a caller sent. Any doubt (setting unreadable, version unknown) means ssh.
 - The listener's lifetime is the ssh session that started it.
+- The transport is considered only on a direct link, and the metadata that verifies the files always travels over ssh.
 
 ### Test approach
 
@@ -91,6 +92,6 @@ See the pull requests (irori #162, modelctl).
 ## Completion summary
 
 - **Technical decisions:** rsync daemon over a new protocol; opt-in; version-gated on the source only, because modelctl falls back for an older destination.
-- **Known limitations:** Not measured on the fleet. `MODELCTL_PUSH_RSYNCD` is set to 0.26.0 on the assumption that the modelctl branch is released under that number. The ticket stays In Progress.
+- **Known limitations:** Not measured on the fleet, and not run as root or on the fleet's rsync version. After a SIGKILL of the remote listener its spent secret file stays in the temp directory. A pre-release 0.26.0 build would pass the version gate. `MODELCTL_PUSH_RSYNCD` is set to 0.26.0 on the assumption that the modelctl branch is released under that number. The ticket stays In Progress.
 - **Deployment notes:** Port range 18730-18793 on the fabric addresses must be reachable between cabled Sparks (no firewall rule is added).
 - **Follow-ups:** Fleet measurement; accept or reject ADR-0025.
