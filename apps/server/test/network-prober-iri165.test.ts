@@ -135,10 +135,10 @@ describe("network settings routes", () => {
     const svc = fakeSettings();
     const changed = vi.fn();
     const app = createApp(deps(svc, changed));
-    expect((await request(app).get("/api/v1/settings/network")).body).toEqual({ testsEnabled: true, liveEnabled: true, probeIntervalS: 10 });
+    expect((await request(app).get("/api/v1/settings/network")).body).toEqual({ testsEnabled: true, liveEnabled: true, probeIntervalS: 10, pushTransport: "ssh" });
     const put = await request(app).put("/api/v1/settings/network").send({ probeIntervalS: 0, testsEnabled: false });
     expect(put.status).toBe(200);
-    expect(put.body).toEqual({ testsEnabled: false, liveEnabled: true, probeIntervalS: 0 });
+    expect(put.body).toEqual({ testsEnabled: false, liveEnabled: true, probeIntervalS: 0, pushTransport: "ssh" });
     expect(changed).toHaveBeenCalledTimes(1);
   });
 

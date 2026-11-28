@@ -156,6 +156,12 @@ export interface PlacementInput {
   }>;
   target: PlacementNode;
   reserveBytes: number;
+  /**
+   * IRI-177 (ADR-0024): why no listed holder can push — set by callers that
+   * dropped holders without an up fabric path to the target. Replaces the
+   * generic "no node holds it" reason.
+   */
+  noSourceReason?: string;
 }
 
 export type PlacementResult =
@@ -170,7 +176,9 @@ export type PlacementResult =
  *
  * "present" = the node already holds the model (or IS the store); "push" =
  * some node holding the model locally must ssh it over — preferred whenever a
- * reachable holder exists, because the CX7 fabric beats the SMB store hop;
+ * reachable holder exists, because the CX7 fabric beats the SMB store hop.
+ * The planner trusts `availableOn`: callers list only holders with an up
+ * fabric path to the target (IRI-177, ADR-0024 — a push never uses the LAN);
  * "sync" = fallback: the node mounts the store and the model is on it but no
  * reachable holder exists (plain rsync from the store).
  */
@@ -210,7 +218,7 @@ export function planPlacement(input: PlacementInput): PlacementResult {
   if (input.target.hasNasRoot && onNas && !linkHidden) return { action: "sync", bytes: needs };
 
   if (viaNodeIds.length === 0) {
-    return cannotServe(linkHidden ? STORE_LINK_HIDDEN_REASON : "model is on the NAS but no node holds it locally to push from");
+    return cannotServe(linkHidden ? STORE_LINK_HIDDEN_REASON : (input.noSourceReason ?? "model is on the NAS but no node holds it locally to push from"));
   }
   return { action: "push", bytes: needs, viaNodeIds };
 }

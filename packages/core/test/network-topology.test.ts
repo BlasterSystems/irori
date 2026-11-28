@@ -4,10 +4,14 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   deriveTopology,
+  fabricHostsFor,
+  fabricNeighboursOf,
   hardwareSnapshotSchema,
   ipv4InSubnet,
   linkRates,
   parseIpv4Cidr,
+  pushHoldersFor,
+  rankPushSources,
   type NetworkEntry,
   type TopologyInput,
 } from "../src/index.js";
@@ -251,5 +255,88 @@ describe("helpers", () => {
     ]);
     expect(rates).toEqual({ txBps: 1010, rxBps: 55 });
     expect(linkRates({ lanes }, undefined)).toEqual({ txBps: null, rxBps: null });
+  });
+});
+
+describe("push sources follow the fabric (IRI-177, ADR-0024)", () => {
+  const ring = deriveTopology(realInput());
+
+  it("offers each ring node only its cabled neighbours, never the node across", () => {
+    const holders = [id("DGX-4"), id("DGX-3")];
+    expect(rankPushSources(ring, id("DGX-1"), holders)).toEqual([id("DGX-4")]);
+    expect(rankPushSources(ring, id("DGX-2"), holders)).toEqual([id("DGX-3")]);
+    // A holder is never its own source, and duplicates collapse.
+    expect(rankPushSources(ring, id("DGX-3"), [id("DGX-3"), id("DGX-4"), id("DGX-4")])).toEqual([id("DGX-4")]);
+    expect(fabricNeighboursOf(ring, id("DGX-2")).map((n) => ring.nodes.find((x) => x.id === n)!.name).sort()).toEqual(["DGX-1", "DGX-3"]);
+    expect(rankPushSources(ring, id("DGX-2"), [])).toEqual([]);
+  });
+
+  it("with two cabled holders prefers the idle one, then the name", () => {
+    const both = [id("DGX-3"), id("DGX-1")];
+    expect(rankPushSources(ring, id("DGX-2"), both)).toEqual([id("DGX-1"), id("DGX-3")]);
+    expect(rankPushSources(ring, id("DGX-2"), both, new Set([id("DGX-1")]))).toEqual([id("DGX-3"), id("DGX-1")]);
+  });
+
+  it("drops a holder whose link has no lane up and ranks more up lanes first", () => {
+    const t = deriveTopology({
+      nodes: [node(1), node(2), node(3)],
+      network: {
+        [N(1)]: [fab("p0", "aa:01", "10.1.0.1/24"), fab("p1", "aa:11", "10.5.0.1/24"), fab("p2", "aa:21", "10.6.0.1/24", { operState: "down" })],
+        [N(2)]: [fab("p0", "aa:02", "10.1.0.2/24"), fab("p1", "aa:12", "10.5.0.2/24", { operState: "down" }), fab("p3", "aa:32", "10.7.0.2/24"), fab("p4", "aa:42", "10.8.0.2/24")],
+        [N(3)]: [fab("p2", "aa:23", "10.6.0.3/24"), fab("p3", "aa:33", "10.7.0.3/24"), fab("p4", "aa:43", "10.8.0.3/24")],
+      },
+      setups: [],
+    });
+    // S1—S2: one lane up of two. S1—S3: its only lane is down. S2—S3: two lanes up.
+    expect(fabricHostsFor(t, N(2), N(1))).toEqual(["10.1.0.1"]);
+    expect(fabricHostsFor(t, N(3), N(1))).toEqual([]);
+    expect(rankPushSources(t, N(1), [N(2), N(3)])).toEqual([N(2)]);
+    expect(rankPushSources(t, N(3), [N(1), N(2)])).toEqual([N(2)]);
+    // Idle beats more lanes: S3 has two lanes to S2 but is busy, S1 has one.
+    expect(rankPushSources(t, N(2), [N(1), N(3)])).toEqual([N(3), N(1)]);
+    expect(rankPushSources(t, N(2), [N(1), N(3)], new Set([N(3)]))).toEqual([N(1), N(3)]);
+    expect(fabricHostsFor(t, N(1), N(1))).toEqual([]);
+  });
+
+  it("treats nodes on one switched fabric subnet as cabled, when both ports are up", () => {
+    const sw = (down: boolean) =>
+      deriveTopology({
+        nodes: [node(1), node(2), node(3)],
+        network: {
+          [N(1)]: [fab("p0", "aa:01", "10.2.0.1/24")],
+          [N(2)]: [fab("p0", "aa:02", "10.2.0.2/24")],
+          [N(3)]: [fab("p0", "aa:03", "10.2.0.3/24", down ? { operState: "down" } : {})],
+        },
+        setups: [],
+      });
+    const up = sw(false);
+    expect(up.links).toEqual([]);
+    expect(fabricHostsFor(up, N(1), N(3))).toEqual(["10.2.0.3"]);
+    expect(rankPushSources(up, N(2), [N(1), N(3)])).toEqual([N(1), N(3)]);
+    const partial = sw(true);
+    expect(fabricHostsFor(partial, N(1), N(3))).toEqual([]);
+    expect(fabricHostsFor(partial, N(3), N(1))).toEqual([]);
+    expect(fabricHostsFor(partial, N(1), N(2))).toEqual(["10.2.0.2"]);
+  });
+
+  it("gives a placement its holders, or the reason and the neighbours to push to first", () => {
+    const holders = [id("DGX-4"), id("DGX-3")];
+    expect(pushHoldersFor(ring, id("DGX-1"), holders)).toEqual({ ids: [id("DGX-4")] });
+    expect(pushHoldersFor(ring, id("DGX-2"), holders)).toEqual({ ids: [id("DGX-3")] });
+    expect(pushHoldersFor(ring, id("DGX-4"), holders)).toEqual({ ids: [id("DGX-4")] }); // present
+    expect(pushHoldersFor(ring, id("DGX-2"), [id("DGX-4")])).toEqual({
+      ids: [],
+      noSourceReason: "no cabled neighbour holds this model — push it to DGX-1 or DGX-3 first",
+    });
+    expect(pushHoldersFor(ring, id("DGX-2"), [])).toEqual({ ids: [] });
+    expect(pushHoldersFor(null, id("DGX-1"), holders).noSourceReason).toMatch(/topology is unavailable.*never uses the LAN/);
+    const bare = deriveTopology({ nodes: [node(1), node(2)], network: {}, setups: [] });
+    expect(pushHoldersFor(bare, N(1), [N(2)]).noSourceReason).toMatch(/no up fabric link to any node/);
+  });
+
+  it("has no route at all without fabric interfaces", () => {
+    const t = deriveTopology({ nodes: [node(1), node(2)], network: {}, setups: [] });
+    expect(rankPushSources(t, N(1), [N(2)])).toEqual([]);
+    expect(fabricNeighboursOf(t, N(1))).toEqual([]);
   });
 });

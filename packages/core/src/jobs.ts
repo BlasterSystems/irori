@@ -137,6 +137,21 @@ export const JOB_STATUSES = ["queued", "running", "succeeded", "failed", "cancel
 export const jobStatusSchema = z.enum(JOB_STATUSES);
 export type JobStatus = (typeof JOB_STATUSES)[number];
 
+/** IRI-179: parallel rsync streams of one push (modelctl `--jobs`). */
+export const PUSH_STREAMS_DEFAULT = 8;
+export const PUSH_STREAMS_MIN = 1;
+export const PUSH_STREAMS_MAX = 16;
+
+/**
+ * IRI-179: the stream count a push runs with. Absent → the default; anything
+ * that is not an integer in range → null (the hub refuses, never clamps).
+ */
+export function pushStreamsOf(value: unknown): number | null {
+  if (value === undefined || value === null) return PUSH_STREAMS_DEFAULT;
+  if (typeof value !== "number" || !Number.isInteger(value)) return null;
+  return value >= PUSH_STREAMS_MIN && value <= PUSH_STREAMS_MAX ? value : null;
+}
+
 /** Job record as served by the API (never includes secrets). */
 export const jobInfoSchema = z.object({
   id: z.string().uuid(),
@@ -160,7 +175,23 @@ export const jobInfoSchema = z.object({
   createdAt: z.string().datetime({ offset: true }),
   startedAt: z.string().datetime({ offset: true }).nullable(),
   finishedAt: z.string().datetime({ offset: true }).nullable(),
+  /**
+   * IRI-178 (ADR-0014): set on a failed push the hub is repairing or has
+   * repaired. `wiring` = the hub is fixing the preflight gap and will re-run
+   * the push; `retried` = the push was re-run as `retryJobId`; `gave-up` =
+   * the repair stopped (`reason`). Absent = not repaired, or the hub
+   * restarted since (the state is in memory only).
+   */
+  remediation: z
+    .object({
+      state: z.enum(["wiring", "retried", "gave-up"]),
+      retryJobId: z.string().uuid().nullish(),
+      reason: z.string().nullish(),
+    })
+    .nullish(),
 });
+
+export type JobRemediation = NonNullable<z.infer<typeof jobInfoSchema>["remediation"]>;
 
 export type JobInfo = z.infer<typeof jobInfoSchema>;
 /** UI-facing alias — the job record as shown in the web app. */

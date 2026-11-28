@@ -21,9 +21,9 @@ function job(overrides: Partial<JobLive> = {}): JobLive {
 }
 
 describe("jobStreams + jobLabel (IR-131)", () => {
-  it("counts push as 4 streams by default and honors explicit jobs", () => {
-    expect(jobStreams("push", {})).toBe(4);
-    expect(jobStreams("push", { jobs: 8 })).toBe(8);
+  it("counts push as 8 streams by default (IRI-179) and honors explicit jobs", () => {
+    expect(jobStreams("push", {})).toBe(8);
+    expect(jobStreams("push", { jobs: 2 })).toBe(2);
     expect(jobStreams("sync-local", {})).toBe(1);
     expect(jobStreams("sync-local", { jobs: 4 })).toBe(4);
     expect(jobStreams("download", { jobs: 4 })).toBe(1);

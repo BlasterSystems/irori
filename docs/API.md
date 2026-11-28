@@ -274,8 +274,8 @@ guarantees callers rely on, kept current when behavior changes. Last updated
 - `GET /api/v1/placement?model=` uses that view (IRI-173): a node that mounts
   the store but sees the model's link as a directory gets no `sync`. With no
   holder to push from it is `unavailable` with the reason "store link not
-  visible on this node's mount — check the NAS share settings"; a reachable
-  holder still gives `push`. Unknown keeps `sync`, and the agent's
+  visible on this node's mount — check the NAS share settings"; a cabled
+  holder (ADR-0024) still gives `push`. Unknown keeps `sync`, and the agent's
   `sync-local` pre-check then fails the job with a plain message before
   modelctl starts. A model-mutating job settle drops the node's report; the
   hub keeps that report's store view in memory until the next report, so the
@@ -838,7 +838,7 @@ RoCE fabric between Sparks only; the NAS and the management LAN never appear.
     `node-offline`, `push-not-on-fabric` (info).
   - `generatedAt` (ISO).
 - `GET`/`PUT /api/v1/settings/network` — `{testsEnabled, liveEnabled,
-  probeIntervalS}` (defaults `true`, `true`, `10`). `PUT` takes any subset,
+  probeIntervalS, pushTransport}` (defaults `true`, `true`, `10`, `"ssh"`). `PUT` takes any subset,
   rejects unknown keys (`400`), is audited (`settings.network.put`) and
   re-sends every online agent's `config-update`. `503` without a DB.
 - **Prober (IRI-165).** `config-update` carries `netProbeIntervalS` (0 =
@@ -886,14 +886,58 @@ RoCE fabric between Sparks only; the NAS and the management LAN never appear.
   SSE `network-test {testId, linkId, status, stage, summary}` frame, which
   the event journal keeps. A row a hub restart left running is settled
   `failed` at boot.
-- **Fabric pushes (IRI-167).** When the topology has a direct link between a
-  push job's source and its destination node, the hub rewrites the job's
-  `hosts` to the destination's fabric address on every up lane (modelctl
-  `--host` fan-out; `user@` is kept) and keeps the originals in `_lanHosts`.
-  Pushes between Sparks that are not directly cabled keep the registry host.
+- **Fabric-only pushes (IRI-167, IRI-177, ADR-0024).** A push runs only
+  over the fabric. At dispatch the hub rewrites a push job's `hosts` to the
+  destination's fabric address on every up lane (modelctl `--host` fan-out;
+  `user@` is kept), or on a switched fabric subnet both nodes share. Every
+  other push is refused with `409` and a message naming the two nodes: no up
+  fabric path between source and destination, a host that is not a
+  registered node, a `user@` part that is not a plain account name, or an
+  unavailable topology. There is no LAN retry: a
+  fabric destination whose preflight reports `unreachable` fails.
   Remediation (ADR-0014) resolves a fabric address to its node and pins the
-  host key per address; a fabric destination whose preflight reports
-  `unreachable` is re-pushed once over `_lanHosts` (`_fabricFallback: true`).
+  host key per address; its re-push keeps those addresses.
+- **Repaired pushes (IRI-178, ADR-0014).** When a push fails only on a gap
+  the hub can fix (ssh trust, destination rsync or modelctl), the hub fixes
+  it and re-runs the push once. The failed job's view (`GET /api/v1/jobs`
+  and `GET /api/v1/jobs/:id`) then carries `remediation`:
+  `{state: "wiring"}` while the hub works, `{state: "retried", retryJobId}`
+  once the push was re-run, or `{state: "gave-up", reason}`. The re-run's
+  params carry `_remediated: true` and `_retryOf: <failed job id>`. The
+  field is absent on every other job. The state lives in hub memory: after
+  a hub restart the job reads as failed, as before. A setup transfer stage
+  whose push is repaired moves to the re-run instead of failing; a transfer
+  cancelled during the repair stops the re-run.
+- **Push data transport (IRI-181, ADR-0025 Proposed).** With the network
+  setting `pushTransport: "rsyncd"`, the hub adds `transport: "rsyncd"` to a
+  push job that runs on a direct fabric link (never a switched subnet) and
+  whose source reports modelctl 0.26.0 or newer for the user the push runs
+  as. The agent then runs `modelctl push --transport rsyncd`:
+  control stays on ssh, the bulk data goes to a one-shot rsync daemon on the
+  destination's fabric addresses (TCP 18730–18793, open only during the
+  push) and is not encrypted; the metadata used to verify the files stays
+  on ssh. The hub drops any `transport` a caller sends; with the setting at
+  `ssh` (the default), an unknown or older source version, or an unreadable
+  setting, the push runs entirely over ssh. modelctl falls back to ssh for
+  a destination on an older modelctl or when the listener cannot be opened.
+  A firewall that blocks the port range makes such a push fail. The job's
+  `transport` param records what the hub asked for, not what was used: the
+  job output says "over rsyncd (not encrypted)" when it was.
+- **Push streams (IRI-179).** A push job's `jobs` param is the number of
+  parallel rsync streams of that one transfer (modelctl `--jobs`). The hub
+  validates it at dispatch for every entry point: a whole number from 1 to
+  16, `8` when absent. Anything else is refused with `409`
+  ("jobs must be a whole number from 1 to 16"), never clamped. The Models
+  page asks for it before each push and remembers the last value in the
+  browser; setup transfers push with 8. Percent progress is parsed only for
+  a single-stream push.
+- **Push sources (IRI-177).** `GET /api/v1/placement?model=` offers a target
+  only the holders with an up fabric path to it, in `viaNodeIds`: a node
+  with no active job first, then most up lanes, then name. With no such
+  holder the node gets `sync` when it can sync from the store, otherwise
+  `unavailable` with a reason such as "no cabled neighbour holds this model
+  — push it to DGX-1 or DGX-3 first". Setup transfers plan pushes in waves
+  through their own targets; a target no wave reaches syncs from the store.
 - **RDMA tests (IRI-168).** `tool: "rdma"` on either test route runs
   perftest instead of iperf3: `ib_write_bw` (10 s, `--report_gbits`) then
   `ib_send_lat` (1000 iterations) on the lane's RoCE v2 GID, rendezvous ports

@@ -4,7 +4,7 @@ import { eq, inArray } from "drizzle-orm";
 import { createDbHandle, networkTests, nodes, settings, type Db, type DbHandle } from "@irori/db";
 import { createNetworkSettingsService, NETWORK_SETTINGS_KEY } from "../src/network-settings.js";
 import { createNetworkTestStore, KEEP_PER_LINK } from "../src/network-tests.js";
-import { createJobsService } from "../src/jobs-service.js";
+import { createJobsService, JobDispatchError } from "../src/jobs-service.js";
 import { createLinkHistoryStore } from "../src/network-history.js";
 import { jobs } from "@irori/db";
 
@@ -99,12 +99,37 @@ d("network tables (db integration)", () => {
     const svc = createJobsService(db, (_n, msg) => (sent.push(msg), true), undefined, undefined, undefined, undefined, async (_src, params) => ({
       ...params,
       hosts: ["10.100.112.1", "10.100.113.1"],
-      _lanHosts: params.hosts,
     }));
     const row = await svc.create(a, "push", { name: "m", hosts: ["dgx2.lan"], jobs: 4 });
-    expect(row.params).toMatchObject({ hosts: ["10.100.112.1", "10.100.113.1"], _lanHosts: ["dgx2.lan"] });
+    expect(row.params).toMatchObject({ hosts: ["10.100.112.1", "10.100.113.1"], jobs: 4 });
     expect(sent[0]).toMatchObject({ type: "job", kind: "push", params: { hosts: ["10.100.112.1", "10.100.113.1"] } });
     await db.delete(jobs).where(eq(jobs.id, row.id));
+  });
+
+  it("IRI-177: a push the fabric rule refuses creates no job and frames no agent", async () => {
+    const sent: unknown[] = [];
+    const svc = createJobsService(db, (_n, msg) => (sent.push(msg), true), undefined, undefined, undefined, undefined, async () => {
+      throw new JobDispatchError("push refused: no up fabric link");
+    });
+    await expect(svc.create(a, "push", { name: "m", hosts: ["dgx3.lan"] })).rejects.toThrow(/no up fabric link/);
+    expect(sent).toEqual([]);
+    expect(await db.select({ id: jobs.id }).from(jobs).where(eq(jobs.nodeId, a))).toEqual([]);
+  });
+
+  it("IRI-179: a push runs with a validated stream count, 8 when none is given", async () => {
+    const sent: Array<{ params: { jobs: number } }> = [];
+    const svc = createJobsService(db, (_n, msg) => (sent.push(msg as never), true));
+    const row = await svc.create(a, "push", { name: "m", hosts: ["dgx2.lan"] });
+    expect((row.params as { jobs: number }).jobs).toBe(8);
+    expect(sent[0]!.params.jobs).toBe(8);
+    await db.delete(jobs).where(eq(jobs.id, row.id));
+    const chosen = await svc.create(a, "push", { name: "m", hosts: ["dgx2.lan"], jobs: 16 });
+    expect((chosen.params as { jobs: number }).jobs).toBe(16);
+    await db.delete(jobs).where(eq(jobs.id, chosen.id));
+    for (const bad of [0, 17, 2.5, "8", -1]) {
+      await expect(svc.create(a, "push", { name: "m", hosts: ["dgx2.lan"], jobs: bad })).rejects.toThrow(/whole number from 1 to 16/);
+    }
+    expect(await db.select({ id: jobs.id }).from(jobs).where(eq(jobs.nodeId, a))).toEqual([]);
   });
 
   it("IRI-168: writes, upserts, bins and prunes link minute rows", async () => {
@@ -133,11 +158,17 @@ d("network tables (db integration)", () => {
   it("round-trips the network settings row and ignores invalid stored values", async () => {
     const svc = createNetworkSettingsService(db);
     await db.delete(settings).where(eq(settings.key, NETWORK_SETTINGS_KEY));
-    expect(await svc.get()).toEqual({ testsEnabled: true, liveEnabled: true, probeIntervalS: 10 });
-    expect(await svc.set({ probeIntervalS: 30, liveEnabled: false })).toEqual({ testsEnabled: true, liveEnabled: false, probeIntervalS: 30 });
-    expect(await createNetworkSettingsService(db).get()).toEqual({ testsEnabled: true, liveEnabled: false, probeIntervalS: 30 });
+    expect(await svc.get()).toEqual({ testsEnabled: true, liveEnabled: true, probeIntervalS: 10, pushTransport: "ssh" });
+    expect(await svc.set({ probeIntervalS: 30, liveEnabled: false })).toEqual({ testsEnabled: true, liveEnabled: false, probeIntervalS: 30, pushTransport: "ssh" });
+    expect(await createNetworkSettingsService(db).get()).toEqual({ testsEnabled: true, liveEnabled: false, probeIntervalS: 30, pushTransport: "ssh" });
     await db.update(settings).set({ value: { probeIntervalS: -5, testsEnabled: "yes" } }).where(eq(settings.key, NETWORK_SETTINGS_KEY));
-    expect(await svc.get()).toEqual({ testsEnabled: true, liveEnabled: true, probeIntervalS: 10 });
+    expect(await svc.get()).toEqual({ testsEnabled: true, liveEnabled: true, probeIntervalS: 10, pushTransport: "ssh" });
     await expect(svc.set({ probeIntervalS: 99_999 })).rejects.toThrow();
+    // IRI-181: the push transport is opt-in, validated, and survives a row
+    // written before the field existed.
+    expect((await svc.set({ pushTransport: "rsyncd" })).pushTransport).toBe("rsyncd");
+    await expect(svc.set({ pushTransport: "ftp" as never })).rejects.toThrow();
+    await db.update(settings).set({ value: { testsEnabled: true, liveEnabled: true, probeIntervalS: 10 } }).where(eq(settings.key, NETWORK_SETTINGS_KEY));
+    expect((await svc.get()).pushTransport).toBe("ssh");
   });
 });

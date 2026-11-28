@@ -1,6 +1,7 @@
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
-import { deriveTopology, expectedPeersOf, fabricHostsFor, nodeForFabricIp, type HardwareSnapshot, type LinkProbe, type NetworkEntry, type SetupInfo, type Topology } from "@irori/core";
+import { JobDispatchError } from "./jobs-service.js";
+import { deriveTopology, directFabricHostsFor, expectedPeersOf, fabricHostsFor, nodeForFabricIp, pushTransportFor, type HardwareSnapshot, type LinkProbe, type NetworkEntry, type SetupInfo, type Topology } from "@irori/core";
 
 /**
  * IRI-162 (ADR-0021): the hub's view of the RoCE fabric. The topology is
@@ -128,40 +129,90 @@ export function createNetPeersSync(deps: {
 }
 
 /**
- * IRI-167 (ADR-0021): pushes between directly cabled Sparks dial the
- * destination's fabric address on every up lane (modelctl `--host` fan-out)
- * instead of the registry host, which is on the management LAN. The original
- * hosts ride along as `_lanHosts` so push remediation can fall back once if
- * the fabric is unreachable. Anything unexpected leaves the params untouched.
+ * IRI-167 / IRI-177 (ADR-0024): a push dials the destination's fabric
+ * address on every up lane (modelctl `--host` fan-out) and nothing else. A
+ * push whose destination has no up fabric path from the source is refused
+ * here — the single place every push dispatch passes — instead of being sent
+ * over the management LAN. Hosts that already are the destination's fabric
+ * addresses (a remediation re-push, whose host keys were pinned for exactly
+ * those addresses) are kept as given.
  */
 export async function rewritePushHosts(
-  deps: { listNodes: () => Promise<NetworkNodeRecord[]>; network: Pick<NetworkService, "topology"> },
+  deps: { listNodes: () => Promise<NetworkNodeRecord[]>; network: Pick<NetworkService, "topology"> | null },
   sourceId: string,
   params: Record<string, unknown>,
+  /** IRI-181: chooses the data transport; consulted only when every dialled
+   *  address is on a direct link (ADR-0025: never on a switched subnet). */
+  decideTransport?: (params: Record<string, unknown>) => Promise<Record<string, unknown>>,
 ): Promise<Record<string, unknown>> {
-  // A remediation re-push or a LAN fallback keeps what it was given: the
-  // remediator pinned host keys for exactly these hosts, so re-addressing
-  // a remediated push would fail its preflight with no retry left.
-  if (params._lanHosts !== undefined || params._fabricFallback === true || params._remediated === true) return params;
-  const hosts = Array.isArray(params.hosts) ? params.hosts.filter((h): h is string => typeof h === "string" && h.length > 0) : [];
-  if (hosts.length === 0 || hosts.length !== (params.hosts as unknown[]).length) return params;
+  const raw = Array.isArray(params.hosts) ? params.hosts : [];
+  const hosts = raw.filter((h): h is string => typeof h === "string" && h.length > 0);
+  if (hosts.length === 0 || hosts.length !== raw.length) throw new JobDispatchError("push refused: it needs at least one destination host, each a non-empty string");
+  if (deps.network === null) throw new JobDispatchError(`push refused: ${NO_TOPOLOGY}`);
+  let nodes: NetworkNodeRecord[];
+  let topology: Topology;
   try {
-    const [nodes, topology] = await Promise.all([deps.listNodes(), deps.network.topology()]);
-    const out: string[] = [];
-    for (const target of hosts) {
-      const at = target.indexOf("@");
-      const user = at >= 0 ? target.slice(0, at) : null;
-      const host = at >= 0 ? target.slice(at + 1) : target;
-      const dest = nodes.find((n) => n.host === host);
-      const ips = dest === undefined ? [] : fabricHostsFor(topology, sourceId, dest.id);
-      if (ips.length === 0) out.push(target);
-      else out.push(...ips.map((ip) => (user === null ? ip : `${user}@${ip}`)));
-    }
-    if (out.length === hosts.length && out.every((h, i) => h === hosts[i])) return params;
-    return { ...params, hosts: out, _lanHosts: hosts };
+    [nodes, topology] = await Promise.all([deps.listNodes(), deps.network.topology()]);
   } catch {
-    return params; // topology unavailable: the registry host still works
+    throw new JobDispatchError(`push refused: ${NO_TOPOLOGY}`);
   }
+  const nameOf = (id: string): string => nodes.find((n) => n.id === id)?.name ?? id;
+  const out: string[] = [];
+  let allDirect = true;
+  for (const target of hosts) {
+    const at = target.indexOf("@");
+    const user = at >= 0 ? target.slice(0, at) : null;
+    const host = at >= 0 ? target.slice(at + 1) : target;
+    // The agent hands each host to ssh: a user part must be a plain account
+    // name, never something ssh could read as an option.
+    if (user !== null && !SSH_USER_RE.test(user)) throw new JobDispatchError("push refused: the destination user is not a valid account name");
+    const destId = nodes.find((n) => n.host === host)?.id ?? nodeForFabricIp(topology, host);
+    if (destId === null) throw new JobDispatchError(`push refused: ${host} is not a registered node or one of its fabric addresses`);
+    const ips = fabricHostsFor(topology, sourceId, destId);
+    if (ips.length === 0) {
+      throw new JobDispatchError(
+        `push refused: ${nameOf(sourceId)} has no up fabric link to ${nameOf(destId)}. A push never uses the LAN (ADR-0024) — push from a node cabled to ${nameOf(destId)}.`,
+      );
+    }
+    const dialled = ips.includes(host) ? [host] : ips;
+    const direct = directFabricHostsFor(topology, sourceId, destId);
+    if (!dialled.every((ip) => direct.includes(ip))) allDirect = false;
+    for (const ip of dialled) {
+      const addr = user === null ? ip : `${user}@${ip}`;
+      if (!out.includes(addr)) out.push(addr);
+    }
+  }
+  // Legacy markers from the removed LAN retry must not reach the agent, and
+  // the data transport is never the caller's choice.
+  const { _lanHosts: _l, _fabricFallback: _f, transport: _t, ...rest } = params;
+  void _l;
+  void _f;
+  void _t;
+  const routed = { ...rest, hosts: out };
+  return decideTransport !== undefined && allDirect ? decideTransport(routed) : routed;
+}
+
+const SSH_USER_RE = /^[a-z_][a-z0-9_.-]{0,31}$/i;
+const NO_TOPOLOGY = "the fabric topology is unavailable, and a push never uses the LAN (ADR-0024)";
+
+/**
+ * IRI-181 (ADR-0025): the hub alone decides how a push moves its bulk data,
+ * at the one dispatch point — never the caller, whose `transport` param is
+ * dropped. `rsyncd` (a one-shot, unencrypted rsync daemon on the fabric) is
+ * used only when the owner switched it on AND the source's reported modelctl
+ * supports it AND (decided by rewritePushHosts) the push runs on a direct
+ * link. Any doubt — a setting or version that cannot be read — is ssh.
+ */
+export async function applyPushTransport(
+  deps: { setting: () => Promise<"ssh" | "rsyncd">; sourceVersion: () => Promise<string | null> },
+  params: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  const { transport: _ignored, ...rest } = params;
+  void _ignored;
+  const setting = await deps.setting().catch(() => "ssh" as const);
+  if (setting !== "rsyncd") return rest;
+  const version = await deps.sourceVersion().catch(() => null);
+  return pushTransportFor(setting, version) === "rsyncd" ? { ...rest, transport: "rsyncd" } : rest;
 }
 
 /** IRI-167: resolve a push target host (registry host or fabric address) to its node id. */

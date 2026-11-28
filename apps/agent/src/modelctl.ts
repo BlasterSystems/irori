@@ -3,7 +3,7 @@ import { writeFileSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
-import { MODELCTL_PIN_RE } from "@irori/core";
+import { MODELCTL_PIN_RE, PUSH_STREAMS_DEFAULT } from "@irori/core";
 import { runuserWrap } from "./cache-user.js";
 
 /**
@@ -112,7 +112,13 @@ function pushPreflightScript(opts: {
   jobs?: number;
   cacheDir?: string;
   ssh?: string;
+  /** IRI-178: this push is the hub's one re-run after a repair. */
+  remediated?: boolean;
+  /** IRI-181: only the literal "rsyncd" changes anything. */
+  transport?: string;
 }): string {
+  // The hub repairs a pair once (ADR-0014): the re-run must not promise another.
+  const wire = opts.remediated === true ? "the hub already repaired this pair once, so this failure is final — check ssh between the two nodes" : "the hub is wiring the pair and will re-run this push";
   const lines: string[] = [
     "set -u",
     `MCTL=${shq(opts.modelctlBin)}`,
@@ -127,9 +133,9 @@ function pushPreflightScript(opts: {
       'if [ "$RC" -eq 255 ]; then',
       '  case "$(cat "$ERR")" in',
       '    *Permission*denied*|*publickey*)',
-      '      echo "IRORI_PREFLIGHT ($H): ssh auth failed — the transfer key is not authorized; the hub wires the pair automatically on the next push (manual: ssh-copy-id $H)" ;;',
+      '      echo "IRORI_PREFLIGHT ($H): ssh auth failed — the transfer key is not authorized; ' + wire + ' (manual: ssh-copy-id $H)" ;;',
       '    *Host*key*verification*)',
-      '      echo "IRORI_PREFLIGHT ($H): destination host key not pinned — the hub wires the pair automatically on the next push" ;;',
+      '      echo "IRORI_PREFLIGHT ($H): destination host key not pinned — ' + wire + '" ;;',
       '    *Connection*timed*out*|*Could*not*resolve*hostname*|*Connection*refused*|*No*route*to*host*)',
       '      echo "IRORI_PREFLIGHT ($H): unreachable — $(head -n1 "$ERR")" ;;',
       '    *)',
@@ -157,7 +163,9 @@ function pushPreflightScript(opts: {
   lines.push(
     'rm -f "$ERR"',
     'if [ "$FAIL" -ne 0 ]; then',
-    '  echo "IRORI_PUSH_BLOCKED=destination not ready — the hub remediates and re-runs the push"',
+    opts.remediated === true
+      ? '  echo "IRORI_PUSH_BLOCKED=destination still not ready after the hub\'s repair — this push will not be re-run"'
+      : '  echo "IRORI_PUSH_BLOCKED=destination not ready — the hub remediates and re-runs the push"',
     '  exit 1',
     'fi',
   );
@@ -165,6 +173,8 @@ function pushPreflightScript(opts: {
   if (opts.jobs !== undefined) exec.push(`--jobs ${Math.floor(opts.jobs)}`);
   if (opts.cacheDir !== undefined) exec.push(`--cache-dir ${shq(opts.cacheDir)}`);
   if (opts.ssh !== undefined) exec.push(`--ssh ${shq(opts.ssh)}`);
+  // IRI-181 (ADR-0025): bulk data over a one-shot rsync daemon on the fabric.
+  if (opts.transport === "rsyncd") exec.push("--transport rsyncd");
   lines.push(exec.join(" "));
   return lines.join("\n");
 }
@@ -371,10 +381,10 @@ function buildKindArgs(kind: string, params: Record<string, unknown>, ctx: Model
       if (!name) throw new CommandBuildError("push needs name or repository");
       const hosts = Array.isArray(params.hosts) ? params.hosts.filter((h): h is string => typeof h === "string" && h.length > 0) : [];
       if (hosts.length === 0) throw new CommandBuildError("push needs at least one --host");
-      // IR-121: 4 parallel rsync streams is the fleet default for node→node
-      // pushes — every hub path passes jobs: 4 explicitly; this default also
-      // covers API-created pushes. modelctl's own default is 1 stream.
-      const jobs = num("jobs") ?? 4;
+      // IRI-179: the hub validates and always sends the stream count
+      // (PUSH_STREAMS_DEFAULT when the caller gave none); this fallback only
+      // covers a pre-IRI-179 hub. modelctl's own default is 1 stream.
+      const jobs = num("jobs") ?? PUSH_STREAMS_DEFAULT;
       const cache = str("cacheDir");
       const ssh = str("ssh");
       // ADR-0014: probe every destination before modelctl touches it — a
@@ -387,7 +397,7 @@ function buildKindArgs(kind: string, params: Record<string, unknown>, ctx: Model
         throw new CommandBuildError(`push: no modelctl for cache user "${user}" — install it for that user (sudo -u ${user} uv tool install "modelctl") or clear the node's cache user setting`);
       }
       const modelctlBin = resolved === null ? (ctx.modelctlPath ?? "modelctl") : resolved.binary;
-      const script = pushPreflightScript({ modelctlBin, name, hosts, jobs, cacheDir: cache, ssh });
+      const script = pushPreflightScript({ modelctlBin, name, hosts, jobs, cacheDir: cache, ssh, remediated: params._remediated === true, ...(params.transport === "rsyncd" ? { transport: "rsyncd" } : {}) });
       if (resolved === null) return { argv: ["bash", "-c", script], shell: "bash" };
       return { raw: true, argv: runuserScript(user!, resolved, script) };
     }

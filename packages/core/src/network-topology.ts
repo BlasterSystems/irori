@@ -446,7 +446,7 @@ export function deriveTopology(input: TopologyInput): Topology {
     warnings.push({
       code: "push-not-on-fabric",
       severity: "info",
-      message: `${offFabric.map((n) => n.name).join(", ")} ${offFabric.length === 1 ? "is" : "are"} registered by a management-LAN address. Pushes use the fabric only between directly cabled Sparks.`,
+      message: `${offFabric.map((n) => n.name).join(", ")} ${offFabric.length === 1 ? "is" : "are"} registered by a management-LAN address. Pushes never dial it: they use the fabric addresses of cabled Sparks (ADR-0024).`,
       nodeIds: offFabric.map((n) => n.id),
     });
   }
@@ -501,20 +501,99 @@ export function expectedPeersOf(topology: Pick<Topology, "links">, nodeId: strin
 }
 
 /**
- * IRI-167: the destination's fabric address on every up lane of a DIRECT
- * link between `sourceId` and `destId` (lane order), or [] when the two are
- * not directly cabled. Multi-hop paths are never used for pushes.
+ * IRI-167 / IRI-177 (ADR-0024): the destination's fabric addresses a push
+ * from `sourceId` may dial. Every up lane of a DIRECT link between the two
+ * (lane order), then the destination's address on every switched fabric
+ * subnet both nodes sit on with their ports up. [] when the two share no up
+ * fabric path — such a push is refused, never sent over the LAN. Multi-hop
+ * paths are never used for pushes.
  */
-export function fabricHostsFor(topology: Pick<Topology, "links">, sourceId: string, destId: string): string[] {
-  const link = topology.links.find((l) => (l.a === sourceId && l.b === destId) || (l.a === destId && l.b === sourceId));
-  if (link === undefined) return [];
-  const out: string[] = [];
-  for (const lane of link.lanes) {
-    if (!lane.up) continue;
-    const dest = lane.a.nodeId === destId ? lane.a : lane.b;
-    if (dest.ip !== null && IPV4_RE.test(dest.ip)) out.push(dest.ip);
+export function fabricHostsFor(topology: Pick<Topology, "links"> & Partial<Pick<Topology, "switches">>, sourceId: string, destId: string): string[] {
+  if (sourceId === destId) return [];
+  const out = directFabricHostsFor(topology, sourceId, destId);
+  const portUp = (ep: TopologyEndpoint): boolean => ep.operState === "up";
+  for (const sw of topology.switches ?? []) {
+    if (!sw.members.some((m) => m.nodeId === sourceId && portUp(m))) continue;
+    for (const m of sw.members) {
+      if (m.nodeId !== destId || !portUp(m)) continue;
+      if (m.ip !== null && IPV4_RE.test(m.ip) && !out.includes(m.ip)) out.push(m.ip);
+    }
   }
   return out;
+}
+
+/**
+ * IRI-181 (ADR-0025): the destination's addresses on the up lanes of a
+ * DIRECT link only — a cable with no other host on it. The unencrypted push
+ * data path is used on these and never on a switched subnet.
+ */
+export function directFabricHostsFor(topology: Pick<Topology, "links">, sourceId: string, destId: string): string[] {
+  if (sourceId === destId) return [];
+  const out: string[] = [];
+  const link = topology.links.find((l) => (l.a === sourceId && l.b === destId) || (l.a === destId && l.b === sourceId));
+  for (const lane of link?.lanes ?? []) {
+    if (!lane.up) continue;
+    const dest = lane.a.nodeId === destId ? lane.a : lane.b;
+    if (dest.ip !== null && IPV4_RE.test(dest.ip) && !out.includes(dest.ip)) out.push(dest.ip);
+  }
+  return out;
+}
+
+/**
+ * IRI-177 (ADR-0024): the holders that may push to `targetId`, best first.
+ * A holder qualifies only with an up fabric path to the target; the order is
+ * idle before busy, then most fabric addresses (up lanes), then node name.
+ */
+export function rankPushSources(
+  topology: Pick<Topology, "links"> & Partial<Pick<Topology, "switches" | "nodes">>,
+  targetId: string,
+  holderIds: readonly string[],
+  busy: ReadonlySet<string> = new Set(),
+): string[] {
+  const nameOf = (id: string): string => topology.nodes?.find((n) => n.id === id)?.name ?? id;
+  return [...new Set(holderIds)]
+    .filter((id) => id !== targetId)
+    .map((id) => ({ id, lanes: fabricHostsFor(topology, id, targetId).length }))
+    .filter((h) => h.lanes > 0)
+    .sort((x, y) => Number(busy.has(x.id)) - Number(busy.has(y.id)) || y.lanes - x.lanes || nameOf(x.id).localeCompare(nameOf(y.id)) || x.id.localeCompare(y.id))
+    .map((h) => h.id);
+}
+
+/**
+ * IRI-177: the nodes with an up fabric path to `nodeId` — the neighbours a
+ * model must reach first before it can be pushed on to this node.
+ */
+export function fabricNeighboursOf(topology: Pick<Topology, "links" | "nodes"> & Partial<Pick<Topology, "switches">>, nodeId: string): string[] {
+  return topology.nodes.map((n) => n.id).filter((id) => id !== nodeId && fabricHostsFor(topology, id, nodeId).length > 0);
+}
+
+/**
+ * IRI-177 (ADR-0024): the holders a placement may offer `targetId`. The
+ * target itself when it holds the model; otherwise only holders with an up
+ * fabric path, best first. With none, `noSourceReason` says why and which
+ * neighbours must receive the model first. A null topology means no push
+ * route at all — a push never falls back to the LAN.
+ */
+export function pushHoldersFor(
+  topology: (Pick<Topology, "links" | "nodes"> & Partial<Pick<Topology, "switches">>) | null,
+  targetId: string,
+  holderIds: readonly string[],
+  busy: ReadonlySet<string> = new Set(),
+): { ids: string[]; noSourceReason?: string } {
+  if (holderIds.includes(targetId)) return { ids: [targetId] };
+  if (holderIds.length === 0) return { ids: [] };
+  if (topology === null) return { ids: [], noSourceReason: "the fabric topology is unavailable, and a push never uses the LAN" };
+  const ids = rankPushSources(topology, targetId, holderIds, busy);
+  if (ids.length > 0) return { ids };
+  const nameOf = (id: string): string => topology.nodes.find((n) => n.id === id)?.name ?? id;
+  const neighbours = fabricNeighboursOf(topology, targetId).map(nameOf).sort();
+  return {
+    ids,
+    noSourceReason:
+      neighbours.length === 0
+        ? "no up fabric link to any node, and a push never uses the LAN"
+        : `no cabled neighbour holds this model — push it to ${neighbours.join(" or ")} first`,
+  };
 }
 
 /** IRI-167: the node that owns a fabric address in the topology, if any. */

@@ -11,7 +11,7 @@ import { thresholds } from "../thresholds";
 import { COMPANIONS_UNREADABLE_LABEL, companionChips, companionRows, companionsUnreadable } from "../model-companions";
 import { draftKindLabel, draftSpecTypeToSend, effectiveDraftSpecType, hintProvenance, mmprojNote, preselectDraft, safeHref } from "../draft-choice";
 import CleanupDrawer from "./CleanupDrawer.vue";
-import { DOWNLOAD_BATCH_MAX_ENTRIES, STORE_LINK_HIDDEN_REASON, compareVersions, pickStoreNode, isStoreWrite, type NodeInfo, type PlacementRow, type StoreWriterResponse } from "@irori/core";
+import { DOWNLOAD_BATCH_MAX_ENTRIES, PUSH_STREAMS_DEFAULT, PUSH_STREAMS_MAX, PUSH_STREAMS_MIN, STORE_LINK_HIDDEN_REASON, compareVersions, pickStoreNode, isStoreWrite, type NodeInfo, type PlacementRow, type StoreWriterResponse } from "@irori/core";
 import {
   bulkDeleteTotalBytes,
   cancelJob,
@@ -34,10 +34,15 @@ import {
   fetchPlacement,
   formatEta,
   formatGiB,
-  jobStatusChip,
+  jobSheetChip,
+  jobSheetNext,
+  loadPushStreams,
   placementChip,
+  pushStreamsInput,
+  remediationNote,
   removeDownload,
   retryDownload,
+  savePushStreams,
   setupServingModel,
   setupServingNames,
   staleSucceededIds,
@@ -881,6 +886,9 @@ async function runArmDelete(): Promise<void> {
 
 /** IRI-051: what the open job sheet is FOR — target node plus model, so the
  *  sheet stops reading as an anonymous "sync-local RUNNING" modal. */
+/** IRI-178: what the hub did about a failed push (null = nothing). */
+const jobRepairNote = computed(() => (job.value === null ? null : remediationNote(job.value.job)));
+
 const jobContext = computed(() => {
   const j = job.value?.job;
   if (j === undefined) return null;
@@ -889,6 +897,14 @@ const jobContext = computed(() => {
   if (node !== null) parts.push(`on ${node}`);
   const name = j.params["name"];
   if (typeof name === "string" && name.length > 0) parts.push(name);
+  // IRI-179: the sheet shows the stream count the push runs with.
+  if (j.kind === "push") {
+    const streams = jobStreams(j.kind, j.params);
+    parts.push(`${streams} ${streams === 1 ? "stream" : "streams"}`);
+    // IRI-181: say so when the data travels outside ssh.
+    // The hub asked for it; an older agent or destination still uses ssh.
+    if (j.params["transport"] === "rsyncd") parts.push("rsyncd data path requested (not encrypted)");
+  }
   return parts.length > 0 ? parts.join(" · ") : null;
 });
 
@@ -1073,6 +1089,7 @@ let placementSeq = 0;
 async function openModel(name: string): Promise<void> {
   const seq = ++placementSeq;
   selected.value = name;
+  pushAsk.value = null;
   placement.value = null;
   placementError.value = null;
   deleteSetupWarn.value = null;
@@ -1100,6 +1117,7 @@ async function openModel(name: string): Promise<void> {
 function closeDetail(): void {
   placementSeq++; // an in-flight openModel must not repopulate the closed drawer
   selected.value = null;
+  pushAsk.value = null;
   placement.value = null;
   placementError.value = null;
   deleteSetupWarn.value = null;
@@ -1111,6 +1129,47 @@ function pushViaName(viaNodeIds: string[]): string | null {
   const id = viaNodeIds[0];
   if (id === undefined || placement.value === null) return null;
   return placement.value.placements.find((p) => p.node.id === id)?.node.name ?? null;
+}
+
+/** IRI-179: a push asks for its parallel stream count first. The ask renders
+ *  inline in the detail drawer (IRI-043: no stacked modal). */
+interface PushAsk {
+  viaId: string;
+  viaName: string;
+  targetName: string;
+  hosts: string[];
+}
+const pushAsk = ref<PushAsk | null>(null);
+const pushStreamsField = ref<number | string>(PUSH_STREAMS_DEFAULT);
+const pushStreamsChosen = computed(() => pushStreamsInput(pushStreamsField.value));
+const browserStorage = (): Storage | null => {
+  try {
+    return localStorage;
+  } catch {
+    return null; // site data blocked
+  }
+};
+
+function askPush(row: PlacementRow): void {
+  const viaId = row.viaNodeIds[0];
+  if (viaId === undefined) return;
+  jobError.value = null;
+  pushStreamsField.value = loadPushStreams(browserStorage());
+  pushAsk.value = {
+    viaId,
+    viaName: pushViaName(row.viaNodeIds) ?? "the holder",
+    targetName: row.node.name,
+    hosts: [row.node.cacheUser ? `${row.node.cacheUser}@${row.node.host}` : row.node.host],
+  };
+}
+
+async function confirmPush(): Promise<void> {
+  const ask = pushAsk.value;
+  const streams = pushStreamsChosen.value;
+  if (ask === null || streams === null || selected.value === null) return;
+  pushAsk.value = null;
+  savePushStreams(browserStorage(), streams);
+  await runJob(ask.viaId, "push", { name: selected.value, hosts: ask.hosts, jobs: streams });
 }
 
 async function runJob(nodeId: string, kind: string, params: Record<string, unknown>): Promise<void> {
@@ -1168,23 +1227,43 @@ let deleteReloadTimer: ReturnType<typeof setTimeout> | undefined;
 async function openJob(id: string): Promise<void> {
   clearInterval(jobPoll);
   const seq = ++jobSeq;
+  let opened: JobDetail;
   try {
-    job.value = await fetchJob(id);
+    opened = await fetchJob(id);
   } catch (err) {
     if (seq !== jobSeq) return;
     jobError.value = err instanceof Error ? err.message : String(err);
     return;
   }
-  if (seq !== jobSeq) return; // a newer drawer opened while fetching
+  // A newer drawer opened, or the sheet was closed, while fetching: an
+  // automatic follow (IRI-178) must not bring a closed sheet back.
+  if (seq !== jobSeq) return;
+  job.value = opened;
   // Track the transfer for the persistent op bar (IR-131).
   if (["sync-local", "push", "download-queue"].includes(job.value.job.kind)) {
     lastTransferId.value = job.value.job.id;
     opDismissedFor.value = null;
   }
+  // IRI-178: a push this sheet watched fail moves to its re-run; one opened
+  // from history stays put and links to it instead.
+  let watched = jobSheetNext(job.value.job, false) === "poll";
+  // The hub marks a failed push as under repair a moment after it settles:
+  // one more read before a watched failed push is taken as final.
+  let settleReads = 1;
   jobPoll = setInterval(async () => {
     if (job.value === null) return;
-    if (job.value.job.status === "succeeded" || job.value.job.status === "failed" || job.value.job.status === "canceled") {
+    let next = jobSheetNext(job.value.job, watched);
+    const j = job.value.job;
+    if (next === "stop" && watched && j.kind === "push" && j.status === "failed" && (j.remediation ?? null) === null && settleReads > 0) {
+      settleReads -= 1;
+      next = "poll";
+    }
+    if (next !== "poll") {
       clearInterval(jobPoll);
+      if (next !== "stop") {
+        void openJob(next.follow);
+        return;
+      }
       // A settled delete changes the store catalog — the hub's catalog-request
       // round-trip is async, so refetch now and once more after it lands.
       if (job.value.job.kind === "nas-delete" || job.value.job.kind === "nas-delete-apply" || job.value.job.kind === "nas-delete-batch") {
@@ -1195,12 +1274,13 @@ async function openJob(id: string): Promise<void> {
       void refreshQueue(); // a settled download batch changes the queue rows
       return;
     }
+    watched = true;
     const pollSeq = jobSeq;
     if (job.value.job.kind === "download-queue") void refreshQueue(); // IRI-020: keep the drawer summary live
     try {
-      const next = await fetchJob(job.value.job.id);
+      const fetched = await fetchJob(job.value.job.id);
       if (pollSeq !== jobSeq) return;
-      job.value = next;
+      job.value = fetched;
     } catch {
       clearInterval(jobPoll);
     }
@@ -1548,7 +1628,7 @@ onBeforeUnmount(() => {
                     class="btn btn--secondary btn--sm"
                     :disabled="dispatchBlocker(row) !== null"
                     :title="dispatchBlocker(row) !== null ? dispatchBlockerLabel(row) : undefined"
-                    @click="runJob(row.viaNodeIds[0]!, 'push', { name: selected, hosts: [row.node.cacheUser ? `${row.node.cacheUser}@${row.node.host}` : row.node.host], jobs: 4 })"
+                    @click="askPush(row)"
                   >{{ dispatchBlocker(row) !== null ? "Busy" : "Push" }}</button>
                   <button
                     v-else-if="row.node.kind === 'nas'"
@@ -1561,6 +1641,31 @@ onBeforeUnmount(() => {
               </tr>
             </tbody>
           </table>
+          <!-- IRI-179: the push asks for its parallel stream count. -->
+          <form v-if="pushAsk !== null" class="inline-ask" role="dialog" :aria-label="`Push ${selected} to ${pushAsk.targetName}`" @submit.prevent="confirmPush">
+            <p class="stat__sub" style="margin: 0 0 8px"><strong>Push {{ selected }} to {{ pushAsk.targetName }} from {{ pushAsk.viaName }}</strong></p>
+            <div class="row row--wrap" style="gap: 12px; align-items: center;">
+              <label class="stat__sub" for="push-streams">Parallel jobs</label>
+              <input
+                id="push-streams"
+                v-model="pushStreamsField"
+                class="input mono push-streams"
+                type="number"
+                inputmode="numeric"
+                :min="PUSH_STREAMS_MIN"
+                :max="PUSH_STREAMS_MAX"
+                step="1"
+                :aria-invalid="pushStreamsChosen === null"
+                aria-describedby="push-streams-note"
+              />
+              <button class="btn btn--secondary btn--sm" type="button" @click="pushAsk = null">Cancel</button>
+              <button class="btn btn--sm" type="submit" :disabled="pushStreamsChosen === null">Push</button>
+            </div>
+            <p id="push-streams-note" class="stat__sub faint" style="margin: 8px 0 0">
+              <template v-if="pushStreamsChosen === null">Enter a whole number from {{ PUSH_STREAMS_MIN }} to {{ PUSH_STREAMS_MAX }}.</template>
+              <template v-else>Parallel rsync streams of this one transfer ({{ PUSH_STREAMS_MIN }}–{{ PUSH_STREAMS_MAX }}). Percent progress is shown only with one job.</template>
+            </p>
+          </form>
           <p class="stat__sub faint">
             Sync/push jobs stream in the side sheet · deletes arm from the job sheet — dry-run plan first, then a typed apply
           </p>
@@ -1595,11 +1700,16 @@ onBeforeUnmount(() => {
         <div class="card__head">
           <h3>
             {{ job.job.kind }}
-            <span class="chip" :class="jobStatusChip(job.job.status).cls">{{ jobStatusChip(job.job.status).label }}</span>
+            <span class="chip" :class="jobSheetChip(job.job).cls">{{ jobSheetChip(job.job).label }}</span>
           </h3>
           <button class="iconbtn" aria-label="Close job output" @click="closeJob">✕</button>
         </div>
         <p v-if="jobContext !== null" class="stat__sub mono" style="margin: -8px 0 0;">{{ jobContext }}</p>
+        <!-- IRI-178: a push the hub repairs reads as one push. -->
+        <p v-if="jobRepairNote !== null" class="stat__sub" role="status">
+          {{ jobRepairNote.text }}
+          <button v-if="jobRepairNote.retryJobId !== null" class="bs-link" type="button" @click="openJob(jobRepairNote.retryJobId)">Open the re-run</button>
+        </p>
         <p v-if="jobError" class="banner banner--warn">{{ jobError }}</p>
         <p v-if="jobApplyName !== null && deleteSetupWarn?.name === jobApplyName" class="banner banner--warn">
           Setup "{{ deleteSetupWarn!.setup }}" serves this model — deleting breaks its next start (advisory, never blocks).
@@ -2286,6 +2396,15 @@ html[data-tier="small"] .catalog-empty {
 }
 .sheet__foot {
   padding-top: 8px;
+}
+.inline-ask {
+  border: 1px solid var(--rule-2);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  margin-top: 12px;
+}
+.push-streams {
+  width: 72px;
 }
 .inline-confirm {
   border: 1px solid var(--thread);

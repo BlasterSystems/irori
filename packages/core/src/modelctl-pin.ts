@@ -52,3 +52,22 @@ export function pickSyncModelctlVersion(users: ReadonlyArray<{ user: string; ver
   const entry = cacheUser !== null ? users.find((u) => u.user === cacheUser) : (users.find((u) => u.user === "root") ?? (users.length === 1 ? users[0] : undefined));
   return entry?.version ?? null;
 }
+
+/**
+ * IRI-181 (ADR-0025): the first modelctl whose `push` accepts
+ * `--transport rsyncd` (bulk data over a one-shot rsync daemon instead of
+ * ssh). An older modelctl rejects the flag, so the hub sends it only to a
+ * source known to run this version or newer.
+ */
+export const MODELCTL_PUSH_RSYNCD = "0.26.0";
+
+/**
+ * IRI-181: the transport a push job runs with. `rsyncd` only when the owner
+ * switched it on AND the source's reported modelctl (for the user the push
+ * runs as) is known to support it. Unknown or older = ssh. The destination
+ * needs no check: modelctl falls back to ssh when the remote lacks it.
+ */
+export function pushTransportFor(setting: "ssh" | "rsyncd", sourceVersion: string | null): "ssh" | "rsyncd" {
+  if (setting !== "rsyncd" || sourceVersion === null || !MODELCTL_PIN_RE.test(sourceVersion)) return "ssh";
+  return compareVersions(sourceVersion, MODELCTL_PUSH_RSYNCD) >= 0 ? "rsyncd" : "ssh";
+}

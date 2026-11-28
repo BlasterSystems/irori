@@ -213,10 +213,33 @@ describe("buildCommand", () => {
     expect(script).toContain('exec "$MCTL" push \'glm\' --host \'10.40.40.1\' --host \'10.40.40.2\' --jobs 8');
   });
 
-  it("defaults push to 4 parallel streams when jobs is omitted (IR-121)", () => {
+  it("adds the rsyncd transport only for that exact param (IRI-181)", () => {
+    const on = buildCommand("push", { name: "glm", hosts: ["op@10.40.40.1"], jobs: 8, transport: "rsyncd" }, ctx).argv[2]!;
+    expect(on).toContain("exec \"$MCTL\" push 'glm' --host 'op@10.40.40.1' --jobs 8 --transport rsyncd");
+    for (const transport of [undefined, "ssh", "RSYNCD", "rsyncd; rm -rf /", true, 1]) {
+      const off = buildCommand("push", { name: "glm", hosts: ["op@10.40.40.1"], jobs: 8, transport }, ctx).argv[2]!;
+      expect(off).not.toContain("--transport");
+      expect(off).not.toContain("rm -rf");
+    }
+  });
+
+  it("the hub's one re-run does not promise another repair (IRI-178)", () => {
+    const first = buildCommand("push", { name: "glm", hosts: ["10.40.40.1"] }, ctx).argv[2]!;
+    expect(first).toContain("destination host key not pinned — the hub is wiring the pair and will re-run this push");
+    expect(first).toContain("ssh auth failed — the transfer key is not authorized; the hub is wiring the pair and will re-run this push (manual: ssh-copy-id $H)");
+    expect(first).not.toContain("on the next push");
+    const rerun = buildCommand("push", { name: "glm", hosts: ["10.40.40.1"], _remediated: true }, ctx).argv[2]!;
+    expect(rerun).toContain("destination host key not pinned — the hub already repaired this pair once, so this failure is final");
+    expect(rerun).not.toContain("will re-run this push");
+    expect(rerun).toContain("IRORI_PUSH_BLOCKED=destination still not ready after the hub's repair — this push will not be re-run");
+    // The markers the hub classifies on are unchanged in both.
+    for (const script of [first, rerun]) for (const marker of ["ssh auth failed", "host key not pinned", "IRORI_PUSH_BLOCKED="]) expect(script).toContain(marker);
+  });
+
+  it("defaults push to 8 parallel streams when jobs is omitted (IRI-179)", () => {
     const { argv, shell } = buildCommand("push", { name: "glm", hosts: ["10.40.40.1"] }, ctx);
     expect(shell).toBe("bash");
-    expect(argv[2]!).toContain('exec "$MCTL" push \'glm\' --host \'10.40.40.1\' --jobs 4');
+    expect(argv[2]!).toContain('exec "$MCTL" push \'glm\' --host \'10.40.40.1\' --jobs 8');
   });
 
   it("passes push ssh and cache-dir overrides through the preflight exec (ADR-0014)", () => {

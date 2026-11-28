@@ -3,7 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import { deriveTopology, fabricHostsFor, hardwareSnapshotSchema, nodeForFabricIp, type Topology } from "@irori/core";
-import { nodeIdForHost, rewritePushHosts } from "../src/network-service.js";
+import { applyPushTransport, nodeIdForHost, rewritePushHosts } from "../src/network-service.js";
 import { createPushRemediation } from "../src/push-remediation.js";
 
 /** IRI-167 (ADR-0021): pushes between directly cabled Sparks use the fabric. */
@@ -37,31 +37,42 @@ describe("fabric push hosts", () => {
     expect(nodeForFabricIp(topology, "10.0.10.5")).toBeNull();
   });
 
-  it("rewrites a direct push to per-lane fabric hosts, keeping the cache user and the LAN hosts", async () => {
+  it("rewrites a direct push to per-lane fabric hosts, keeping the cache user and no LAN host", async () => {
     const params = { name: "GLM-5.3", hosts: [`piresbruno@${host("DGX-2")}`], jobs: 4 };
     expect(await rewritePushHosts(deps, id("DGX-1"), params)).toEqual({
       name: "GLM-5.3",
       hosts: ["piresbruno@10.100.112.1", "piresbruno@10.100.113.1"],
       jobs: 4,
-      _lanHosts: [`piresbruno@${host("DGX-2")}`],
     });
   });
 
-  it("leaves non-adjacent, unknown, remediated and fallback pushes alone", async () => {
-    const lan = { name: "m", hosts: [host("DGX-3")] };
-    expect(await rewritePushHosts(deps, id("DGX-1"), lan)).toBe(lan);
-    const unknown = { name: "m", hosts: ["elsewhere.lan"] };
-    expect(await rewritePushHosts(deps, id("DGX-1"), unknown)).toBe(unknown);
-    const already = { name: "m", hosts: ["10.100.112.1"], _lanHosts: [host("DGX-2")] };
-    expect(await rewritePushHosts(deps, id("DGX-1"), already)).toBe(already);
-    // Review U2: a remediated re-push keeps the hosts whose keys were pinned.
-    const remediated = { name: "m", hosts: [host("DGX-2")], _remediated: true };
-    expect(await rewritePushHosts(deps, id("DGX-1"), remediated)).toBe(remediated);
-    const fallback = { name: "m", hosts: [host("DGX-2")], _fabricFallback: true };
-    expect(await rewritePushHosts(deps, id("DGX-1"), fallback)).toBe(fallback);
+  it("IRI-177: refuses every push that would leave the fabric", async () => {
+    // Ring: DGX-1 and DGX-3 have a node between them.
+    await expect(rewritePushHosts(deps, id("DGX-1"), { name: "m", hosts: [host("DGX-3")] })).rejects.toThrow(/DGX-1 has no up fabric link to DGX-3.*never uses the LAN/);
+    await expect(rewritePushHosts(deps, id("DGX-1"), { name: "m", hosts: ["elsewhere.lan"] })).rejects.toThrow(/not a registered node/);
+    await expect(rewritePushHosts(deps, id("DGX-1"), { name: "m", hosts: [] })).rejects.toThrow(/at least one destination host/);
+    await expect(rewritePushHosts(deps, id("DGX-1"), { name: "m", hosts: [host("DGX-2"), 7] })).rejects.toThrow(/at least one destination host/);
+    // The user part goes to ssh on the node: it must be a plain account name.
+    for (const user of ["-oProxyCommand=x", "a b", "", "a;b", "$(id)"]) {
+      await expect(rewritePushHosts(deps, id("DGX-1"), { name: "m", hosts: [`${user}@${host("DGX-2")}`] })).rejects.toThrow(/not a valid account name/);
+    }
+    // No topology is not a licence to use the LAN.
     const broken = { listNodes: async () => fixture.nodes, network: { topology: async () => Promise.reject(new Error("down")) } };
-    const p = { name: "m", hosts: [host("DGX-2")] };
-    expect(await rewritePushHosts(broken as never, id("DGX-1"), p)).toBe(p);
+    await expect(rewritePushHosts(broken as never, id("DGX-1"), { name: "m", hosts: [host("DGX-2")] })).rejects.toThrow(/topology is unavailable/);
+    await expect(rewritePushHosts({ listNodes: async () => fixture.nodes, network: null }, id("DGX-1"), { name: "m", hosts: [host("DGX-2")] })).rejects.toThrow(/topology is unavailable/);
+    // The old LAN markers cannot be used to get past the rule.
+    await expect(rewritePushHosts(deps, id("DGX-1"), { name: "m", hosts: [host("DGX-3")], _fabricFallback: true, _remediated: true })).rejects.toThrow(/no up fabric link/);
+    // A fabric address of a node the source is not cabled to is refused too.
+    await expect(rewritePushHosts(deps, id("DGX-3"), { name: "m", hosts: ["10.100.112.1"] })).resolves.toMatchObject({ hosts: ["10.100.114.1", "10.100.115.1"] });
+    await expect(rewritePushHosts(deps, id("DGX-4"), { name: "m", hosts: ["10.100.112.1"] })).rejects.toThrow(/DGX-4 has no up fabric link to DGX-2/);
+  });
+
+  it("keeps a remediated re-push on the fabric addresses whose keys were pinned", async () => {
+    // Review U2: the remediator pinned host keys for exactly these hosts.
+    const remediated = { name: "m", hosts: ["piresbruno@10.100.112.1", "piresbruno@10.100.113.1"], _remediated: true, _lanHosts: ["x"] };
+    expect(await rewritePushHosts(deps, id("DGX-1"), remediated)).toEqual({ name: "m", hosts: ["piresbruno@10.100.112.1", "piresbruno@10.100.113.1"], _remediated: true });
+    // A re-push given only one of the lanes stays on that lane.
+    expect(await rewritePushHosts(deps, id("DGX-1"), { name: "m", hosts: ["10.100.113.1"], _remediated: true })).toMatchObject({ hosts: ["10.100.113.1"] });
   });
 
   it("resolves registry hosts and fabric addresses to nodes", async () => {
@@ -97,7 +108,7 @@ describe("push remediation over the fabric", () => {
 
   const settle = () => new Promise((r) => setTimeout(r, 30));
 
-  it("falls back to the LAN hosts once when the fabric is unreachable", async () => {
+  it("IRI-177: an unreachable fabric destination gets no LAN retry", async () => {
     const { remediate, created } = remediator();
     remediate({
       jobId: "j1",
@@ -106,7 +117,7 @@ describe("push remediation over the fabric", () => {
       output: [{ seq: 0, line: "IRORI_PREFLIGHT (piresbruno@10.100.112.1): unreachable — Connection timed out" }],
     });
     await settle();
-    expect(created).toEqual([{ nodeId: id("DGX-1"), kind: "push", params: { name: "m", hosts: [`piresbruno@${host("DGX-2")}`], jobs: 4, _fabricFallback: true } }]);
+    expect(created).toEqual([]);
   });
 
   it("finds the destination by fabric address and pins the host key for every lane", async () => {
@@ -114,7 +125,7 @@ describe("push remediation over the fabric", () => {
     remediate({
       jobId: "j2",
       nodeId: id("DGX-1"),
-      params: { name: "m", hosts: ["piresbruno@10.100.112.1", "piresbruno@10.100.113.1"], jobs: 4, _lanHosts: [`piresbruno@${host("DGX-2")}`] },
+      params: { name: "m", hosts: ["piresbruno@10.100.112.1", "piresbruno@10.100.113.1"], jobs: 4, },
       output: [
         { seq: 0, line: "IRORI_PREFLIGHT (piresbruno@10.100.112.1): destination host key not pinned — the hub wires the pair automatically" },
         { seq: 1, line: "IRORI_PREFLIGHT (piresbruno@10.100.113.1): destination host key not pinned — the hub wires the pair automatically" },
@@ -133,5 +144,49 @@ describe("push remediation over the fabric", () => {
       ["10.100.113.1 ssh-ed25519 BBBB"],
     ]);
     expect(created.at(-1)!.params).toMatchObject({ hosts: ["piresbruno@10.100.112.1", "piresbruno@10.100.113.1"], _remediated: true });
+  });
+});
+
+/** IRI-181 (ADR-0025): the data transport is the hub's decision, off by default. */
+describe("push data transport", () => {
+  const params = { name: "m", hosts: ["op@10.100.112.1"], jobs: 8 };
+  const gate = (setting: "ssh" | "rsyncd", version: string | null) => ({ setting: async () => setting, sourceVersion: async () => version });
+
+  it("uses rsyncd only when switched on and the source modelctl supports it", async () => {
+    expect(await applyPushTransport(gate("rsyncd", "0.26.0"), params)).toEqual({ ...params, transport: "rsyncd" });
+    expect(await applyPushTransport(gate("rsyncd", "1.2.0"), params)).toEqual({ ...params, transport: "rsyncd" });
+    for (const version of ["0.25.1", null, "garbage", "0.26"]) expect(await applyPushTransport(gate("rsyncd", version), params)).toEqual(params);
+    expect(await applyPushTransport(gate("ssh", "0.26.0"), params)).toEqual(params);
+  });
+
+  it("never lets the caller choose the transport", async () => {
+    const asked = { ...params, transport: "rsyncd" };
+    expect(await applyPushTransport(gate("ssh", "0.26.0"), asked)).toEqual(params);
+    expect(await applyPushTransport(gate("rsyncd", "0.25.1"), asked)).toEqual(params);
+    expect(await applyPushTransport(gate("rsyncd", "0.26.0"), { ...params, transport: "anything" })).toEqual({ ...params, transport: "rsyncd" });
+  });
+
+  it("is consulted only for a push on a direct link, and a caller's value never survives", async () => {
+    const decide = async (p: Record<string, unknown>) => ({ ...p, transport: "rsyncd" });
+    // Ring fixture: DGX-1 and DGX-2 share a cable.
+    const direct = await rewritePushHosts(deps, id("DGX-1"), { name: "m", hosts: [`op@${host("DGX-2")}`], transport: "ssh" }, decide);
+    expect(direct).toEqual({ name: "m", hosts: ["op@10.100.112.1", "op@10.100.113.1"], transport: "rsyncd" });
+    // Without a decider, or for a caller that asked, there is no transport.
+    expect(await rewritePushHosts(deps, id("DGX-1"), { name: "m", hosts: [host("DGX-2")], transport: "rsyncd" })).toEqual({ name: "m", hosts: ["10.100.112.1", "10.100.113.1"] });
+    // A switched subnet is a fabric path for ADR-0024 but not a private cable.
+    const sw = { id: "sw", subnet: "10.9.0.0/24", members: [
+      { nodeId: id("DGX-1"), iface: "p9", ip: "10.9.0.1", mac: null, mtu: null, speedMbps: null, operState: "up", rdma: null },
+      { nodeId: id("DGX-3"), iface: "p9", ip: "10.9.0.3", mac: null, mtu: null, speedMbps: null, operState: "up", rdma: null },
+    ] };
+    const switched = { listNodes: async () => fixture.nodes, network: { topology: async () => ({ ...topology, switches: [sw], generatedAt: "x" }) } };
+    const called = vi.fn(decide);
+    expect(await rewritePushHosts(switched, id("DGX-1"), { name: "m", hosts: [host("DGX-3")], transport: "rsyncd" }, called)).toEqual({ name: "m", hosts: ["10.9.0.3"] });
+    expect(called).not.toHaveBeenCalled();
+  });
+
+  it("falls back to ssh when the setting or the version cannot be read", async () => {
+    const broken = async () => Promise.reject(new Error("db down"));
+    expect(await applyPushTransport({ setting: broken, sourceVersion: async () => "0.26.0" }, params)).toEqual(params);
+    expect(await applyPushTransport({ setting: async () => "rsyncd", sourceVersion: broken }, params)).toEqual(params);
   });
 });

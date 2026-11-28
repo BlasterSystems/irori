@@ -12,7 +12,7 @@ import { createEventFeed, EVENT_FEED_CAP } from "./events-feed.js";
 import { createAuditService, type AuditService } from "./audit.js";
 import { createEventJournalService, EVENT_JOURNAL_KEEP_DAYS, type EventJournalService } from "./event-journal.js";
 import { createAgentHub, type AgentHub } from "./hub.js";
-import { createJobsService, type JobSettledEvent, type JobsService, type PushBlockedEvent } from "./jobs-service.js";
+import { createJobsService, type JobSettledEvent, type JobsService } from "./jobs-service.js";
 import { createDownloadQueueService, type DownloadQueueService } from "./download-queue-service.js";
 import { createHfQuantsService } from "./hf-quants.js";
 import { createCardHintsService } from "./hf-card-hints.js";
@@ -48,11 +48,11 @@ import { createTokenLedgerEngine, pruneTokenLedger } from "./ledger.js";
 import { type CleanupEntry } from "./cleanup-service.js";
 import { createEnergyEngine } from "./energy.js";
 import { JobBusyError, JobDispatchError } from "./jobs-service.js";
-import { createPushRemediation } from "./push-remediation.js";
+import { createPushRemediation, type PushRemediation } from "./push-remediation.js";
 import { initOtel, shutdownOtel } from "./otel.js";
 import { log } from "./logger.js";
 import { installProcessGuards } from "./process-guards.js";
-import { createNetPeersSync, createNetworkService, nodeIdForHost, rewritePushHosts, type NetPeersSync, type NetworkService } from "./network-service.js";
+import { applyPushTransport, createNetPeersSync, createNetworkService, nodeIdForHost, rewritePushHosts, type NetPeersSync, type NetworkService } from "./network-service.js";
 import { createNetworkSettingsService, type NetworkSettingsService } from "./network-settings.js";
 import { createNetLive, type NetLiveService } from "./network-live.js";
 import { createNetworkTests, createNetworkTestStore, type NetworkTestsService } from "./network-tests.js";
@@ -107,6 +107,8 @@ const state: {
   jobs: JobsService | null;
   downloads: DownloadQueueService | null;
   setups: SetupsService | null;
+  /** IRI-178: repair state of failed pushes (in memory). */
+  pushRemediation: PushRemediation | null;
   bench: BenchService | null;
   analytics: AnalyticsService | null;
   cleanup: CleanupService | null;
@@ -157,6 +159,7 @@ const state: {
   jobs: null,
   downloads: null,
   setups: null,
+  pushRemediation: null,
   bench: null,
   analytics: null,
   cleanup: null,
@@ -204,6 +207,7 @@ const app = createApp({
   getAnalytics: () => state.analytics,
   getCleanup: () => state.cleanup,
   getInventory: () => state.inventory,
+  getPushRemediation: (jobId) => state.pushRemediation?.stateOf(jobId) ?? null,
   onCacheUserChanged: (nodeId) => void state.provisioner?.onCacheUserChanged(nodeId).catch(() => {}),
   getUsage: () => state.usage,
   getUsageClients: () => state.usageClients,
@@ -396,7 +400,10 @@ async function boot(): Promise<void> {
   let queueSettle: ((event: JobSettledEvent) => void) | null = null;
   // ADR-0014: the remediator needs the jobs service; fill the mutable hook
   // once the service exists (same pattern as queueSettle above).
-  let pushRemediation: ((event: PushBlockedEvent) => void) | null = null;
+  let pushRemediation: PushRemediation | null = null;
+  // IRI-178: the setups service is created after the remediator; its stage
+  // runner learns the repair outcome through this hook.
+  let onPushRemediated: ((jobId: string, outcome: { retryJobId: string } | { reason: string }) => Promise<void>) | null = null;
   const jobsService = createJobsService(dbHandle.db, (nodeId, msg) => hub === null ? false : hub.sendToNode(nodeId, msg), (e) => {
     sse.send({ type: "job", serverTimeMs: Date.now(), nodeId: e.nodeId, jobId: e.jobId, kind: e.kind, status: e.status, params: e.params, exitCode: e.exitCode, durationMs: e.durationMs });
     queueSettle?.(e);
@@ -405,8 +412,17 @@ async function boot(): Promise<void> {
     // IRI-028: a job starts from many places (download queue, setups, web
     // pages) — the Activity drawer must learn about all of them.
     sse.send({ type: "job", serverTimeMs: Date.now(), nodeId: e.nodeId, jobId: e.jobId, kind: e.kind, status: "running", params: e.params, exitCode: null, durationMs: null });
-  }, () => (state.modelctlPin === null ? Promise.resolve(null) : state.modelctlPin.get()), (e) => pushRemediation?.(e), (sourceId, params) =>
-    state.network === null ? Promise.resolve(params) : rewritePushHosts({ listNodes: () => store.list(), network: state.network }, sourceId, params));
+  }, () => (state.modelctlPin === null ? Promise.resolve(null) : state.modelctlPin.get()), (e) => pushRemediation?.(e), (sourceId, params) => {
+    return rewritePushHosts({ listNodes: () => store.list(), network: state.network }, sourceId, params, (routed) =>
+      applyPushTransport(
+        {
+          setting: async () => (state.networkSettings === null ? "ssh" : (await state.networkSettings.get()).pushTransport),
+          sourceVersion: async () => jobsService.syncModelctlVersion(sourceId, (await store.get(sourceId))?.cacheUser ?? null),
+        },
+        routed,
+      ),
+    );
+  });
 
   // IR-272: setup script paths for models-inventory params (stale-recipe
   // chip) — shared by the daily sweep and the provisioner.
@@ -440,8 +456,14 @@ async function boot(): Promise<void> {
     getNode: (id) => store.get(id),
     getNodes: () => store.list(),
     resolveNodeId: (host) => (state.network === null ? Promise.resolve(null) : nodeIdForHost({ listNodes: () => store.list(), network: state.network }, host)),
+    onOutcome: (jobId, outcome) => {
+      void onPushRemediated?.(jobId, outcome.state === "retried" ? { retryJobId: outcome.retryJobId } : { reason: outcome.reason }).catch((err) =>
+        log.warn(`push remediation: transfer stage update failed: ${err instanceof Error ? err.message : String(err)}`),
+      );
+    },
     log: (message) => log.info(message),
   });
+  state.pushRemediation = pushRemediation;
 
   const downloadQueue = createDownloadQueueService({
     db: dbHandle.db,
@@ -482,8 +504,11 @@ async function boot(): Promise<void> {
     getStoreView: async (nodeId) =>
       (await state.inventory?.get(nodeId).catch(() => null))?.report?.store ?? jobsService.lastStoreView(nodeId),
     getSyncModelctlVersion: (nodeId, cacheUser) => jobsService.syncModelctlVersion(nodeId, cacheUser),
+    isPushBeingRepaired: (jobId) => pushRemediation?.stateOf(jobId)?.state === "wiring",
+    getTopology: () => (state.network === null ? Promise.reject(new Error("network service unavailable")) : state.network.topology()),
     log: (message) => log.info(message),
   });
+  onPushRemediated = (jobId, outcome) => setupsService.onPushRemediated(jobId, outcome);
 
   // IRI-082: curated recipe catalog — seeds upsert on boot; installs stage
   // scripts on-node (sha256-verified) and settle into a wizard draft.

@@ -14,12 +14,18 @@ export const networkSettingsSchema = z.object({
   liveEnabled: z.boolean(),
   /** S4: agent prober interval in seconds; 0 disables it. */
   probeIntervalS: z.number().int().min(0).max(3600),
+  /**
+   * IRI-181 (ADR-0025): how a push moves its bulk data. `ssh` (default)
+   * keeps everything on ssh. `rsyncd` sends the data to a one-shot rsync
+   * daemon on the fabric: faster and NOT encrypted, so it is opt-in.
+   */
+  pushTransport: z.enum(["ssh", "rsyncd"]),
 });
 export type NetworkSettings = z.infer<typeof networkSettingsSchema>;
 
 export const networkSettingsPatchSchema = networkSettingsSchema.partial().strict();
 
-export const NETWORK_SETTINGS_DEFAULTS: NetworkSettings = { testsEnabled: true, liveEnabled: true, probeIntervalS: 10 };
+export const NETWORK_SETTINGS_DEFAULTS: NetworkSettings = { testsEnabled: true, liveEnabled: true, probeIntervalS: 10, pushTransport: "ssh" };
 
 // ---------------------------------------------------------------------------
 // IRI-164 (ADR-0021): opt-in live RoCE rates — leased, SSE-only.

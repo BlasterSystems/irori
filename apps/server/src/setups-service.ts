@@ -8,6 +8,8 @@ import {
   modelIdMatches,
   parseTransferProgress,
   pickStoreNode,
+  PUSH_STREAMS_DEFAULT,
+  rankPushSources,
   setupInfoSchema,
   setupNodeSchema,
   transferStageSchema,
@@ -26,6 +28,7 @@ import {
   syncNeedsVisibleLink,
   STORE_LINK_HIDDEN_REASON,
   type InventoryStore,
+  type Topology,
 } from "@irori/core";
 import { nodes, setupRuns, setups, setupTransfers, type Db, type NodeRecord } from "@irori/db";
 import type { Rings } from "./rings.js";
@@ -72,6 +75,12 @@ export interface SetupsService {
   cancelTransfer(transferId: string): Promise<boolean>;
   onJobOutput(nodeId: string, jobId: string, seq: number, line: string): Promise<void>;
   onJobDone(nodeId: string, jobId: string, status: string, exitCode: number | null): Promise<void>;
+  /**
+   * IRI-178: the hub finished repairing a failed push (ADR-0014). A transfer
+   * stage waiting on that job moves to the re-push, or fails with the reason
+   * when the repair gave up.
+   */
+  onPushRemediated(jobId: string, outcome: { retryJobId: string } | { reason: string }): Promise<void>;
   /** Re-attaches transfers that were running when the server restarted. */
   recover(): Promise<void>;
 }
@@ -91,6 +100,10 @@ export interface SetupsServiceDeps {
   /** IRI-175: the node's reported modelctl version for the user a sync
    *  runs as (null = unknown). */
   getSyncModelctlVersion?: (nodeId: string, cacheUser: string | null) => Promise<string | null>;
+  /** IRI-178: true while the hub is repairing this failed push and will re-run it. */
+  isPushBeingRepaired?: (jobId: string) => boolean;
+  /** IRI-177 (ADR-0024): the fabric topology; absent or failing = no push route. */
+  getTopology?: () => Promise<Pick<Topology, "links" | "switches" | "nodes">>;
   log?: (message: string) => void;
 }
 
@@ -308,6 +321,8 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
   const liveTransfers = new Map<string, { stages: TransferStage[]; setupId: string }>();
   const stageByJob = new Map<string, { transferId: string; index: number }>();
   const stageWaiters = new Map<string, { resolve: (status: string) => void }>();
+  /** IRI-178: transfers cancelled while their push stage was being repaired. */
+  const cancelDuringRepair = new Set<string>();
   const lastProgressEmit = new Map<string, number>();
   let tickCount = 0;
 
@@ -335,6 +350,27 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
     } satisfies SseEvent);
   };
 
+  /**
+   * Skips what depended on the failed stage `i`: later stages for the same
+   * target, and (IRI-177) pushes whose SOURCE is a target that never got the
+   * model — and, in turn, what depended on those.
+   */
+  const skipDependents = (stages: TransferStage[], i: number): void => {
+    const failedTarget = stages[i]!.targetId;
+    if (failedTarget === null) return;
+    const without = new Set([failedTarget]);
+    for (let j = i + 1; j < stages.length; j++) {
+      const later = stages[j]!;
+      if (later.status !== "pending" || later.targetId === null) continue;
+      const sameTarget = without.has(later.targetId);
+      const lostSource = later.kind === "push" && without.has(later.nodeId);
+      if (!sameTarget && !lostSource) continue;
+      later.status = "skipped";
+      if (lostSource) later.error = "its source did not receive the model";
+      without.add(later.targetId);
+    }
+  };
+
   const runStages = async (transferId: string, setupId: string, stages: TransferStage[], from: number): Promise<void> => {
     const finalize = async (): Promise<void> => {
       const finalStatus: TransferInfo["status"] = stages.some((s) => s.status === "canceled")
@@ -344,6 +380,7 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
           : "succeeded";
       await persistStages(transferId, stages, finalStatus, true);
       liveTransfers.delete(transferId);
+      cancelDuringRepair.delete(transferId);
     };
     for (let i = from; i < stages.length; i++) {
       const stage = stages[i]!;
@@ -359,12 +396,7 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
         deps.log?.(`transfer ${transferId} stage ${i} failed: ${stage.error}`);
         // Same per-target semantics as a failed stage below: only the failed
         // target's own chain is skipped; other targets keep running.
-        for (let j = i + 1; j < stages.length; j++) {
-          const later = stages[j]!;
-          if (later.status === "pending" && later.targetId !== null && later.targetId === stage.targetId) {
-            later.status = "skipped";
-          }
-        }
+        skipDependents(stages, i);
         if (stages.every((s) => s.status !== "pending")) break;
         continue;
       }
@@ -380,8 +412,11 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
       deps.log?.(`transfer ${transferId} stage ${i}: job ${jobId} (${stage.kind} on ${stage.nodeId})`);
 
       const result = await outcome;
-      stageByJob.delete(jobId);
-      stageWaiters.delete(jobId);
+      // IRI-178: a repaired push re-keyed the stage to its re-run.
+      for (const id of new Set([jobId, stage.jobId ?? jobId])) {
+        stageByJob.delete(id);
+        stageWaiters.delete(id);
+      }
       stage.status = result === "succeeded" ? "succeeded" : result === "canceled" ? "canceled" : "failed";
       if (stage.status === "failed" && stage.error === null) stage.error = "transfer job failed";
       emitStage(transferId, setupId, stages, i);
@@ -389,12 +424,7 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
 
       // A failed/canceled stage stops ITS target's chain — later stages for
       // the same target depend on it; other targets are unaffected.
-      for (let j = i + 1; j < stages.length; j++) {
-        const later = stages[j]!;
-        if (later.status === "pending" && later.targetId !== null && later.targetId === stage.targetId) {
-          later.status = "skipped";
-        }
-      }
+      skipDependents(stages, i);
       // Finalize only when nothing is left to run anywhere.
       if (stages.every((s) => s.status !== "pending")) break;
     }
@@ -999,14 +1029,8 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
         stages.push({ label, targetId, nodeId, kind, params, jobId: null, status: "pending", progress: null, error: null });
       };
 
-      // Pass 1: NAS-mounting targets sync from the store; they become push
-      // sources for pass 2 (the staged NAS→head→worker chain). Sync on the
-      // store node itself is a local disk copy and always stays. Every other
-      // NAS-mounting target defers to pass 2 when a reachable node already
-      // holds the model locally — the CX7 push beats the SMB store hop
-      // (IR-100, same policy as planPlacement).
       // IRI-173: a target that sees the store link as a directory cannot
-      // sync-local — it falls through to pass 2 (push, else HF download).
+      // sync-local — it waits for a push, else an HF download.
       const linkHidden = new Set<string>();
       for (const targetId of targetNodeIds) {
         const node = byId.get(targetId);
@@ -1018,21 +1042,17 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
         const view = (await deps.getStoreView?.(targetId).catch(() => null)) ?? null;
         if (storeLinkVisible(view, modelEntry?.name ?? shortName(row.model)) === false) linkHidden.add(targetId);
       }
-      const nasTargets: string[] = [];
-      for (const targetId of targetNodeIds) {
-        const target = byId.get(targetId);
-        if (target && !holderIds.has(targetId) && modelEntry !== null && target.nasRoot !== null && !linkHidden.has(targetId)) {
-          const holderReachable =
-            targetId !== nasNode?.id &&
-            allNodes.some((n) => holderIds.has(n.id) && n.id !== targetId && n.enabled && online.has(n.id));
-          if (holderReachable) continue;
-          pushStage(`NAS → ${target.name} (sync)`, targetId, targetId, "sync-local", { name: row.model });
-          nasTargets.push(targetId);
-        }
-      }
-      // Pass 2: everything else pushes from a holder — a node that already
-      // holds the model, or a NAS-mounting target planned above (it will hold
-      // it once its sync completes). Last resort: a direct HF download.
+
+      // IRI-177 (ADR-0024): a push never uses the LAN. A target is pushed to
+      // only from a node with an up fabric path to it; no topology = no push.
+      const topology = (await deps.getTopology?.().catch(() => null)) ?? null;
+      const usable = (id: string): boolean => {
+        const n = byId.get(id);
+        return n !== undefined && n.enabled && online.has(id);
+      };
+      /** Nodes that hold the model now or will once their planned stage ran. */
+      const sources = new Set([...holderIds].filter(usable));
+      const pending = new Set<string>();
       for (const targetId of targetNodeIds) {
         const target = byId.get(targetId);
         if (!target) {
@@ -1042,21 +1062,60 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
           last.error = "node not found";
           continue;
         }
-        if (holderIds.has(targetId) || nasTargets.includes(targetId)) continue; // covered
-
-        const source =
-          allNodes.find((n) => holderIds.has(n.id) && n.id !== targetId && n.enabled && online.has(n.id)) ??
-          allNodes.find((n) => nasTargets.includes(n.id) && n.enabled && online.has(n.id));
-        if (source !== undefined) {
-          // IR-101: dial the destination's cache user so the remote receive
-          // lands in that user's HF cache (modelctl ssh user == cache owner).
-          pushStage(`${source.name} → ${target.name} (push)`, targetId, source.id, "push", {
-            name: row.model,
-            hosts: [target.cacheUser ? `${target.cacheUser}@${target.host}` : target.host],
-            jobs: 4,
-          });
-          continue;
+        if (!holderIds.has(targetId)) pending.add(targetId);
+      }
+      const canSync = (id: string): boolean => {
+        const n = byId.get(id);
+        return n !== undefined && modelEntry !== null && n.nasRoot !== null && !linkHidden.has(id);
+      };
+      const planSync = (id: string): void => {
+        pushStage(`NAS → ${byId.get(id)!.name} (sync)`, id, id, "sync-local", { name: row.model });
+        pending.delete(id);
+        if (usable(id)) sources.add(id);
+      };
+      // Waves: a target cabled to a source is pushed to and becomes a source
+      // for the next wave, so a model reaches a node two hops away through
+      // the target between them. The CX7 push beats the SMB store hop (IR-100).
+      const planPushWaves = (): void => {
+        for (;;) {
+          // One wave: every target a current source reaches. The targets it
+          // feeds become sources only for the NEXT wave, and a node that
+          // already holds the model is preferred over one that will only
+          // hold it after its own stage — so no target waits on a chain
+          // when a real holder is cabled to it.
+          const wave: string[] = [];
+          for (const targetId of [...pending]) {
+            if (topology === null) continue;
+            const ready = [...sources];
+            const sourceId =
+              rankPushSources(topology, targetId, ready.filter((id) => holderIds.has(id)))[0] ?? rankPushSources(topology, targetId, ready)[0];
+            if (sourceId === undefined) continue;
+            const target = byId.get(targetId)!;
+            // IR-101: dial the destination's cache user so the remote receive
+            // lands in that user's HF cache (modelctl ssh user == cache owner).
+            // The hub rewrites the host to the fabric addresses at dispatch.
+            pushStage(`${byId.get(sourceId)!.name} → ${target.name} (push)`, targetId, sourceId, "push", {
+              name: row.model,
+              hosts: [target.cacheUser ? `${target.cacheUser}@${target.host}` : target.host],
+              jobs: PUSH_STREAMS_DEFAULT,
+            });
+            pending.delete(targetId);
+            wave.push(targetId);
+          }
+          if (wave.length === 0) return;
+          for (const id of wave) if (usable(id)) sources.add(id);
         }
+      };
+      // The store node's own sync is a local disk copy and always stays.
+      if (nasNode !== null && pending.has(nasNode.id) && canSync(nasNode.id)) planSync(nasNode.id);
+      planPushWaves();
+      // Targets no push reaches sync from the store (the only transfer
+      // allowed on Ethernet), then may feed further pushes.
+      for (const targetId of [...pending]) if (canSync(targetId)) planSync(targetId);
+      planPushWaves();
+      // Last resorts for what is left.
+      for (const targetId of [...pending]) {
+        const target = byId.get(targetId)!;
         if (linkHidden.has(targetId)) {
           // IRI-173/IRI-174: nothing to push from, the node cannot sync, and
           // an HF download here would write the store through its mount
@@ -1105,7 +1164,12 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
       if (!live) return false;
       const [, state] = live;
       const running = state.stages.find((s) => s.status === "running" && s.jobId !== null);
-      if (running?.jobId) await deps.jobs.cancel(running.jobId);
+      if (running?.jobId) {
+        // IRI-178: a push the hub is repairing has no live job to cancel —
+        // remember the request; onPushRemediated honours it.
+        if (deps.isPushBeingRepaired?.(running.jobId) === true) cancelDuringRepair.add(transferId);
+        else await deps.jobs.cancel(running.jobId);
+      }
       // The stage waiter resolves "canceled" via onJobDone.
       return true;
     },
@@ -1134,6 +1198,9 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
       // generic stage bookkeeping for transfers that were recovered.
       const waiter = stageWaiters.get(jobId);
       if (waiter) {
+        // IRI-178: a push the hub is repairing has not failed yet — the
+        // stage waits for onPushRemediated (the re-run, or the reason).
+        if (status === "failed" && deps.isPushBeingRepaired?.(jobId) === true) return;
         waiter.resolve(status);
         return;
       }
@@ -1145,6 +1212,40 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
           emitStage(ref.transferId, live.setupId, live.stages, ref.index);
         }
         stageByJob.delete(jobId);
+      }
+    },
+
+    async onPushRemediated(jobId, outcome) {
+      const waiter = stageWaiters.get(jobId);
+      const ref = stageByJob.get(jobId);
+      if (waiter === undefined || ref === undefined) return; // not a transfer stage
+      const live = liveTransfers.get(ref.transferId);
+      const stage = live?.stages[ref.index];
+      const canceled = cancelDuringRepair.delete(ref.transferId);
+      if ("reason" in outcome) {
+        if (stage !== undefined && !canceled) stage.error = `push repair stopped: ${outcome.reason}`;
+        waiter.resolve(canceled ? "canceled" : "failed");
+        return;
+      }
+      // Move the stage to the re-run before anything else can settle it.
+      stageWaiters.delete(jobId);
+      stageByJob.delete(jobId);
+      stageWaiters.set(outcome.retryJobId, waiter);
+      stageByJob.set(outcome.retryJobId, ref);
+      if (live === undefined || stage === undefined) return;
+      stage.jobId = outcome.retryJobId;
+      stage.progress = null;
+      emitStage(ref.transferId, live.setupId, live.stages, ref.index);
+      deps.log?.(`transfer ${ref.transferId} stage ${ref.index}: push repaired, now job ${outcome.retryJobId}`);
+      // The owner cancelled the transfer during the repair: stop the re-run;
+      // its job-done settles the stage as canceled.
+      if (canceled) {
+        await deps.jobs.cancel(outcome.retryJobId);
+        return;
+      }
+      // Never write "running" over a transfer the re-run already finished.
+      if (liveTransfers.get(ref.transferId) === live && stage.status === "running") {
+        await persistStages(ref.transferId, live.stages, "running", false);
       }
     },
 

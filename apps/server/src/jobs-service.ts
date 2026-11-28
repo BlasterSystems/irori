@@ -1,7 +1,7 @@
 import { and, desc, eq, inArray, isNull, notInArray, sql } from "drizzle-orm";
 import { cleanupRuns, jobOutput, jobs, modelMeta, nodeInventory, nodeModels, nodes, settings } from "@irori/db";
 import type { Db } from "@irori/db";
-import { hygieneResultSchemaFor, jobKindSchema, compareVersions, nodeInventorySchema, parseTransferProgress, pickStoreNode, storeViewSafeForWrites, syncNeedsVisibleLink, pickSyncModelctlVersion, isStoreWrite, STORE_WRITER_UNAVAILABLE_REASON, type InventoryStore, type NodeInventory, type ScannedModel, type TransferProgress } from "@irori/core";
+import { hygieneResultSchemaFor, jobKindSchema, compareVersions, nodeInventorySchema, parseTransferProgress, pickStoreNode, storeViewSafeForWrites, syncNeedsVisibleLink, pickSyncModelctlVersion, isStoreWrite, pushStreamsOf, PUSH_STREAMS_DEFAULT, PUSH_STREAMS_MAX, PUSH_STREAMS_MIN, STORE_WRITER_UNAVAILABLE_REASON, type InventoryStore, type NodeInventory, type ScannedModel, type TransferProgress } from "@irori/core";
 import { isUniqueViolation } from "./pg.js";
 
 /**
@@ -104,7 +104,7 @@ export async function reconcilePresenceFromInventory(db: Db, nodeId: string, rep
  * (version null) is converged too — skipping it left the user permanently
  * stuck ("unknown local cache user" on every per-user job). IR-272: with no
  * hub pin a missing binary is still installed — at the agent's own default
- * pin (0.25.1) — while below-pin upgrades wait for a pin. Silent skips (busy
+ * pin (0.26.0) — while below-pin upgrades wait for a pin. Silent skips (busy
  * node, offline agent) wait for the next inventory read; the install job
  * itself skips without a transfer when the version satisfies the gate, so a
  * stale env pin can never downgrade a newer binary.
@@ -244,6 +244,8 @@ export interface JobsService {
   /** Same rows ordered by first_seen_at descending (recently-added default). */
   listModelsByRecent(): Promise<Array<{ name: string; repository: string; runtime: string; bytes: number; firstSeenAt: Date; updatedAt: Date; meta: unknown }>>;
   findModel(name: string): Promise<{ name: string; repository: string; runtime: string; bytes: number; firstSeenAt: Date; updatedAt: Date } | null>;
+  /** IRI-177: node ids that hold the one active job slot right now. */
+  activeNodeIds(): Promise<Set<string>>;
   /** Node ids where a succeeded transfer (sync/download/push source) left the model. */
   presentNodesFor(name: string): Promise<string[]>;
   /** IRI-173: the store view of the node's last report, kept after a
@@ -281,15 +283,15 @@ export class JobDispatchError extends Error {}
 
 const ACTIVE = ["queued", "running"] as const;
 
-/** IR-131: rsync streams a transfer job runs with. push defaults to 4 (IR-121
- *  fleet default — every hub path passes jobs: 4); sync-local defaults to 1.
+/** IR-131: rsync streams a transfer job runs with. push defaults to
+ *  PUSH_STREAMS_DEFAULT (IRI-179 — the hub sets it at dispatch); sync-local defaults to 1.
  *  Multi-stream output interleaves per-stream progress2 lines, so the hub
  *  refuses to parse a "percent of one stream" for it. */
 function transferStreams(kind: string, params: unknown): number {
   if (kind !== "sync-local" && kind !== "push") return 1;
   const jobsParam = ((params ?? {}) as { jobs?: unknown }).jobs;
   if (typeof jobsParam === "number" && Number.isFinite(jobsParam) && jobsParam >= 1) return Math.floor(jobsParam);
-  return kind === "push" ? 4 : 1;
+  return kind === "push" ? PUSH_STREAMS_DEFAULT : 1;
 }
 
 /** Result of a cancel request (IR-131). The row is NOT terminal until the
@@ -369,7 +371,8 @@ export function createJobsService(
   getModelctlPin?: () => Promise<string | null>,
   /** ADR-0014: a failed push whose preflight reported a provisionable gap. */
   onPushBlocked?: (event: PushBlockedEvent) => void,
-  /** IRI-167 (ADR-0021): rewrite push hosts to direct fabric addresses. */
+  /** IRI-167 / IRI-177 (ADR-0024): rewrite push hosts to fabric addresses; throws
+   *  JobDispatchError when the destination has no fabric path from the source. */
   rewritePushParams?: (sourceNodeId: string, params: Record<string, unknown>) => Promise<Record<string, unknown>>,
 ): JobsService {
   /** IR-272: last auto-dispatched modelctl-install per node and user. */
@@ -409,7 +412,15 @@ export function createJobsService(
     },
     async create(nodeId, kind, params) {
       jobKindSchema.parse(kind);
-      if (kind === "push" && rewritePushParams !== undefined) params = await rewritePushParams(nodeId, params);
+      if (kind === "push") {
+        // IRI-179: one validated stream count for every push entry point.
+        const streams = pushStreamsOf(params.jobs);
+        if (streams === null) {
+          throw new JobDispatchError(`push refused: jobs must be a whole number from ${PUSH_STREAMS_MIN} to ${PUSH_STREAMS_MAX}`);
+        }
+        params = { ...params, jobs: streams };
+        if (rewritePushParams !== undefined) params = await rewritePushParams(nodeId, params);
+      }
       const [active] = await db
         .select({ id: jobs.id, kind: jobs.kind, params: jobs.params })
         .from(jobs)
@@ -677,11 +688,10 @@ export function createJobsService(
           .where(eq(jobOutput.jobId, jobId))
           .orderBy(desc(jobOutput.seq))
           .limit(MAX_OUTPUT_LINES);
+        // IRI-177 (ADR-0024): an unreachable fabric destination is not
+        // remediable — there is no LAN retry; the classified line stands.
         const parsed = parsePushBlocked(output.reverse());
-        // IRI-167: a fabric push whose destination did not answer gets one LAN retry.
-        const fabricUnreachable =
-          (row.params as { _lanHosts?: unknown } | null)?._lanHosts !== undefined && output.some((o) => /^IRORI_PREFLIGHT \(.*\): unreachable/.test(o.line));
-        if ((parsed !== null && (row.params as { _remediated?: unknown } | null)?._remediated !== true) || fabricUnreachable) {
+        if (parsed !== null && (row.params as { _remediated?: unknown } | null)?._remediated !== true) {
           try {
             onPushBlocked({ jobId, nodeId, params: (row.params ?? {}) as Record<string, unknown>, output });
           } catch {
@@ -825,6 +835,11 @@ export function createJobsService(
         if (parsed.data.local.some((cache) => cache.models.some((m) => m.name === name))) ids.add(row.nodeId);
       }
       return [...ids];
+    },
+
+    async activeNodeIds() {
+      const rows = await db.select({ nodeId: jobs.nodeId }).from(jobs).where(inArray(jobs.status, [...ACTIVE]));
+      return new Set(rows.map((r) => r.nodeId));
     },
 
     async reapOffline(onlineNodes) {
