@@ -292,6 +292,9 @@ describe("push sources follow the fabric (IRI-177, ADR-0024)", () => {
     expect(fabricHostsFor(t, N(3), N(1))).toEqual([]);
     expect(rankPushSources(t, N(1), [N(2), N(3)])).toEqual([N(2)]);
     expect(rankPushSources(t, N(3), [N(1), N(2)])).toEqual([N(2)]);
+    // Idle beats more lanes: S3 has two lanes to S2 but is busy, S1 has one.
+    expect(rankPushSources(t, N(2), [N(1), N(3)])).toEqual([N(3), N(1)]);
+    expect(rankPushSources(t, N(2), [N(1), N(3)], new Set([N(3)]))).toEqual([N(1), N(3)]);
     expect(fabricHostsFor(t, N(1), N(1))).toEqual([]);
   });
 

@@ -446,7 +446,7 @@ export function deriveTopology(input: TopologyInput): Topology {
     warnings.push({
       code: "push-not-on-fabric",
       severity: "info",
-      message: `${offFabric.map((n) => n.name).join(", ")} ${offFabric.length === 1 ? "is" : "are"} registered by a management-LAN address. Pushes use the fabric only between directly cabled Sparks.`,
+      message: `${offFabric.map((n) => n.name).join(", ")} ${offFabric.length === 1 ? "is" : "are"} registered by a management-LAN address. Pushes never dial it: they use the fabric addresses of cabled Sparks (ADR-0024).`,
       nodeIds: offFabric.map((n) => n.id),
     });
   }
@@ -531,7 +531,7 @@ export function fabricHostsFor(topology: Pick<Topology, "links"> & Partial<Pick<
 /**
  * IRI-177 (ADR-0024): the holders that may push to `targetId`, best first.
  * A holder qualifies only with an up fabric path to the target; the order is
- * most fabric addresses (up lanes), then idle before busy, then node name.
+ * idle before busy, then most fabric addresses (up lanes), then node name.
  */
 export function rankPushSources(
   topology: Pick<Topology, "links"> & Partial<Pick<Topology, "switches" | "nodes">>,
@@ -544,7 +544,7 @@ export function rankPushSources(
     .filter((id) => id !== targetId)
     .map((id) => ({ id, lanes: fabricHostsFor(topology, id, targetId).length }))
     .filter((h) => h.lanes > 0)
-    .sort((x, y) => y.lanes - x.lanes || Number(busy.has(x.id)) - Number(busy.has(y.id)) || nameOf(x.id).localeCompare(nameOf(y.id)) || x.id.localeCompare(y.id))
+    .sort((x, y) => Number(busy.has(x.id)) - Number(busy.has(y.id)) || y.lanes - x.lanes || nameOf(x.id).localeCompare(nameOf(y.id)) || x.id.localeCompare(y.id))
     .map((h) => h.id);
 }
 

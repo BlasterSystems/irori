@@ -52,6 +52,10 @@ describe("fabric push hosts", () => {
     await expect(rewritePushHosts(deps, id("DGX-1"), { name: "m", hosts: ["elsewhere.lan"] })).rejects.toThrow(/not a registered node/);
     await expect(rewritePushHosts(deps, id("DGX-1"), { name: "m", hosts: [] })).rejects.toThrow(/at least one destination host/);
     await expect(rewritePushHosts(deps, id("DGX-1"), { name: "m", hosts: [host("DGX-2"), 7] })).rejects.toThrow(/at least one destination host/);
+    // The user part goes to ssh on the node: it must be a plain account name.
+    for (const user of ["-oProxyCommand=x", "a b", "", "a;b", "$(id)"]) {
+      await expect(rewritePushHosts(deps, id("DGX-1"), { name: "m", hosts: [`${user}@${host("DGX-2")}`] })).rejects.toThrow(/not a valid account name/);
+    }
     // No topology is not a licence to use the LAN.
     const broken = { listNodes: async () => fixture.nodes, network: { topology: async () => Promise.reject(new Error("down")) } };
     await expect(rewritePushHosts(broken as never, id("DGX-1"), { name: "m", hosts: [host("DGX-2")] })).rejects.toThrow(/topology is unavailable/);

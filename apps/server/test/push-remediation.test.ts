@@ -104,7 +104,7 @@ describe("push remediation state", () => {
     remediate(blocked("j2"));
     await settled();
     expect(created.some((c) => c.kind === "push")).toBe(false);
-    expect(remediate.stateOf("j2")).toEqual({ state: "gave-up", reason: "transfer-key-authorize on the destination did not succeed (see that job's output)" });
+    expect(remediate.stateOf("j2")).toEqual({ state: "gave-up", reason: "transfer-key-authorize on the destination: failed (see that job's output)" });
     expect(outcomes).toHaveLength(1);
   });
 

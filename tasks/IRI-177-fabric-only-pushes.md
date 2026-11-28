@@ -98,6 +98,6 @@ Filled in at the end of the branch; see `docs/branches/feat/iri-177-fabric-only-
 ## Completion summary
 
 - **Technical decisions:** Refusal at dispatch rather than in each caller. Readiness gate: requirements came from the owner in the research session; blast radius is push dispatch, placement and setup transfers; rollback is a revert.
-- **Known limitations:** A node whose snapshot is stale looks uncabled and its pushes are refused. A later wave of a setup transfer still runs if the earlier target's push failed, and then fails in its own preflight or in modelctl.
+- **Known limitations:** A node whose snapshot is stale looks uncabled and its pushes are refused. A fleet whose agents report no fabric interfaces can no longer push at all (store sync only).
 - **Deployment notes:** Hub only.
 - **Follow-ups:** IRI-182 (proposed): a finished push should mark the destination as holding the model.

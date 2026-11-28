@@ -159,6 +159,9 @@ export async function rewritePushHosts(
     const at = target.indexOf("@");
     const user = at >= 0 ? target.slice(0, at) : null;
     const host = at >= 0 ? target.slice(at + 1) : target;
+    // The agent hands each host to ssh: a user part must be a plain account
+    // name, never something ssh could read as an option.
+    if (user !== null && !SSH_USER_RE.test(user)) throw new JobDispatchError("push refused: the destination user is not a valid account name");
     const destId = nodes.find((n) => n.host === host)?.id ?? nodeForFabricIp(topology, host);
     if (destId === null) throw new JobDispatchError(`push refused: ${host} is not a registered node or one of its fabric addresses`);
     const ips = fabricHostsFor(topology, sourceId, destId);
@@ -179,6 +182,7 @@ export async function rewritePushHosts(
   return { ...rest, hosts: out };
 }
 
+const SSH_USER_RE = /^[a-z_][a-z0-9_.-]{0,31}$/i;
 const NO_TOPOLOGY = "the fabric topology is unavailable, and a push never uses the LAN (ADR-0024)";
 
 /** IRI-167: resolve a push target host (registry host or fabric address) to its node id. */

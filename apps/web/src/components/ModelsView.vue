@@ -1224,14 +1224,18 @@ let deleteReloadTimer: ReturnType<typeof setTimeout> | undefined;
 async function openJob(id: string): Promise<void> {
   clearInterval(jobPoll);
   const seq = ++jobSeq;
+  let opened: JobDetail;
   try {
-    job.value = await fetchJob(id);
+    opened = await fetchJob(id);
   } catch (err) {
     if (seq !== jobSeq) return;
     jobError.value = err instanceof Error ? err.message : String(err);
     return;
   }
-  if (seq !== jobSeq) return; // a newer drawer opened while fetching
+  // A newer drawer opened, or the sheet was closed, while fetching: an
+  // automatic follow (IRI-178) must not bring a closed sheet back.
+  if (seq !== jobSeq) return;
+  job.value = opened;
   // Track the transfer for the persistent op bar (IR-131).
   if (["sync-local", "push", "download-queue"].includes(job.value.job.kind)) {
     lastTransferId.value = job.value.job.id;

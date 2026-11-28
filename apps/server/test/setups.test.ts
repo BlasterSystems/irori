@@ -42,7 +42,9 @@ interface Harness {
   /** IRI-173: per-node inventory store views (absent = no report). */
   storeViews: Map<string, InventoryStore>;
   /** IRI-175: the modelctl version every node reports for its sync user. */
-  pin: { value: string | null };  /** IRI-178: push job ids the hub is repairing right now. */
+  pin: { value: string | null };  /** IRI-178: job ids the service asked to cancel. */
+  canceled: string[];
+  /** IRI-178: push job ids the hub is repairing right now. */
   repairing: Set<string>;
   /** IRI-177: fabric cabling — "mesh" (every pair), explicit pairs, or null (no topology). */
   fabric: { value: "mesh" | Array<[string, string]> | null };
@@ -59,6 +61,7 @@ function makeHarness(db: DbHandle["db"], rings: Rings, sse: Pick<SseHub, "send">
   const pin: { value: string | null } = { value: null };
   const fabric: Harness["fabric"] = { value: "mesh" };
   const repairing = new Set<string>();
+  const canceled: string[] = [];
   const fakeTopology = async (): Promise<Pick<Topology, "links" | "switches" | "nodes">> => {
     if (fabric.value === null) throw new Error("no topology");
     const all = await myNodes();
@@ -106,7 +109,10 @@ function makeHarness(db: DbHandle["db"], rings: Rings, sse: Pick<SseHub, "send">
         void params;
         return job as never;
       },
-      cancel: async () => true,
+      cancel: async (jobId: string) => {
+        canceled.push(jobId);
+        return true;
+      },
       findModel: async (name) => catalog.get(name) ?? null,
       presentNodesFor: async (name) => [...(holders.get(name) ?? [])],
     },
@@ -116,7 +122,7 @@ function makeHarness(db: DbHandle["db"], rings: Rings, sse: Pick<SseHub, "send">
     isPushBeingRepaired: (jobId) => repairing.has(jobId),
     log: () => {},
   };
-  return { service: createSetupsService(deps), sent, refreshed, online, created, holders, catalog, storeViews, pin, fabric, repairing };
+  return { service: createSetupsService(deps), sent, refreshed, online, created, holders, catalog, storeViews, pin, fabric, repairing, canceled };
 }
 
 interface Ids {
@@ -893,6 +899,8 @@ d("setups service", () => {
     expect(stage.kind).toBe("push");
     await waitFor(() => stage.jobId !== null);
     const first = stage.jobId!;
+    // Let the runner's own write of the first job id land before the re-key.
+    await waitFor(async () => (await persisted(transfer.id)).stages[0]!.jobId === first);
     ctx.repairing.add(first);
     await ctx.service.onJobDone(stage.nodeId, first, "failed", 1);
     expect(stage.status).toBe("running");
@@ -919,6 +927,33 @@ d("setups service", () => {
     await ctx.service.onPushRemediated(stage2.jobId!, { reason: "transfer-key-authorize on the destination did not succeed" });
     await waitFor(async () => (await persisted(second.id)).status === "failed");
     expect((await persisted(second.id)).stages[0]!.error).toBe("push repair stopped: transfer-key-authorize on the destination did not succeed");
+
+    // Cancelled while the hub repairs: the re-run is stopped, not started.
+    const cancelled = await ctx.service.createTransfer(setup.id, [ids.worker]);
+    const stage3 = cancelled.stages[0]!;
+    await waitFor(() => stage3.jobId !== null);
+    const failedJob = stage3.jobId!;
+    ctx.repairing.add(failedJob);
+    await ctx.service.onJobDone(stage3.nodeId, failedJob, "failed", 1);
+    ctx.canceled.length = 0;
+    expect(await ctx.service.cancelTransfer(cancelled.id)).toBe(true);
+    expect(ctx.canceled).toEqual([]); // the failed job has nothing to cancel
+    const rerun3 = randomUUID();
+    ctx.repairing.delete(failedJob);
+    await ctx.service.onPushRemediated(failedJob, { retryJobId: rerun3 });
+    expect(ctx.canceled).toEqual([rerun3]);
+    await ctx.service.onJobDone(stage3.nodeId, rerun3, "canceled", null);
+    await waitFor(async () => (await persisted(cancelled.id)).status === "canceled");
+    // …and a repair that gives up after the cancel reads as canceled too.
+    const cancelled2 = await ctx.service.createTransfer(setup.id, [ids.worker]);
+    await waitFor(() => cancelled2.stages[0]!.jobId !== null);
+    const failed2 = cancelled2.stages[0]!.jobId!;
+    ctx.repairing.add(failed2);
+    await ctx.service.onJobDone(ids.head, failed2, "failed", 1);
+    await ctx.service.cancelTransfer(cancelled2.id);
+    ctx.repairing.delete(failed2);
+    await ctx.service.onPushRemediated(failed2, { reason: "x" });
+    await waitFor(async () => (await persisted(cancelled2.id)).status === "canceled");
 
     // Not under repair: a failed push fails the stage at once, as before.
     const third = await ctx.service.createTransfer(setup.id, [ids.worker]);
@@ -963,6 +998,32 @@ d("setups service", () => {
         ["push", mid, far],
       ]);
       expect((chained.stages[0]!.params as { jobs: number }).jobs).toBe(8); // IRI-179
+      // If the first push fails, the push that depended on its target is
+      // skipped with the reason instead of running against a node with no model.
+      await waitFor(() => chained.stages[0]!.jobId !== null);
+      await ctx.service.onJobDone(ids.head, chained.stages[0]!.jobId!, "failed", 1);
+      await waitFor(async () => (await ctx.service.transfers(setup.id)).find((t) => t.id === chained.id)?.status === "failed");
+      const afterFail = (await ctx.service.transfers(setup.id)).find((t) => t.id === chained.id)!;
+      expect(afterFail.stages.map((s) => [s.status, s.error])).toEqual([
+        ["failed", "transfer job failed"],
+        ["skipped", "its source did not receive the model"],
+      ]);
+      // Breadth-first: a target cabled to a node that already holds the model
+      // is fed by it, not chained behind a target of the same transfer
+      // (ring head — mid — far — mounted — head; order must not matter).
+      ctx.fabric.value = [[ids.head, mid], [mid, far], [far, mounted], [mounted, ids.head]];
+      const ring = await ctx.service.createTransfer(setup.id, [mid, far, mounted]);
+      expect(ring.stages.map((s) => [s.nodeId, s.targetId])).toEqual([
+        [ids.head, mid],
+        [ids.head, mounted],
+        [mid, far],
+      ]);
+      for (const stage of ring.stages) {
+        await waitFor(() => stage.jobId !== null);
+        await ctx.service.onJobDone(stage.nodeId, stage.jobId!, "succeeded", 0);
+      }
+      await waitFor(async () => (await ctx.service.transfers(setup.id)).find((t) => t.id === ring.id)?.status === "succeeded");
+      ctx.fabric.value = [[ids.head, mid], [mid, far]];
       // Without the node between as a target there is no push route: the
       // far node never gets a LAN push from the head.
       const alone = await ctx.service.createTransfer(setup.id, [far]);

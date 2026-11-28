@@ -892,7 +892,8 @@ RoCE fabric between Sparks only; the NAS and the management LAN never appear.
   `user@` is kept), or on a switched fabric subnet both nodes share. Every
   other push is refused with `409` and a message naming the two nodes: no up
   fabric path between source and destination, a host that is not a
-  registered node, or an unavailable topology. There is no LAN retry: a
+  registered node, a `user@` part that is not a plain account name, or an
+  unavailable topology. There is no LAN retry: a
   fabric destination whose preflight reports `unreachable` fails.
   Remediation (ADR-0014) resolves a fabric address to its node and pins the
   host key per address; its re-push keeps those addresses.
@@ -905,7 +906,8 @@ RoCE fabric between Sparks only; the NAS and the management LAN never appear.
   params carry `_remediated: true` and `_retryOf: <failed job id>`. The
   field is absent on every other job. The state lives in hub memory: after
   a hub restart the job reads as failed, as before. A setup transfer stage
-  whose push is repaired moves to the re-run instead of failing.
+  whose push is repaired moves to the re-run instead of failing; a transfer
+  cancelled during the repair stops the re-run.
 - **Push streams (IRI-179).** A push job's `jobs` param is the number of
   parallel rsync streams of that one transfer (modelctl `--jobs`). The hub
   validates it at dispatch for every entry point: a whole number from 1 to
@@ -915,8 +917,8 @@ RoCE fabric between Sparks only; the NAS and the management LAN never appear.
   browser; setup transfers push with 8. Percent progress is parsed only for
   a single-stream push.
 - **Push sources (IRI-177).** `GET /api/v1/placement?model=` offers a target
-  only the holders with an up fabric path to it, in `viaNodeIds`: most up
-  lanes first, then a node with no active job, then name. With no such
+  only the holders with an up fabric path to it, in `viaNodeIds`: a node
+  with no active job first, then most up lanes, then name. With no such
   holder the node gets `sync` when it can sync from the store, otherwise
   `unavailable` with a reason such as "no cabled neighbour holds this model
   — push it to DGX-1 or DGX-3 first". Setup transfers plan pushes in waves

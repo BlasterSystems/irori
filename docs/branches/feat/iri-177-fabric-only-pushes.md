@@ -13,11 +13,11 @@ This branch carries the Irori stories, one commit per ticket.
 ### IR-293 / IRI-177: pushes are fabric-only and start from a cabled neighbour (ADR-0024)
 
 - The Models page offers a node only the holders it is cabled to, nearest first. On the ring, DGX-1 is fed by DGX-4 and DGX-2 by DGX-3, in parallel.
-- With two cabled holders, the one with no running job is offered first.
+- With several cabled holders, one with no running job is offered first, then the one with more lanes up.
 - A node with no cabled holder is offered a sync from the store if it can do one. Otherwise the row says which neighbours must receive the model first.
 - The hub refuses any push between two nodes with no up fabric link, whoever asks: the Models page, a setup transfer, or the API. It also refuses when it has no topology.
 - The retry over the LAN when the fabric does not answer is gone. Such a push fails with its reason.
-- Setup transfers chain pushes through their own targets, so a model reaches a node two hops away without leaving the fabric.
+- Setup transfers chain pushes through their own targets, so a model reaches a node two hops away without leaving the fabric. A node that already holds the model is used before one that is still waiting for it, and when a push fails, the pushes that needed its target are skipped with the reason.
 
 ### IR-295 / IRI-179: the push asks for its parallel streams
 
@@ -30,9 +30,10 @@ This branch carries the Irori stories, one commit per ticket.
 
 - When a push fails only because of something Irori can fix (ssh keys, a host key, rsync or modelctl missing on the destination), the job sheet shows **wiring** with a plain note, not FAILED.
 - When Irori re-runs the push, the open sheet moves to the new job by itself. A failed job opened later from the history stays where it is and offers "Open the re-run".
-- If the repair stops, the sheet shows FAILED with the reason, for example which step did not succeed.
+- If the repair stops, the sheet shows FAILED with the reason: which step failed, could not start because the node stayed busy, or timed out.
+- Cancelling a setup transfer while its push is being repaired stops the re-run.
 - A setup transfer no longer fails its stage on such a push: the stage continues on the re-run, and the rest of that target's chain is kept.
-- The preflight lines no longer say "on the next push"; they say the hub is wiring the pair and will re-run the push.
+- The preflight lines no longer say "on the next push"; they say the hub is wiring the pair and will re-run the push. On the hub's one re-run they say the repair was already tried and the failure is final.
 
 ## Business rules and constraints
 
@@ -50,6 +51,7 @@ This branch carries the Irori stories, one commit per ticket.
 - A repaired push (ADR-0014) is re-sent on the same fabric addresses whose host keys were pinned.
 - A push addressed by a fabric address of a node the source is not cabled to is refused.
 - Params left over from the old LAN retry are stripped and cannot be used to get past the rule.
+- A destination user that is not a plain account name is refused before it reaches ssh on the node.
 
 ## Integration impact
 
@@ -69,11 +71,12 @@ This branch carries the Irori stories, one commit per ticket.
 
 ## Verification
 
-- `IRORI_TEST_DATABASE_URL=… pnpm test`: core 162, proxy 24, db 16, web 616, agent 412, server 565 passed (2026-11-28, Docker Postgres 17).
+- `IRORI_TEST_DATABASE_URL=… pnpm test`: core 162, proxy 24, db 16, web 624, agent 413, server 575 passed (2026-11-28, Docker Postgres 17).
 - `pnpm build`: passed.
 
 ## Changelog
 
+- 2026-11-28: Review fixes (IR-293, IR-294): idle holder first, breadth-first waves that prefer real holders, dependent pushes skipped, cancel during a repair, real give-up reasons, re-run wording, destination user check.
 - 2026-11-28: IR-294 / IRI-178: repaired pushes read as one push (wiring state, sheet follows the re-run, transfer stages re-keyed, preflight wording).
 - 2026-11-28: IR-295 / IRI-179: push stream prompt (1 to 16, default 8), hub validation, setup transfers at 8.
 - 2026-11-28: IR-293 / IRI-177: fabric-only pushes, cabled source selection, setup-transfer waves, ADR-0024.

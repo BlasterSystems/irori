@@ -94,6 +94,6 @@ See the branch document and the pull request.
 ## Completion summary
 
 - **Technical decisions:** State in memory, bounded to 500 jobs. The sheet polls; no new SSE frame.
-- **Known limitations:** A hub restart during a repair leaves the job reading failed and a waiting transfer stage is re-run by the existing recovery. Cancelling a transfer while its push is being repaired takes effect only when the repair ends. The jobs dock still lists the first job as failed.
+- **Known limitations:** A hub restart during a repair leaves the job reading failed and a waiting transfer stage is re-run by the existing recovery. Cancelling a transfer while its push is being repaired takes effect when the repair ends: the re-run is stopped at once, or the stage settles canceled if the repair gave up. The jobs dock still lists the first job as failed.
 - **Deployment notes:** Hub and web.
 - **Follow-ups:** None required.

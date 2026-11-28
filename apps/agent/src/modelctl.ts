@@ -112,7 +112,11 @@ function pushPreflightScript(opts: {
   jobs?: number;
   cacheDir?: string;
   ssh?: string;
+  /** IRI-178: this push is the hub's one re-run after a repair. */
+  remediated?: boolean;
 }): string {
+  // The hub repairs a pair once (ADR-0014): the re-run must not promise another.
+  const wire = opts.remediated === true ? "the hub already repaired this pair once, so this failure is final — check ssh between the two nodes" : "the hub is wiring the pair and will re-run this push";
   const lines: string[] = [
     "set -u",
     `MCTL=${shq(opts.modelctlBin)}`,
@@ -127,9 +131,9 @@ function pushPreflightScript(opts: {
       'if [ "$RC" -eq 255 ]; then',
       '  case "$(cat "$ERR")" in',
       '    *Permission*denied*|*publickey*)',
-      '      echo "IRORI_PREFLIGHT ($H): ssh auth failed — the transfer key is not authorized; the hub is wiring the pair and will re-run this push (manual: ssh-copy-id $H)" ;;',
+      '      echo "IRORI_PREFLIGHT ($H): ssh auth failed — the transfer key is not authorized; ' + wire + ' (manual: ssh-copy-id $H)" ;;',
       '    *Host*key*verification*)',
-      '      echo "IRORI_PREFLIGHT ($H): destination host key not pinned — the hub is wiring the pair and will re-run this push" ;;',
+      '      echo "IRORI_PREFLIGHT ($H): destination host key not pinned — ' + wire + '" ;;',
       '    *Connection*timed*out*|*Could*not*resolve*hostname*|*Connection*refused*|*No*route*to*host*)',
       '      echo "IRORI_PREFLIGHT ($H): unreachable — $(head -n1 "$ERR")" ;;',
       '    *)',
@@ -157,7 +161,9 @@ function pushPreflightScript(opts: {
   lines.push(
     'rm -f "$ERR"',
     'if [ "$FAIL" -ne 0 ]; then',
-    '  echo "IRORI_PUSH_BLOCKED=destination not ready — the hub remediates and re-runs the push"',
+    opts.remediated === true
+      ? '  echo "IRORI_PUSH_BLOCKED=destination still not ready after the hub\'s repair — this push will not be re-run"'
+      : '  echo "IRORI_PUSH_BLOCKED=destination not ready — the hub remediates and re-runs the push"',
     '  exit 1',
     'fi',
   );
@@ -387,7 +393,7 @@ function buildKindArgs(kind: string, params: Record<string, unknown>, ctx: Model
         throw new CommandBuildError(`push: no modelctl for cache user "${user}" — install it for that user (sudo -u ${user} uv tool install "modelctl") or clear the node's cache user setting`);
       }
       const modelctlBin = resolved === null ? (ctx.modelctlPath ?? "modelctl") : resolved.binary;
-      const script = pushPreflightScript({ modelctlBin, name, hosts, jobs, cacheDir: cache, ssh });
+      const script = pushPreflightScript({ modelctlBin, name, hosts, jobs, cacheDir: cache, ssh, remediated: params._remediated === true });
       if (resolved === null) return { argv: ["bash", "-c", script], shell: "bash" };
       return { raw: true, argv: runuserScript(user!, resolved, script) };
     }

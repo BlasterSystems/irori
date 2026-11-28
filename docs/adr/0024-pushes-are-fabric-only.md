@@ -47,9 +47,9 @@ Pushing DGX-4 → DGX-3 → DGX-2 from one Push click. Rejected for the Models p
 1. **A push runs only over the fabric.** A source may push to a destination only when the derived topology shows an up fabric path between them: a direct link with at least one lane up, or a switched fabric subnet both nodes sit on with their ports up. `fabricHostsFor` returns the destination's addresses on that path.
 2. **The hub refuses everything else at dispatch.** `rewritePushHosts`, called from `jobs.create` for every push, rewrites the hosts to those fabric addresses or throws a dispatch error naming the two nodes. It refuses when the destination is not a registered node, when the two share no up path, and when the topology is unavailable.
 3. **No LAN retry.** The `_lanHosts` / `_fabricFallback` path is removed. A fabric destination that does not answer fails with its classified preflight line. A remediation re-push (ADR-0014) keeps the fabric addresses whose host keys were pinned.
-4. **Sources are chosen by the topology.** For a target, only holders with an up fabric path qualify, ordered by most up lanes, then idle before busy, then node name (`rankPushSources`). Multi-hop paths are never used for a single push.
+4. **Sources are chosen by the topology.** For a target, only holders with an up fabric path qualify, ordered by idle before busy, then most up lanes, then node name (`rankPushSources`). Multi-hop paths are never used for a single push.
 5. **No cabled holder means no push.** Placement falls through to a `sync` from the store when the node can do one, else `unavailable` with a reason naming the neighbours that must receive the model first.
-6. **Setup transfers plan in waves.** A target cabled to a holder is pushed to first and counts as a holder for the next wave, so a model reaches a node two hops away through the target between them. A target no wave reaches syncs from the store, and what is left keeps the existing last resorts.
+6. **Setup transfers plan in waves.** A target cabled to a holder is pushed to first and counts as a holder for the next wave, so a model reaches a node two hops away through the target between them. A node that already holds the model is preferred over one that will only hold it after its own stage. When a stage fails, the pushes that depended on its target are skipped. A target no wave reaches syncs from the store, and what is left keeps the existing last resorts.
 7. **The store sync is unchanged.** `sync-local` from the NAS is not a push and stays on the LAN.
 
 ## Consequences
@@ -68,8 +68,10 @@ Pushing DGX-4 → DGX-3 → DGX-2 from one Push click. Rejected for the Models p
 ### Risks and mitigations
 
 - *The topology comes from agent snapshots; a node with a stale or missing snapshot looks uncabled.* Its pushes are refused, not rerouted. The refusal names the missing link, and the Network card shows the same topology.
-- *A later stage of a setup transfer depends on an earlier target's push.* If that push fails, the dependent push fails in its own preflight or in modelctl; nothing is sent over the LAN.
+- *A later stage of a setup transfer depends on an earlier target's push.* If that push fails, the dependent pushes are skipped with the reason; nothing is sent over the LAN.
+- *A fleet whose agents report no fabric interfaces.* After this change every push there is refused, and there is no setting to allow LAN pushes again. Such a fleet moves models with the store sync. Rolling back is a revert of the change: nothing is stored, and no agent release is involved.
 - *A switched fabric cannot prove a cable.* A shared fabric subnet with both ports up is accepted as a path; the destination is still dialled only on its fabric address.
+- *The rule covers the hosts a push dials.* The job's `ssh` parameter (an alternative ssh executable on the source node) is passed through as before; no hub path sets it.
 
 ## Implementation and validation
 

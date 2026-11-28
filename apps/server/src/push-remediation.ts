@@ -118,18 +118,20 @@ export function createPushRemediation(deps: PushRemediationDeps): PushRemediatio
     if (source === null) return gaveUp("the source node is no longer registered");
     const sourceUser = source.cacheUser ?? "root";
     const destCacheUser = destUser ?? dest.cacheUser ?? sourceUser;
-    const stepFailed = (kind: string): { state: "gave-up"; reason: string } => gaveUp(`${kind} did not succeed (see that job's output)`);
+    // Each step says why it stopped: failed, never started (busy), or timed out.
+    const why = { text: "" };
+    const stepFailed = (step: string): { state: "gave-up"; reason: string } => gaveUp(`${step}: ${why.text}`);
 
     if (parsed.needsRsync) {
-      if ((await runJob(dest.id, "ensure-rsync", {}, deps.log)) === null) return stepFailed("ensure-rsync on the destination");
+      if ((await runJob(dest.id, "ensure-rsync", {}, deps.log, why)) === null) return stepFailed("ensure-rsync on the destination");
     }
     if (parsed.needsModelctl) {
-      if ((await runJob(dest.id, "modelctl-install", destUser === null ? {} : { user: destCacheUser }, deps.log)) === null) {
+      if ((await runJob(dest.id, "modelctl-install", destUser === null ? {} : { user: destCacheUser }, deps.log, why)) === null) {
         return stepFailed("modelctl-install on the destination");
       }
     }
     if (parsed.needsKeys) {
-      const ensure = await runJob(event.nodeId, "transfer-key-ensure", { user: sourceUser }, deps.log);
+      const ensure = await runJob(event.nodeId, "transfer-key-ensure", { user: sourceUser }, deps.log, why);
       if (ensure === null) return stepFailed("transfer-key-ensure on the source");
       const publicKey = ensure.output
         .map((o) => o.line)
@@ -137,7 +139,7 @@ export function createPushRemediation(deps: PushRemediationDeps): PushRemediatio
         ?.slice(PUBKEY_MARKER.length)
         .trim();
       if (publicKey === undefined || publicKey.length === 0) return gaveUp("transfer-key-ensure produced no public key");
-      const authorize = await runJob(dest.id, "transfer-key-authorize", { user: destCacheUser, publicKey }, deps.log);
+      const authorize = await runJob(dest.id, "transfer-key-authorize", { user: destCacheUser, publicKey }, deps.log, why);
       if (authorize === null) return stepFailed("transfer-key-authorize on the destination");
       const rawKeys = authorize.output.map((o) => o.line).filter((l) => l.startsWith(HOSTKEY_MARKER)).map((l) => l.slice(HOSTKEY_MARKER.length));
       if (rawKeys.length === 0) return gaveUp("transfer-key-authorize produced no host keys");
@@ -152,7 +154,7 @@ export function createPushRemediation(deps: PushRemediationDeps): PushRemediatio
       }
       for (const host of destHosts) {
         const hostKeys = rawKeys.map((k) => normalizeHostKey(host, k));
-        if ((await runJob(event.nodeId, "transfer-hostkey-pin", { user: sourceUser, host, hostKeys }, deps.log)) === null) {
+        if ((await runJob(event.nodeId, "transfer-hostkey-pin", { user: sourceUser, host, hostKeys }, deps.log, why)) === null) {
           return stepFailed(`transfer-hostkey-pin for ${host}`);
         }
       }
@@ -183,6 +185,7 @@ export function createPushRemediation(deps: PushRemediationDeps): PushRemediatio
     kind: string,
     params: Record<string, unknown>,
     log?: (message: string) => void,
+    why: { text: string } = { text: "" },
   ): Promise<{ output: Array<{ line: string }> } | null> {
     let jobId: string | null = null;
     for (let attempt = 0; attempt < BUSY_RETRIES; attempt += 1) {
@@ -201,19 +204,25 @@ export function createPushRemediation(deps: PushRemediationDeps): PushRemediatio
     }
     if (jobId === null) {
       log?.(`[irori-server] push remediation: ${kind} on ${nodeId} stayed busy`);
+      why.text = "could not start: the node stayed busy or offline";
       return null;
     }
     const deadline = Date.now() + TERMINAL_TIMEOUT_MS;
     while (Date.now() < deadline) {
       const row = await deps.jobs.get(jobId);
-      if (row === null) return null;
+      if (row === null) {
+        why.text = "its job record disappeared";
+        return null;
+      }
       if (TERMINAL.has(row.status)) {
         if (row.status !== "succeeded") log?.(`[irori-server] push remediation: ${kind} on ${nodeId} ${row.status}`);
+        why.text = `${row.status} (see that job's output)`;
         return row.status === "succeeded" ? row : null;
       }
       await sleep(TERMINAL_POLL_MS);
     }
     log?.(`[irori-server] push remediation: ${kind} on ${nodeId} timed out`);
+    why.text = `did not finish within ${TERMINAL_TIMEOUT_MS / 60_000} minutes`;
     return null;
   }
 
