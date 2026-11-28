@@ -20,6 +20,8 @@ export interface PushRemediationDeps {
   getNodes: () => Promise<RemediationNode[]>;
   /** IRI-167: resolve a push host (registry host or fabric address) to a node id. */
   resolveNodeId?: (host: string) => Promise<string | null>;
+  /** IRI-178: called once per repaired push with how the repair ended. */
+  onOutcome?: (jobId: string, outcome: Exclude<PushRemediationState, { state: "wiring" }>) => void;
   log?: (message: string) => void;
 }
 
@@ -31,14 +33,64 @@ const TERMINAL_POLL_MS = 2_000;
 const PUBKEY_MARKER = "IRORI_TRANSFER_PUBKEY=";
 const HOSTKEY_MARKER = "IRORI_HOSTKEY=";
 
-export function createPushRemediation(deps: PushRemediationDeps): (event: PushBlockedEvent) => void {
-  return (event) => {
-    void remediate(event).catch((err) =>
-      deps.log?.(`[irori-server] push remediation failed: ${err instanceof Error ? err.message : String(err)}`),
-    );
+/** IRI-178: where the repair of one failed push stands. In memory only —
+ *  after a hub restart the job reads as plainly failed, as before. */
+export type PushRemediationState =
+  | { state: "wiring" }
+  | { state: "retried"; retryJobId: string }
+  | { state: "gave-up"; reason: string };
+
+export interface PushRemediation {
+  (event: PushBlockedEvent): void;
+  /** The repair state of a failed push job, null when the hub never repaired it. */
+  stateOf(jobId: string): PushRemediationState | null;
+}
+
+/** Remembered repair states; the oldest are dropped past this. */
+const MAX_STATES = 500;
+
+export function createPushRemediation(deps: PushRemediationDeps): PushRemediation {
+  const states = new Map<string, PushRemediationState>();
+  const record = (jobId: string, next: PushRemediationState): void => {
+    states.delete(jobId); // re-insert: Map order is the eviction order
+    states.set(jobId, next);
+    for (const oldest of states.keys()) {
+      if (states.size <= MAX_STATES) break;
+      states.delete(oldest);
+    }
+  };
+  const settle = (jobId: string, outcome: Exclude<PushRemediationState, { state: "wiring" }>): void => {
+    record(jobId, outcome);
+    if (outcome.state === "gave-up") deps.log?.(`[irori-server] push remediation: gave up on ${jobId} — ${outcome.reason}`);
+    try {
+      deps.onOutcome?.(jobId, outcome);
+    } catch (err) {
+      deps.log?.(`[irori-server] push remediation: outcome hook failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
   };
 
-  async function remediate(event: PushBlockedEvent): Promise<void> {
+  const onBlocked = (event: PushBlockedEvent): void => {
+    // The `_remediated` guard makes the re-push single-shot: if the gap
+    // persists, the second preflight failure stands for the owner to read.
+    if ((event.params as { _remediated?: unknown })._remediated === true) return;
+    const parsed = parsePushBlocked(event.output);
+    if (parsed === null) return;
+    // Synchronously, before anything else learns the job failed: the job
+    // view and the setup-transfer runner read this to tell "being repaired"
+    // from "failed".
+    record(event.jobId, { state: "wiring" });
+    void remediate(event, parsed).then(
+      (outcome) => settle(event.jobId, outcome),
+      (err) => settle(event.jobId, { state: "gave-up", reason: err instanceof Error ? err.message : String(err) }),
+    );
+  };
+  return Object.assign(onBlocked, { stateOf: (jobId: string) => states.get(jobId) ?? null });
+
+  async function remediate(
+    event: PushBlockedEvent,
+    parsed: NonNullable<ReturnType<typeof parsePushBlocked>>,
+  ): Promise<Exclude<PushRemediationState, { state: "wiring" }>> {
+    const gaveUp = (reason: string): { state: "gave-up"; reason: string } => ({ state: "gave-up", reason });
     const params = event.params as {
       name?: unknown;
       hosts?: unknown;
@@ -47,15 +99,10 @@ export function createPushRemediation(deps: PushRemediationDeps): (event: PushBl
       ssh?: unknown;
       _remediated?: unknown;
     };
-    // The `_remediated` guard makes the re-push single-shot: if the gap
-    // persists, the second preflight failure stands for the owner to read.
-    if (params._remediated === true) return;
-    const parsed = parsePushBlocked(event.output);
-    if (parsed === null) return;
     const hosts = Array.isArray(params.hosts)
       ? params.hosts.filter((h): h is string => typeof h === "string" && h.length > 0)
       : [];
-    if (hosts.length === 0 || typeof params.name !== "string") return;
+    if (hosts.length === 0 || typeof params.name !== "string") return gaveUp("the push has no destination host or model name");
 
     // The destination is addressed `user@host` (ADR-0011); resolve it to a
     // node so the provisioning jobs ride the agents' authenticated channels.
@@ -66,40 +113,34 @@ export function createPushRemediation(deps: PushRemediationDeps): (event: PushBl
     const nodes = await deps.getNodes();
     const destId = deps.resolveNodeId === undefined ? null : await deps.resolveNodeId(destHost).catch(() => null);
     const dest = nodes.find((n) => n.host === destHost) ?? (destId === null ? null : (nodes.find((n) => n.id === destId) ?? null));
-    if (dest === null) {
-      deps.log?.(`[irori-server] push remediation: no node for host ${destHost}`);
-      return;
-    }
+    if (dest === null) return gaveUp(`no node is registered for ${destHost}`);
     const source = await deps.getNode(event.nodeId);
-    if (source === null) return;
+    if (source === null) return gaveUp("the source node is no longer registered");
     const sourceUser = source.cacheUser ?? "root";
     const destCacheUser = destUser ?? dest.cacheUser ?? sourceUser;
+    const stepFailed = (kind: string): { state: "gave-up"; reason: string } => gaveUp(`${kind} did not succeed (see that job's output)`);
 
     if (parsed.needsRsync) {
-      if ((await runJob(dest.id, "ensure-rsync", {}, deps.log)) === null) return;
+      if ((await runJob(dest.id, "ensure-rsync", {}, deps.log)) === null) return stepFailed("ensure-rsync on the destination");
     }
     if (parsed.needsModelctl) {
-      if ((await runJob(dest.id, "modelctl-install", destUser === null ? {} : { user: destCacheUser }, deps.log)) === null) return;
+      if ((await runJob(dest.id, "modelctl-install", destUser === null ? {} : { user: destCacheUser }, deps.log)) === null) {
+        return stepFailed("modelctl-install on the destination");
+      }
     }
     if (parsed.needsKeys) {
       const ensure = await runJob(event.nodeId, "transfer-key-ensure", { user: sourceUser }, deps.log);
-      if (ensure === null) return;
+      if (ensure === null) return stepFailed("transfer-key-ensure on the source");
       const publicKey = ensure.output
         .map((o) => o.line)
         .find((l) => l.startsWith(PUBKEY_MARKER))
         ?.slice(PUBKEY_MARKER.length)
         .trim();
-      if (publicKey === undefined || publicKey.length === 0) {
-        deps.log?.("[irori-server] push remediation: transfer-key-ensure produced no public key");
-        return;
-      }
+      if (publicKey === undefined || publicKey.length === 0) return gaveUp("transfer-key-ensure produced no public key");
       const authorize = await runJob(dest.id, "transfer-key-authorize", { user: destCacheUser, publicKey }, deps.log);
-      if (authorize === null) return;
+      if (authorize === null) return stepFailed("transfer-key-authorize on the destination");
       const rawKeys = authorize.output.map((o) => o.line).filter((l) => l.startsWith(HOSTKEY_MARKER)).map((l) => l.slice(HOSTKEY_MARKER.length));
-      if (rawKeys.length === 0) {
-        deps.log?.("[irori-server] push remediation: transfer-key-authorize produced no host keys");
-        return;
-      }
+      if (rawKeys.length === 0) return gaveUp("transfer-key-authorize produced no host keys");
       // IRI-167: a fabric push dials one address per lane; every address of
       // this destination needs its own known_hosts entry.
       const destHosts = [destHost];
@@ -111,11 +152,30 @@ export function createPushRemediation(deps: PushRemediationDeps): (event: PushBl
       }
       for (const host of destHosts) {
         const hostKeys = rawKeys.map((k) => normalizeHostKey(host, k));
-        if ((await runJob(event.nodeId, "transfer-hostkey-pin", { user: sourceUser, host, hostKeys }, deps.log)) === null) return;
+        if ((await runJob(event.nodeId, "transfer-hostkey-pin", { user: sourceUser, host, hostKeys }, deps.log)) === null) {
+          return stepFailed(`transfer-hostkey-pin for ${host}`);
+        }
       }
     }
-    await deps.jobs.create(event.nodeId, "push", { ...params, _remediated: true });
+    // IRI-178: the re-push names the job it replaces, so the two read as one.
+    const retry = await createRetry(event.nodeId, { ...params, _remediated: true, _retryOf: event.jobId });
+    if (retry === null) return gaveUp("the source node stayed busy, so the push was not re-run — push again");
     deps.log?.(`[irori-server] push remediation: wire complete — push re-dispatched to ${destHost}`);
+    return { state: "retried", retryJobId: retry };
+  }
+
+  /** The re-push waits out a busy source like every other step; a refusal
+   *  (JobDispatchError — the fabric rule, an offline node) is final. */
+  async function createRetry(nodeId: string, params: Record<string, unknown>): Promise<string | null> {
+    for (let attempt = 0; attempt < BUSY_RETRIES; attempt += 1) {
+      try {
+        return (await deps.jobs.create(nodeId, "push", params)).id;
+      } catch (err) {
+        if (!(err instanceof JobBusyError)) throw err;
+        await sleep(BUSY_BACKOFF_MS);
+      }
+    }
+    return null;
   }
 
   async function runJob(

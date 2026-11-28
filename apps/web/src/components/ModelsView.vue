@@ -34,10 +34,12 @@ import {
   fetchPlacement,
   formatEta,
   formatGiB,
-  jobStatusChip,
+  jobSheetChip,
+  jobSheetNext,
   loadPushStreams,
   placementChip,
   pushStreamsInput,
+  remediationNote,
   removeDownload,
   retryDownload,
   savePushStreams,
@@ -884,6 +886,9 @@ async function runArmDelete(): Promise<void> {
 
 /** IRI-051: what the open job sheet is FOR — target node plus model, so the
  *  sheet stops reading as an anonymous "sync-local RUNNING" modal. */
+/** IRI-178: what the hub did about a failed push (null = nothing). */
+const jobRepairNote = computed(() => (job.value === null ? null : remediationNote(job.value.job)));
+
 const jobContext = computed(() => {
   const j = job.value?.job;
   if (j === undefined) return null;
@@ -1232,10 +1237,26 @@ async function openJob(id: string): Promise<void> {
     lastTransferId.value = job.value.job.id;
     opDismissedFor.value = null;
   }
+  // IRI-178: a push this sheet watched fail moves to its re-run; one opened
+  // from history stays put and links to it instead.
+  let watched = jobSheetNext(job.value.job, false) === "poll";
+  // The hub marks a failed push as under repair a moment after it settles:
+  // one more read before a watched failed push is taken as final.
+  let settleReads = 1;
   jobPoll = setInterval(async () => {
     if (job.value === null) return;
-    if (job.value.job.status === "succeeded" || job.value.job.status === "failed" || job.value.job.status === "canceled") {
+    let next = jobSheetNext(job.value.job, watched);
+    const j = job.value.job;
+    if (next === "stop" && watched && j.kind === "push" && j.status === "failed" && (j.remediation ?? null) === null && settleReads > 0) {
+      settleReads -= 1;
+      next = "poll";
+    }
+    if (next !== "poll") {
       clearInterval(jobPoll);
+      if (next !== "stop") {
+        void openJob(next.follow);
+        return;
+      }
       // A settled delete changes the store catalog — the hub's catalog-request
       // round-trip is async, so refetch now and once more after it lands.
       if (job.value.job.kind === "nas-delete" || job.value.job.kind === "nas-delete-apply" || job.value.job.kind === "nas-delete-batch") {
@@ -1246,12 +1267,13 @@ async function openJob(id: string): Promise<void> {
       void refreshQueue(); // a settled download batch changes the queue rows
       return;
     }
+    watched = true;
     const pollSeq = jobSeq;
     if (job.value.job.kind === "download-queue") void refreshQueue(); // IRI-020: keep the drawer summary live
     try {
-      const next = await fetchJob(job.value.job.id);
+      const fetched = await fetchJob(job.value.job.id);
       if (pollSeq !== jobSeq) return;
-      job.value = next;
+      job.value = fetched;
     } catch {
       clearInterval(jobPoll);
     }
@@ -1671,11 +1693,16 @@ onBeforeUnmount(() => {
         <div class="card__head">
           <h3>
             {{ job.job.kind }}
-            <span class="chip" :class="jobStatusChip(job.job.status).cls">{{ jobStatusChip(job.job.status).label }}</span>
+            <span class="chip" :class="jobSheetChip(job.job).cls">{{ jobSheetChip(job.job).label }}</span>
           </h3>
           <button class="iconbtn" aria-label="Close job output" @click="closeJob">✕</button>
         </div>
         <p v-if="jobContext !== null" class="stat__sub mono" style="margin: -8px 0 0;">{{ jobContext }}</p>
+        <!-- IRI-178: a push the hub repairs reads as one push. -->
+        <p v-if="jobRepairNote !== null" class="stat__sub" role="status">
+          {{ jobRepairNote.text }}
+          <button v-if="jobRepairNote.retryJobId !== null" class="bs-link" type="button" @click="openJob(jobRepairNote.retryJobId)">Open the re-run</button>
+        </p>
         <p v-if="jobError" class="banner banner--warn">{{ jobError }}</p>
         <p v-if="jobApplyName !== null && deleteSetupWarn?.name === jobApplyName" class="banner banner--warn">
           Setup "{{ deleteSetupWarn!.setup }}" serves this model — deleting breaks its next start (advisory, never blocks).

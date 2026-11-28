@@ -26,12 +26,22 @@ This branch carries the Irori stories, one commit per ticket.
 - The hub checks the value for every push, whoever creates it. A value outside 1 to 16 is refused; a push with no value runs with 8.
 - Setup transfers push with 8 and do not ask.
 
+### IR-294 / IRI-178: a push Irori repairs is shown as one push
+
+- When a push fails only because of something Irori can fix (ssh keys, a host key, rsync or modelctl missing on the destination), the job sheet shows **wiring** with a plain note, not FAILED.
+- When Irori re-runs the push, the open sheet moves to the new job by itself. A failed job opened later from the history stays where it is and offers "Open the re-run".
+- If the repair stops, the sheet shows FAILED with the reason, for example which step did not succeed.
+- A setup transfer no longer fails its stage on such a push: the stage continues on the re-run, and the rest of that target's chain is kept.
+- The preflight lines no longer say "on the next push"; they say the hub is wiring the pair and will re-run the push.
+
 ## Business rules and constraints
 
 - A push needs an up fabric path between source and destination: a direct link with at least one lane up, or a shared switched fabric subnet with both ports up.
 - A missing topology is never permission to use the LAN.
 - The NAS store sync is not a push and stays on the LAN.
 - One push never crosses a third node.
+- A push is repaired and re-run once. A second preflight failure is final.
+- The repair state is kept in hub memory. After a hub restart during a repair, the job reads as failed.
 - "Jobs" on a push means the parallel rsync streams of that one transfer. The hub refuses a bad value instead of correcting it, so a caller never gets a different count than it asked for. Reaching a node two hops away takes two pushes.
 
 ## Edge cases handled
@@ -42,6 +52,9 @@ This branch carries the Irori stories, one commit per ticket.
 - Params left over from the old LAN retry are stripped and cannot be used to get past the rule.
 
 ## Integration impact
+
+- The job view gains an optional `remediation` field; a re-run's params carry `_retryOf`.
+- The corrected preflight wording ships with the next agent bundle. Old agents keep the old wording; the hub's matching does not depend on the changed part.
 
 - `GET /api/v1/placement` can return `sync` or `unavailable` where it returned `push`.
 - Creating a push job can answer `409` with the fabric reason.
@@ -61,5 +74,6 @@ This branch carries the Irori stories, one commit per ticket.
 
 ## Changelog
 
+- 2026-11-28: IR-294 / IRI-178: repaired pushes read as one push (wiring state, sheet follows the re-run, transfer stages re-keyed, preflight wording).
 - 2026-11-28: IR-295 / IRI-179: push stream prompt (1 to 16, default 8), hub validation, setup transfers at 8.
 - 2026-11-28: IR-293 / IRI-177: fabric-only pushes, cabled source selection, setup-transfer waves, ADR-0024.

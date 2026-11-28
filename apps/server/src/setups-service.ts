@@ -75,6 +75,12 @@ export interface SetupsService {
   cancelTransfer(transferId: string): Promise<boolean>;
   onJobOutput(nodeId: string, jobId: string, seq: number, line: string): Promise<void>;
   onJobDone(nodeId: string, jobId: string, status: string, exitCode: number | null): Promise<void>;
+  /**
+   * IRI-178: the hub finished repairing a failed push (ADR-0014). A transfer
+   * stage waiting on that job moves to the re-push, or fails with the reason
+   * when the repair gave up.
+   */
+  onPushRemediated(jobId: string, outcome: { retryJobId: string } | { reason: string }): Promise<void>;
   /** Re-attaches transfers that were running when the server restarted. */
   recover(): Promise<void>;
 }
@@ -94,6 +100,8 @@ export interface SetupsServiceDeps {
   /** IRI-175: the node's reported modelctl version for the user a sync
    *  runs as (null = unknown). */
   getSyncModelctlVersion?: (nodeId: string, cacheUser: string | null) => Promise<string | null>;
+  /** IRI-178: true while the hub is repairing this failed push and will re-run it. */
+  isPushBeingRepaired?: (jobId: string) => boolean;
   /** IRI-177 (ADR-0024): the fabric topology; absent or failing = no push route. */
   getTopology?: () => Promise<Pick<Topology, "links" | "switches" | "nodes">>;
   log?: (message: string) => void;
@@ -385,8 +393,11 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
       deps.log?.(`transfer ${transferId} stage ${i}: job ${jobId} (${stage.kind} on ${stage.nodeId})`);
 
       const result = await outcome;
-      stageByJob.delete(jobId);
-      stageWaiters.delete(jobId);
+      // IRI-178: a repaired push re-keyed the stage to its re-run.
+      for (const id of new Set([jobId, stage.jobId ?? jobId])) {
+        stageByJob.delete(id);
+        stageWaiters.delete(id);
+      }
       stage.status = result === "succeeded" ? "succeeded" : result === "canceled" ? "canceled" : "failed";
       if (stage.status === "failed" && stage.error === null) stage.error = "transfer job failed";
       emitStage(transferId, setupId, stages, i);
@@ -1159,6 +1170,9 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
       // generic stage bookkeeping for transfers that were recovered.
       const waiter = stageWaiters.get(jobId);
       if (waiter) {
+        // IRI-178: a push the hub is repairing has not failed yet — the
+        // stage waits for onPushRemediated (the re-run, or the reason).
+        if (status === "failed" && deps.isPushBeingRepaired?.(jobId) === true) return;
         waiter.resolve(status);
         return;
       }
@@ -1171,6 +1185,30 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
         }
         stageByJob.delete(jobId);
       }
+    },
+
+    async onPushRemediated(jobId, outcome) {
+      const waiter = stageWaiters.get(jobId);
+      const ref = stageByJob.get(jobId);
+      if (waiter === undefined || ref === undefined) return; // not a transfer stage
+      const live = liveTransfers.get(ref.transferId);
+      const stage = live?.stages[ref.index];
+      if ("reason" in outcome) {
+        if (stage !== undefined) stage.error = `push repair stopped: ${outcome.reason}`;
+        waiter.resolve("failed");
+        return;
+      }
+      // Move the stage to the re-run before anything else can settle it.
+      stageWaiters.delete(jobId);
+      stageByJob.delete(jobId);
+      stageWaiters.set(outcome.retryJobId, waiter);
+      stageByJob.set(outcome.retryJobId, ref);
+      if (live === undefined || stage === undefined) return;
+      stage.jobId = outcome.retryJobId;
+      stage.progress = null;
+      emitStage(ref.transferId, live.setupId, live.stages, ref.index);
+      await persistStages(ref.transferId, live.stages, "running", false);
+      deps.log?.(`transfer ${ref.transferId} stage ${ref.index}: push repaired, now job ${outcome.retryJobId}`);
     },
 
     async recover() {

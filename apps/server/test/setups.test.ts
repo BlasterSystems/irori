@@ -42,7 +42,9 @@ interface Harness {
   /** IRI-173: per-node inventory store views (absent = no report). */
   storeViews: Map<string, InventoryStore>;
   /** IRI-175: the modelctl version every node reports for its sync user. */
-  pin: { value: string | null };  /** IRI-177: fabric cabling — "mesh" (every pair), explicit pairs, or null (no topology). */
+  pin: { value: string | null };  /** IRI-178: push job ids the hub is repairing right now. */
+  repairing: Set<string>;
+  /** IRI-177: fabric cabling — "mesh" (every pair), explicit pairs, or null (no topology). */
   fabric: { value: "mesh" | Array<[string, string]> | null };
 }
 
@@ -56,6 +58,7 @@ function makeHarness(db: DbHandle["db"], rings: Rings, sse: Pick<SseHub, "send">
   const storeViews = new Map<string, InventoryStore>();
   const pin: { value: string | null } = { value: null };
   const fabric: Harness["fabric"] = { value: "mesh" };
+  const repairing = new Set<string>();
   const fakeTopology = async (): Promise<Pick<Topology, "links" | "switches" | "nodes">> => {
     if (fabric.value === null) throw new Error("no topology");
     const all = await myNodes();
@@ -110,9 +113,10 @@ function makeHarness(db: DbHandle["db"], rings: Rings, sse: Pick<SseHub, "send">
     getStoreView: async (nodeId) => storeViews.get(nodeId) ?? null,
     getSyncModelctlVersion: async () => pin.value,
     getTopology: fakeTopology,
+    isPushBeingRepaired: (jobId) => repairing.has(jobId),
     log: () => {},
   };
-  return { service: createSetupsService(deps), sent, refreshed, online, created, holders, catalog, storeViews, pin, fabric };
+  return { service: createSetupsService(deps), sent, refreshed, online, created, holders, catalog, storeViews, pin, fabric, repairing };
 }
 
 interface Ids {
@@ -865,6 +869,64 @@ d("setups service", () => {
     expect(transfer.stages).toHaveLength(1);
     expect(transfer.stages[0]!.kind).toBe("push");
     expect((transfer.stages[0]!.params as { hosts: string[] }).hosts).toEqual(["operator@spark4.lan"]);
+  });
+
+  it("a push stage the hub repairs continues on the re-push (IRI-178)", async () => {
+    const setup = await ctx.service.create({
+      name: "repaired-push",
+      kind: "single",
+      model: "Repair-Model",
+      port: 9178,
+      headNodeId: ids.head,
+      nodes: [],
+      scriptStart: "/s/start.sh",
+      scriptStop: "/s/stop.sh",
+      env: { modelName: false, port: false, extraArgs: "", modelPath: false },
+    });
+    ctx.catalog.set("Repair-Model", { name: "Repair-Model", repository: "org/Repair-Model", runtime: "vllm", bytes: 1024 });
+    ctx.holders.set("Repair-Model", new Set([ids.head]));
+    const persisted = async (id: string) => (await ctx.service.transfers(setup.id)).find((t) => t.id === id)!;
+
+    // Repaired: the failed preflight is not the stage's result.
+    const transfer = await ctx.service.createTransfer(setup.id, [ids.worker]);
+    const stage = transfer.stages[0]!;
+    expect(stage.kind).toBe("push");
+    await waitFor(() => stage.jobId !== null);
+    const first = stage.jobId!;
+    ctx.repairing.add(first);
+    await ctx.service.onJobDone(stage.nodeId, first, "failed", 1);
+    expect(stage.status).toBe("running");
+    const rerun = randomUUID();
+    ctx.repairing.delete(first);
+    await ctx.service.onPushRemediated(first, { retryJobId: rerun });
+    expect(stage.jobId).toBe(rerun);
+    expect(stage.status).toBe("running");
+    expect((await persisted(transfer.id)).stages[0]!.jobId).toBe(rerun);
+    // The old job id no longer owns the stage; the re-run settles it.
+    await ctx.service.onJobDone(stage.nodeId, first, "failed", 1);
+    expect(stage.status).toBe("running");
+    await ctx.service.onJobDone(stage.nodeId, rerun, "succeeded", 0);
+    await waitFor(async () => (await persisted(transfer.id)).status === "succeeded");
+
+    // The repair gave up: the stage fails with the reason.
+    const second = await ctx.service.createTransfer(setup.id, [ids.worker]);
+    const stage2 = second.stages[0]!;
+    await waitFor(() => stage2.jobId !== null);
+    ctx.repairing.add(stage2.jobId!);
+    await ctx.service.onJobDone(stage2.nodeId, stage2.jobId!, "failed", 1);
+    expect(stage2.status).toBe("running");
+    ctx.repairing.delete(stage2.jobId!);
+    await ctx.service.onPushRemediated(stage2.jobId!, { reason: "transfer-key-authorize on the destination did not succeed" });
+    await waitFor(async () => (await persisted(second.id)).status === "failed");
+    expect((await persisted(second.id)).stages[0]!.error).toBe("push repair stopped: transfer-key-authorize on the destination did not succeed");
+
+    // Not under repair: a failed push fails the stage at once, as before.
+    const third = await ctx.service.createTransfer(setup.id, [ids.worker]);
+    await waitFor(() => third.stages[0]!.jobId !== null);
+    await ctx.service.onJobDone(third.stages[0]!.nodeId, third.stages[0]!.jobId!, "failed", 1);
+    await waitFor(async () => (await persisted(third.id)).status === "failed");
+    // An outcome for a job that is no transfer stage is ignored.
+    await expect(ctx.service.onPushRemediated(randomUUID(), { retryJobId: randomUUID() })).resolves.toBeUndefined();
   });
 
   it("pushes only over the fabric, in waves through the node between (IRI-177)", async () => {

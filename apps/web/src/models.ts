@@ -545,6 +545,40 @@ export function jobStatusChip(status: JobView["status"]): { label: string; cls: 
   }
 }
 
+type RemediableJob = Pick<JobView, "status" | "remediation">;
+
+/** IRI-178: the hub is repairing this failed push and will re-run it. */
+export function jobBeingRepaired(job: RemediableJob): boolean {
+  return job.status === "failed" && job.remediation?.state === "wiring";
+}
+
+/** IRI-178: the job sheet's chip — a push under repair reads "wiring", not failed. */
+export function jobSheetChip(job: RemediableJob): { label: string; cls: string } {
+  return jobBeingRepaired(job) ? { label: "wiring", cls: "chip--accent" } : jobStatusChip(job.status);
+}
+
+/**
+ * IRI-178: what the open job sheet does after a fetch. It keeps polling a
+ * running job and a push under repair, moves to the re-run of a push it
+ * watched fail (`watched` — never for a job opened from history, whose
+ * output the owner asked to read), and otherwise stops.
+ */
+export function jobSheetNext(job: RemediableJob, watched: boolean): "poll" | "stop" | { follow: string } {
+  if (job.status === "queued" || job.status === "running" || jobBeingRepaired(job)) return "poll";
+  const r = job.remediation;
+  if (watched && job.status === "failed" && r?.state === "retried" && typeof r.retryJobId === "string") return { follow: r.retryJobId };
+  return "stop";
+}
+
+/** IRI-178: the line under a repaired push; `retryJobId` links to its re-run. */
+export function remediationNote(job: RemediableJob): { text: string; retryJobId: string | null } | null {
+  const r = job.remediation;
+  if (job.status !== "failed" || r === undefined || r === null) return null;
+  if (r.state === "wiring") return { text: "The hub is fixing the gap the preflight found and will re-run this push — nothing to do.", retryJobId: null };
+  if (r.state === "retried") return { text: "The hub fixed the gap and re-ran this push.", retryJobId: r.retryJobId ?? null };
+  return { text: `The hub could not repair this push: ${r.reason ?? "no reason recorded"}.`, retryJobId: null };
+}
+
 export function isValidJobKind(kind: string): boolean {
   return jobKindSchema.safeParse(kind).success;
 }

@@ -175,7 +175,23 @@ export const jobInfoSchema = z.object({
   createdAt: z.string().datetime({ offset: true }),
   startedAt: z.string().datetime({ offset: true }).nullable(),
   finishedAt: z.string().datetime({ offset: true }).nullable(),
+  /**
+   * IRI-178 (ADR-0014): set on a failed push the hub is repairing or has
+   * repaired. `wiring` = the hub is fixing the preflight gap and will re-run
+   * the push; `retried` = the push was re-run as `retryJobId`; `gave-up` =
+   * the repair stopped (`reason`). Absent = not repaired, or the hub
+   * restarted since (the state is in memory only).
+   */
+  remediation: z
+    .object({
+      state: z.enum(["wiring", "retried", "gave-up"]),
+      retryJobId: z.string().uuid().nullish(),
+      reason: z.string().nullish(),
+    })
+    .nullish(),
 });
+
+export type JobRemediation = NonNullable<z.infer<typeof jobInfoSchema>["remediation"]>;
 
 export type JobInfo = z.infer<typeof jobInfoSchema>;
 /** UI-facing alias — the job record as shown in the web app. */

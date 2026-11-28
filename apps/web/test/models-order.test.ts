@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import modelsViewSource from "../src/components/ModelsView.vue?raw";
-import { fetchAllModelsNamed, loadPushStreams, modelNameCompare, PUSH_STREAMS_KEY, pushStreamsInput, savePushStreams } from "../src/models";
+import { fetchAllModelsNamed, jobBeingRepaired, jobSheetChip, jobSheetNext, remediationNote, loadPushStreams, modelNameCompare, PUSH_STREAMS_KEY, pushStreamsInput, savePushStreams } from "../src/models";
 
 const entry = (name: string) => ({
   name,
@@ -101,5 +101,51 @@ describe("ModelsView push prompt markup (IRI-179)", () => {
     // Cancel only closes the ask; the submit is disabled on an invalid count.
     expect(modelsViewSource).toContain('type="button" @click="pushAsk = null">Cancel</button>');
     expect(modelsViewSource).toContain('type="submit" :disabled="pushStreamsChosen === null">Push</button>');
+  });
+});
+
+describe("a repaired push reads as one push (IRI-178)", () => {
+  const retry = "11111111-1111-4111-8111-111111111111";
+  const failed = (remediation?: unknown) => ({ status: "failed" as const, remediation: remediation as never });
+
+  it("shows wiring instead of failed while the hub repairs", () => {
+    expect(jobSheetChip(failed({ state: "wiring" }))).toEqual({ label: "wiring", cls: "chip--accent" });
+    expect(jobBeingRepaired(failed({ state: "wiring" }))).toBe(true);
+    expect(jobSheetChip(failed()).label).toBe("failed");
+    expect(jobSheetChip(failed({ state: "retried", retryJobId: retry })).label).toBe("failed");
+    expect(jobSheetChip(failed({ state: "gave-up", reason: "x" })).label).toBe("failed");
+    // Only a failed job can be "wiring".
+    expect(jobSheetChip({ status: "succeeded", remediation: { state: "wiring" } }).label).toBe("succeeded");
+  });
+
+  it("keeps polling during the repair and moves to the re-run of a push it watched", () => {
+    expect(jobSheetNext({ status: "running" }, false)).toBe("poll");
+    expect(jobSheetNext({ status: "queued" }, false)).toBe("poll");
+    expect(jobSheetNext(failed({ state: "wiring" }), false)).toBe("poll");
+    expect(jobSheetNext(failed({ state: "retried", retryJobId: retry }), true)).toEqual({ follow: retry });
+    // Opened from history: stay on the failed job, the note links onward.
+    expect(jobSheetNext(failed({ state: "retried", retryJobId: retry }), false)).toBe("stop");
+    expect(jobSheetNext(failed({ state: "retried" }), true)).toBe("stop");
+    expect(jobSheetNext(failed({ state: "gave-up", reason: "busy" }), true)).toBe("stop");
+    expect(jobSheetNext(failed(), true)).toBe("stop");
+    expect(jobSheetNext({ status: "succeeded" }, true)).toBe("stop");
+    expect(jobSheetNext({ status: "canceled" }, true)).toBe("stop");
+  });
+
+  it("explains what the hub did and links the re-run", () => {
+    expect(remediationNote(failed())).toBeNull();
+    expect(remediationNote({ status: "running" })).toBeNull();
+    expect(remediationNote(failed({ state: "wiring" }))).toMatchObject({ retryJobId: null, text: expect.stringContaining("will re-run this push") });
+    expect(remediationNote(failed({ state: "retried", retryJobId: retry }))).toEqual({ text: "The hub fixed the gap and re-ran this push.", retryJobId: retry });
+    expect(remediationNote(failed({ state: "gave-up", reason: "transfer-key-ensure on the source did not succeed" }))).toEqual({
+      text: "The hub could not repair this push: transfer-key-ensure on the source did not succeed.",
+      retryJobId: null,
+    });
+  });
+
+  it("renders the note and the wiring chip in the sheet", () => {
+    expect(modelsViewSource).toContain('<span class="chip" :class="jobSheetChip(job.job).cls">{{ jobSheetChip(job.job).label }}</span>');
+    expect(modelsViewSource).toContain('@click="openJob(jobRepairNote.retryJobId)">Open the re-run</button>');
+    expect(modelsViewSource).toContain("void openJob(next.follow);");
   });
 });

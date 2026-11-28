@@ -896,6 +896,16 @@ RoCE fabric between Sparks only; the NAS and the management LAN never appear.
   fabric destination whose preflight reports `unreachable` fails.
   Remediation (ADR-0014) resolves a fabric address to its node and pins the
   host key per address; its re-push keeps those addresses.
+- **Repaired pushes (IRI-178, ADR-0014).** When a push fails only on a gap
+  the hub can fix (ssh trust, destination rsync or modelctl), the hub fixes
+  it and re-runs the push once. The failed job's view (`GET /api/v1/jobs`
+  and `GET /api/v1/jobs/:id`) then carries `remediation`:
+  `{state: "wiring"}` while the hub works, `{state: "retried", retryJobId}`
+  once the push was re-run, or `{state: "gave-up", reason}`. The re-run's
+  params carry `_remediated: true` and `_retryOf: <failed job id>`. The
+  field is absent on every other job. The state lives in hub memory: after
+  a hub restart the job reads as failed, as before. A setup transfer stage
+  whose push is repaired moves to the re-run instead of failing.
 - **Push streams (IRI-179).** A push job's `jobs` param is the number of
   parallel rsync streams of that one transfer (modelctl `--jobs`). The hub
   validates it at dispatch for every entry point: a whole number from 1 to
