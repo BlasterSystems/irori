@@ -422,7 +422,7 @@ async function boot(): Promise<void> {
         routed,
       ),
     );
-  });
+  }, (host) => (state.network === null ? Promise.resolve(null) : nodeIdForHost({ listNodes: () => store.list(), network: state.network }, host)));
 
   // IR-272: setup script paths for models-inventory params (stale-recipe
   // chip) — shared by the daily sweep and the provisioner.

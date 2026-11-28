@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { eq, inArray } from "drizzle-orm";
-import { createDbHandle, networkTests, nodes, settings, type Db, type DbHandle } from "@irori/db";
+import { createDbHandle, networkTests, nodeInventory, nodeModels, nodes, settings, type Db, type DbHandle } from "@irori/db";
 import { createNetworkSettingsService, NETWORK_SETTINGS_KEY } from "../src/network-settings.js";
 import { createNetworkTestStore, KEEP_PER_LINK } from "../src/network-tests.js";
 import { createJobsService, JobDispatchError } from "../src/jobs-service.js";
@@ -130,6 +130,58 @@ d("network tables (db integration)", () => {
       await expect(svc.create(a, "push", { name: "m", hosts: ["dgx2.lan"], jobs: bad })).rejects.toThrow(/whole number from 1 to 16/);
     }
     expect(await db.select({ id: jobs.id }).from(jobs).where(eq(jobs.nodeId, a))).toEqual([]);
+  });
+
+  it("IRI-182: a succeeded push marks its destination as holding the model", async () => {
+    const hostOf: Record<string, string | null> = { "10.100.112.1": b, "10.100.113.1": b, "elsewhere.lan": null };
+    const resolve = async (host: string) => {
+      if (host === "boom.lan") throw new Error("topology down");
+      return hostOf[host] ?? null;
+    };
+    const svc = createJobsService(db, () => true, undefined, undefined, undefined, undefined, undefined, resolve);
+    const holders = async (model: string) => (await svc.presentNodesFor(model)).sort();
+    const report = { generatedAtMs: 1, store: null, local: [] };
+    const cleanup = async () => {
+      await db.delete(nodeModels).where(inArray(nodeModels.nodeId, [a, b]));
+      await db.delete(nodeInventory).where(inArray(nodeInventory.nodeId, [a, b]));
+      await db.delete(jobs).where(inArray(jobs.nodeId, [a, b]));
+    };
+    await cleanup();
+    try {
+      // Succeeded, two lanes of the same destination, with a cache user.
+      await db.insert(nodeInventory).values([{ nodeId: a, report }, { nodeId: b, report }]);
+      const ok = await svc.create(a, "push", { name: "iri182-model", hosts: ["op@10.100.112.1", "op@10.100.113.1"] });
+      await svc.onDone(a, ok.id, "succeeded", 0);
+      expect(await holders("iri182-model")).toEqual([a, b].sort());
+      // Both reports are dropped: the next read rebuilds them.
+      expect(await db.select().from(nodeInventory).where(inArray(nodeInventory.nodeId, [a, b]))).toHaveLength(0);
+
+      // Failed and cancelled pushes record nothing for the destination.
+      await db.insert(nodeInventory).values({ nodeId: b, report });
+      for (const status of ["failed", "canceled"] as const) {
+        const job = await svc.create(a, "push", { name: `iri182-${status}`, hosts: ["op@10.100.112.1"] });
+        await svc.onDone(a, job.id, status, status === "failed" ? 1 : null);
+        expect(await holders(`iri182-${status}`)).toEqual([]);
+      }
+      expect(await db.select().from(nodeInventory).where(eq(nodeInventory.nodeId, b))).toHaveLength(1);
+
+      // A host that is no registered node, a failing lookup, a malformed
+      // entry and the source's own address are ignored; the settle succeeds.
+      hostOf["10.100.112.2"] = a;
+      const odd = await svc.create(a, "push", { name: "iri182-odd", hosts: ["elsewhere.lan", "boom.lan", "", "10.100.112.2"] });
+      await svc.onDone(a, odd.id, "succeeded", 0);
+      expect(await holders("iri182-odd")).toEqual([a]);
+      expect((await svc.get(odd.id))?.status).toBe("succeeded");
+      expect(await db.select().from(nodeInventory).where(eq(nodeInventory.nodeId, b))).toHaveLength(1);
+
+      // Without a resolver (older wiring) nothing changes for the destination.
+      const plain = createJobsService(db, () => true);
+      const old = await plain.create(a, "push", { name: "iri182-plain", hosts: ["op@10.100.112.1"] });
+      await plain.onDone(a, old.id, "succeeded", 0);
+      expect(await holders("iri182-plain")).toEqual([a]);
+    } finally {
+      await cleanup();
+    }
   });
 
   it("IRI-168: writes, upserts, bins and prunes link minute rows", async () => {

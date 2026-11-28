@@ -374,6 +374,9 @@ export function createJobsService(
   /** IRI-167 / IRI-177 (ADR-0024): rewrite push hosts to fabric addresses; throws
    *  JobDispatchError when the destination has no fabric path from the source. */
   rewritePushParams?: (sourceNodeId: string, params: Record<string, unknown>) => Promise<Record<string, unknown>>,
+  /** IRI-182: the node a push destination host (registry host or fabric
+   *  address) belongs to; null = not a registered node. */
+  resolvePushHost?: (host: string) => Promise<string | null>,
 ): JobsService {
   /** IR-272: last auto-dispatched modelctl-install per node and user. */
   const autoInstallAttempts = new Map<string, number>();
@@ -392,6 +395,20 @@ export function createJobsService(
     const view = reported !== null && row !== undefined ? { store: reported, updatedAt: row.updatedAt } : (lastStoreViews.get(nodeId) ?? null);
     if (view === null || view.store === null || Date.now() - view.updatedAt.getTime() > STORE_VIEW_MAX_AGE_MS) return false;
     return storeViewSafeForWrites(view.store);
+  };
+  /**
+   * Drops a node's cached inventory report so the next read rebuilds it.
+   * IRI-173: how the node sees the store's links is a property of its mount,
+   * not of what it holds — remember it across the reset so the sync gate
+   * does not forget a hidden link the moment a job settles.
+   */
+  const dropInventory = async (nodeId: string): Promise<void> => {
+    const [prev] = await db.select({ report: nodeInventory.report, updatedAt: nodeInventory.updatedAt }).from(nodeInventory).where(eq(nodeInventory.nodeId, nodeId)).limit(1);
+    const prevReport = prev === undefined ? undefined : nodeInventorySchema.safeParse(prev.report).data;
+    if (prev !== undefined && prevReport !== undefined) {
+      lastStoreViews.set(nodeId, { store: prevReport.store, updatedAt: prev.updatedAt, modelctl: modelctlOf(prevReport) });
+    }
+    await db.delete(nodeInventory).where(eq(nodeInventory.nodeId, nodeId));
   };
   const service: JobsService = {
     lastStoreView: (nodeId) => lastStoreViews.get(nodeId)?.store ?? null,
@@ -739,16 +756,27 @@ export function createJobsService(
       // Any model-ops settle can change what the node holds — even a failed
       // delete leaves leftovers. Drop the cached inventory so the next node
       // detail read (or the UI's post-settle refresh) rebuilds it.
-      if (INVENTORY_MUTATING_KINDS.has(row.kind)) {
-        // IRI-173: how the node sees the store's links is a property of its
-        // mount, not of what it holds. Remember it across the reset so the
-        // sync gate does not forget a hidden link the moment a job settles.
-        const [prev] = await db.select({ report: nodeInventory.report, updatedAt: nodeInventory.updatedAt }).from(nodeInventory).where(eq(nodeInventory.nodeId, nodeId)).limit(1);
-        const prevReport = prev === undefined ? undefined : nodeInventorySchema.safeParse(prev.report).data;
-        if (prev !== undefined && prevReport !== undefined) {
-          lastStoreViews.set(nodeId, { store: prevReport.store, updatedAt: prev.updatedAt, modelctl: modelctlOf(prevReport) });
+      if (INVENTORY_MUTATING_KINDS.has(row.kind)) await dropInventory(nodeId);
+      // IRI-182: a succeeded push changed what its DESTINATION holds. Record
+      // the model there and drop that node's report too, so placement shows
+      // it present and the node page re-reads it. Best-effort: a host that
+      // resolves to no node, or a lookup that fails, never fails the settle.
+      if (row.kind === "push" && status === "succeeded" && name.length > 0 && resolvePushHost !== undefined) {
+        const hosts = (row.params as { hosts?: unknown } | null)?.hosts;
+        const destinations = new Set<string>();
+        for (const host of Array.isArray(hosts) ? hosts : []) {
+          if (typeof host !== "string" || host.length === 0) continue;
+          const id = await resolvePushHost(host.slice(host.indexOf("@") + 1)).catch(() => null);
+          if (id !== null && id !== nodeId) destinations.add(id);
         }
-        await db.delete(nodeInventory).where(eq(nodeInventory.nodeId, nodeId));
+        for (const destId of destinations) {
+          try {
+            await db.insert(nodeModels).values({ nodeId: destId, model: name }).onConflictDoNothing();
+            await dropInventory(destId);
+          } catch {
+            // e.g. the node was removed while the push ran: nothing to record.
+          }
+        }
       }
       // Store contents may have changed: ask the node to re-report its catalog
       // so the Models page reflects downloads/deletes without manual refresh.
