@@ -494,6 +494,44 @@ Blocked by S4 and ADR-0025; its scope follows the ADR. Expected criteria:
 - A push of the reference model is measurably faster than the S4 ssh
   baseline, with the number recorded in the task file.
 
+### Spike results (IRI-180 / IR-296, 2026-11-28)
+
+Partial. The session had no shell on the nodes, so everything here comes
+from the hub or from the workstation.
+
+| Measurement | Where | Result |
+|---|---|---|
+| RDMA, 1 stream, 10 s | each of the four links, hub link test, 2026-11-27 | 109 Gb/s per lane |
+| Plain TCP (iperf3), 4 streams, 10 s | DGX-3 ↔ DGX-2, one lane, hub link test `7a392178`, 2026-11-28 22:34 UTC | 100.05 Gb/s forward, 93.79 Gb/s reverse, 0 retransmits |
+| Push over ssh, 4 streams, two lanes | DGX-4 → DGX-1, 475 GiB, job `183c7202` | 6.6 Gb/s with four streams running, 7.1 peak, about 1.7 Gb/s per stream |
+| rsync daemon, 1 stream, no ssh | workstation loopback (Core i5-6500, 3 GB file) | 1140 MB/s, about 9 Gb/s |
+
+What this settles:
+
+- **The link is not the limit, and neither is TCP on these nodes.** Four
+  plain TCP streams fill one lane: about 25 Gb/s per stream, against
+  1.7 Gb/s per stream for a push.
+- **The limit is on the hosts, in the ssh and rsync processes.** The step
+  down of the link rate as streams finished already showed that the rate
+  follows the stream count.
+
+What is still open, and needs the nodes:
+
+- **Per-core CPU during a push.** The hub keeps hourly CPU averages only
+  (DGX-4 averaged 7.8 % and DGX-1 21 % over the hour of the push), which
+  cannot show one saturated core.
+- **The NVMe write ceiling.** The push wrote at up to about 825 MB/s; that
+  is a floor, not the ceiling.
+- **rsync without ssh on a Spark.** The workstation figure is a different
+  CPU, on loopback, into the page cache. It shows the order of magnitude
+  (several times the ssh figure per stream), not the fleet number.
+- **4, 8 and 16 streams.** Only 4 was run. IR-295 makes the others a
+  choice in the push prompt once deployed.
+
+Decision recorded in ADR-0025 (Proposed): data off ssh to a one-shot rsync
+daemon on the fabric, opt-in. Acceptance waits for the open measurements
+or for the owner to accept without them.
+
 ### S6 (IRI-182, proposed, not created): a finished push marks the destination as holding the model
 
 Found on 2026-11-28 after push `183c7202` (DGX-4 → DGX-1) succeeded at
