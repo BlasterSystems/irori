@@ -86,10 +86,10 @@ Rejected: a standing listener with standing credentials, for a transfer that hap
 
 ## Implementation and validation
 
-- modelctl (`BlasterSystems/modelctl`, branch `feat/push-rsyncd-transport`): `receive-listen`, `push --transport rsyncd`, size-balanced streams, `transports` in the probe payload. Tests run a real rsync daemon on loopback: wrong secret, a peer that is not allowed, read-back, a second module, two addresses at once, a hostile writer, every way the listener can end, the ssh fallback, and a full push through the real receive CLI. They ran on rsync 3.5.0 as an unprivileged user; root and the fleet's rsync version are not covered.
-- The gate constant `MODELCTL_PUSH_RSYNCD` is `0.26.0` on the assumption that the modelctl branch is released under that number. The agent reports only `major.minor.patch`, so a pre-release build of 0.26.0 would pass the gate.
+- modelctl 0.26.0 (`BlasterSystems/modelctl`): `receive-listen`, `push --transport rsyncd`, size-balanced streams, `transports` in the probe payload. Tests run a real rsync daemon on loopback: wrong secret, a peer that is not allowed, read-back, a second module, two addresses at once, a hostile writer, every way the listener can end, the ssh fallback, and a full push through the real receive CLI. They ran on rsync 3.5.0 as an unprivileged user; root and the fleet's rsync version are not covered.
+- The gate constant `MODELCTL_PUSH_RSYNCD` is `0.26.0`, the modelctl release that carries the transport (2026-11-28). The agent reports only `major.minor.patch`, so a pre-release build of 0.26.0 would pass the gate.
 - irori: `pushTransport` in the network settings, `pushTransportFor` and `MODELCTL_PUSH_RSYNCD` in `packages/core`, `applyPushTransport` at the push dispatch point, `--transport rsyncd` in the agent's push command.
-- To validate before acceptance, on the fleet: release modelctl 0.26.0, raise the pin, set `pushTransport` to `rsyncd`, push the reference model between two cabled Sparks with 8 streams, and record link rate, per-core CPU and disk write rate next to the ssh baseline.
+- To validate before acceptance, on the fleet: raise the hub's modelctl pin to 0.26.0, set `pushTransport` to `rsyncd`, push the reference model between two cabled Sparks with 8 streams, and record link rate, per-core CPU and disk write rate next to the ssh baseline.
 
 ## Revisit triggers
 

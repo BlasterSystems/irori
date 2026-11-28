@@ -21,7 +21,7 @@ so its throughput is no longer capped by ssh.
 
 - [x] modelctl pushes bulk data through the one-shot fabric receiver and splits streams by size; control and publish stay on ssh. (modelctl branch `feat/push-rsyncd-transport`.)
 - [x] The receiver refuses a connection without the transfer secret, writes nowhere outside the staging directory, and is gone after the transfer, a cancel, or the timeout. (Tested against a real rsync daemon on loopback.)
-- [ ] irori pins the new modelctl and uses the transport for every push; a node on an older modelctl still pushes over ssh on the fabric. **Partly:** irori uses the transport when `pushTransport` is `rsyncd` and the source reports 0.26.0+, and older nodes stay on ssh. The pin is not raised: 0.26.0 is not released. The setting defaults to `ssh`, because the path is unencrypted and ADR-0025 is not accepted.
+- [ ] irori pins the new modelctl and uses the transport for every push; a node on an older modelctl still pushes over ssh on the fabric. **Partly:** modelctl 0.26.0 is released (2026-11-28) and the agent's fallback pin is 0.26.0. irori uses the transport when `pushTransport` is `rsyncd`, the push is on a direct link and the source reports 0.26.0+; older nodes stay on ssh. The setting defaults to `ssh`, because the path is unencrypted and ADR-0025 is not accepted. The dev hub's runtime pin is not raised.
 - [ ] A push of the reference model is measurably faster than the IRI-180 ssh baseline, with the number recorded in the task file. **Not done:** nothing is released or deployed.
 
 ## Scope
@@ -92,6 +92,6 @@ See the pull requests (irori #162, modelctl).
 ## Completion summary
 
 - **Technical decisions:** rsync daemon over a new protocol; opt-in; version-gated on the source only, because modelctl falls back for an older destination.
-- **Known limitations:** Not measured on the fleet, and not run as root or on the fleet's rsync version. After a SIGKILL of the remote listener its spent secret file stays in the temp directory. A pre-release 0.26.0 build would pass the version gate. `MODELCTL_PUSH_RSYNCD` is set to 0.26.0 on the assumption that the modelctl branch is released under that number. The ticket stays In Progress.
+- **Known limitations:** Not measured on the fleet, and not run as root or on the fleet's rsync version. After a SIGKILL of the remote listener its spent secret file stays in the temp directory. A pre-release 0.26.0 build would pass the version gate. modelctl 0.26.0 was released on 2026-11-28 with the transport, matching `MODELCTL_PUSH_RSYNCD`. The ticket stays In Progress.
 - **Deployment notes:** Port range 18730-18793 on the fabric addresses must be reachable between cabled Sparks (no firewall rule is added).
 - **Follow-ups:** Fleet measurement; accept or reject ADR-0025.

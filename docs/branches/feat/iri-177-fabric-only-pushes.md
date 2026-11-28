@@ -45,9 +45,9 @@ This branch carries the Irori stories, one commit per ticket.
 
 - With the network setting `pushTransport` set to `rsyncd`, a push keeps its control on ssh and sends the model data to a short-lived rsync daemon on the destination's fabric addresses.
 - It is used only on a direct cable between two Sparks, never on a switched fabric, and the information used to verify the files stays on ssh.
-- The data is **not encrypted** on that path, so it ships switched off. It also needs modelctl 0.26.0 on the source, which is not released yet.
+- The data is **not encrypted** on that path, so it ships switched off. It also needs modelctl 0.26.0 on the source (released 2026-11-28; the agent's fallback pin is now 0.26.0).
 - The job sheet says when a push ran that way.
-- The modelctl side is on the branch `feat/push-rsyncd-transport` of the modelctl repository.
+- The modelctl side is in modelctl 0.26.0.
 
 ## Business rules and constraints
 
@@ -80,7 +80,7 @@ This branch carries the Irori stories, one commit per ticket.
 
 ## Out of scope and follow-ups
 
-- Releasing modelctl 0.26.0, raising the pin, switching `pushTransport` on, and measuring on the fleet.
+- Raising the dev hub's modelctl pin to 0.26.0, switching `pushTransport` on, and measuring on the fleet.
 - Accepting or rejecting ADR-0025.
 - IRI-182 (proposed): a finished push should mark the destination as holding the model.
 - A "discard partial transfer" action for staged data on a node.
@@ -92,6 +92,7 @@ This branch carries the Irori stories, one commit per ticket.
 
 ## Changelog
 
+- 2026-11-28: IR-297: agent fallback pin raised to modelctl 0.26.0 (released).
 - 2026-11-28: Review fixes (IR-297): direct links only, corrected ADR-0025 claims, port range documented.
 - 2026-11-28: IR-297 / IRI-181: opt-in `rsyncd` data transport (setting, version gate, hub decision, agent flag).
 - 2026-11-28: IR-296 / IRI-180: spike results and ADR-0025 (Proposed).
