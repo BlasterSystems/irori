@@ -310,7 +310,9 @@ never drawn or measured.
     user and passwordless user-level ssh between sparks. Unset = the agent
     user (root).
   - **push** node → node over the CX7 fabric only (parallel rsync streams,
-    `--host` per link, round-robin; refused without an up fabric path). Head pulls once, fans out to workers.
+    `--host` per link, round-robin; refused without an up fabric path). The
+    Models page asks for the stream count before each push (1–16, default 8,
+    IRI-179); setup transfers use 8. Head pulls once, fans out to workers.
   - **doctor / repair / catalog refresh** surfaced with two-click armed apply.
 - **Node drill-down inventory** (IRI-028): the node detail page lists what the
   node actually holds — the modelctl store (active models + failed-delete

@@ -896,6 +896,14 @@ RoCE fabric between Sparks only; the NAS and the management LAN never appear.
   fabric destination whose preflight reports `unreachable` fails.
   Remediation (ADR-0014) resolves a fabric address to its node and pins the
   host key per address; its re-push keeps those addresses.
+- **Push streams (IRI-179).** A push job's `jobs` param is the number of
+  parallel rsync streams of that one transfer (modelctl `--jobs`). The hub
+  validates it at dispatch for every entry point: a whole number from 1 to
+  16, `8` when absent. Anything else is refused with `409`
+  ("jobs must be a whole number from 1 to 16"), never clamped. The Models
+  page asks for it before each push and remembers the last value in the
+  browser; setup transfers push with 8. Percent progress is parsed only for
+  a single-stream push.
 - **Push sources (IRI-177).** `GET /api/v1/placement?model=` offers a target
   only the holders with an up fabric path to it, in `viaNodeIds`: most up
   lanes first, then a node with no active job, then name. With no such

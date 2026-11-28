@@ -116,6 +116,22 @@ d("network tables (db integration)", () => {
     expect(await db.select({ id: jobs.id }).from(jobs).where(eq(jobs.nodeId, a))).toEqual([]);
   });
 
+  it("IRI-179: a push runs with a validated stream count, 8 when none is given", async () => {
+    const sent: Array<{ params: { jobs: number } }> = [];
+    const svc = createJobsService(db, (_n, msg) => (sent.push(msg as never), true));
+    const row = await svc.create(a, "push", { name: "m", hosts: ["dgx2.lan"] });
+    expect((row.params as { jobs: number }).jobs).toBe(8);
+    expect(sent[0]!.params.jobs).toBe(8);
+    await db.delete(jobs).where(eq(jobs.id, row.id));
+    const chosen = await svc.create(a, "push", { name: "m", hosts: ["dgx2.lan"], jobs: 16 });
+    expect((chosen.params as { jobs: number }).jobs).toBe(16);
+    await db.delete(jobs).where(eq(jobs.id, chosen.id));
+    for (const bad of [0, 17, 2.5, "8", -1]) {
+      await expect(svc.create(a, "push", { name: "m", hosts: ["dgx2.lan"], jobs: bad })).rejects.toThrow(/whole number from 1 to 16/);
+    }
+    expect(await db.select({ id: jobs.id }).from(jobs).where(eq(jobs.nodeId, a))).toEqual([]);
+  });
+
   it("IRI-168: writes, upserts, bins and prunes link minute rows", async () => {
     const store = createLinkHistoryStore(db);
     const row = (iso: string, tx: number) => ({

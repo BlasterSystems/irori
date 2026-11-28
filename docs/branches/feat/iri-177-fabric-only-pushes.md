@@ -19,12 +19,20 @@ This branch carries the Irori stories, one commit per ticket.
 - The retry over the LAN when the fabric does not answer is gone. Such a push fails with its reason.
 - Setup transfers chain pushes through their own targets, so a model reaches a node two hops away without leaving the fabric.
 
+### IR-295 / IRI-179: the push asks for its parallel streams
+
+- Clicking **Push** on the Models page opens a small prompt in the drawer: "Parallel jobs", 1 to 16, default 8. It remembers the last value used in that browser.
+- The prompt says that percent progress is shown only with one job. The job sheet shows the stream count the push runs with.
+- The hub checks the value for every push, whoever creates it. A value outside 1 to 16 is refused; a push with no value runs with 8.
+- Setup transfers push with 8 and do not ask.
+
 ## Business rules and constraints
 
 - A push needs an up fabric path between source and destination: a direct link with at least one lane up, or a shared switched fabric subnet with both ports up.
 - A missing topology is never permission to use the LAN.
 - The NAS store sync is not a push and stays on the LAN.
-- One push never crosses a third node. Reaching a node two hops away takes two pushes.
+- One push never crosses a third node.
+- "Jobs" on a push means the parallel rsync streams of that one transfer. The hub refuses a bad value instead of correcting it, so a caller never gets a different count than it asked for. Reaching a node two hops away takes two pushes.
 
 ## Edge cases handled
 
@@ -37,7 +45,8 @@ This branch carries the Irori stories, one commit per ticket.
 
 - `GET /api/v1/placement` can return `sync` or `unavailable` where it returned `push`.
 - Creating a push job can answer `409` with the fabric reason.
-- No schema change, no agent change in this story.
+- Creating a push job can answer `409` for a `jobs` value outside 1 to 16.
+- No schema change. The agent's own fallback moves from 4 to 8 with the next agent bundle; the hub always sends the value, so old agents behave the same.
 
 ## Out of scope and follow-ups
 
@@ -52,4 +61,5 @@ This branch carries the Irori stories, one commit per ticket.
 
 ## Changelog
 
+- 2026-11-28: IR-295 / IRI-179: push stream prompt (1 to 16, default 8), hub validation, setup transfers at 8.
 - 2026-11-28: IR-293 / IRI-177: fabric-only pushes, cabled source selection, setup-transfer waves, ADR-0024.

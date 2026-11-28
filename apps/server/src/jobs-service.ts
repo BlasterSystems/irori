@@ -1,7 +1,7 @@
 import { and, desc, eq, inArray, isNull, notInArray, sql } from "drizzle-orm";
 import { cleanupRuns, jobOutput, jobs, modelMeta, nodeInventory, nodeModels, nodes, settings } from "@irori/db";
 import type { Db } from "@irori/db";
-import { hygieneResultSchemaFor, jobKindSchema, compareVersions, nodeInventorySchema, parseTransferProgress, pickStoreNode, storeViewSafeForWrites, syncNeedsVisibleLink, pickSyncModelctlVersion, isStoreWrite, STORE_WRITER_UNAVAILABLE_REASON, type InventoryStore, type NodeInventory, type ScannedModel, type TransferProgress } from "@irori/core";
+import { hygieneResultSchemaFor, jobKindSchema, compareVersions, nodeInventorySchema, parseTransferProgress, pickStoreNode, storeViewSafeForWrites, syncNeedsVisibleLink, pickSyncModelctlVersion, isStoreWrite, pushStreamsOf, PUSH_STREAMS_DEFAULT, PUSH_STREAMS_MAX, PUSH_STREAMS_MIN, STORE_WRITER_UNAVAILABLE_REASON, type InventoryStore, type NodeInventory, type ScannedModel, type TransferProgress } from "@irori/core";
 import { isUniqueViolation } from "./pg.js";
 
 /**
@@ -283,15 +283,15 @@ export class JobDispatchError extends Error {}
 
 const ACTIVE = ["queued", "running"] as const;
 
-/** IR-131: rsync streams a transfer job runs with. push defaults to 4 (IR-121
- *  fleet default — every hub path passes jobs: 4); sync-local defaults to 1.
+/** IR-131: rsync streams a transfer job runs with. push defaults to
+ *  PUSH_STREAMS_DEFAULT (IRI-179 — the hub sets it at dispatch); sync-local defaults to 1.
  *  Multi-stream output interleaves per-stream progress2 lines, so the hub
  *  refuses to parse a "percent of one stream" for it. */
 function transferStreams(kind: string, params: unknown): number {
   if (kind !== "sync-local" && kind !== "push") return 1;
   const jobsParam = ((params ?? {}) as { jobs?: unknown }).jobs;
   if (typeof jobsParam === "number" && Number.isFinite(jobsParam) && jobsParam >= 1) return Math.floor(jobsParam);
-  return kind === "push" ? 4 : 1;
+  return kind === "push" ? PUSH_STREAMS_DEFAULT : 1;
 }
 
 /** Result of a cancel request (IR-131). The row is NOT terminal until the
@@ -412,7 +412,15 @@ export function createJobsService(
     },
     async create(nodeId, kind, params) {
       jobKindSchema.parse(kind);
-      if (kind === "push" && rewritePushParams !== undefined) params = await rewritePushParams(nodeId, params);
+      if (kind === "push") {
+        // IRI-179: one validated stream count for every push entry point.
+        const streams = pushStreamsOf(params.jobs);
+        if (streams === null) {
+          throw new JobDispatchError(`push refused: jobs must be a whole number from ${PUSH_STREAMS_MIN} to ${PUSH_STREAMS_MAX}`);
+        }
+        params = { ...params, jobs: streams };
+        if (rewritePushParams !== undefined) params = await rewritePushParams(nodeId, params);
+      }
       const [active] = await db
         .select({ id: jobs.id, kind: jobs.kind, params: jobs.params })
         .from(jobs)

@@ -3,7 +3,7 @@ import { writeFileSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
-import { MODELCTL_PIN_RE } from "@irori/core";
+import { MODELCTL_PIN_RE, PUSH_STREAMS_DEFAULT } from "@irori/core";
 import { runuserWrap } from "./cache-user.js";
 
 /**
@@ -371,10 +371,10 @@ function buildKindArgs(kind: string, params: Record<string, unknown>, ctx: Model
       if (!name) throw new CommandBuildError("push needs name or repository");
       const hosts = Array.isArray(params.hosts) ? params.hosts.filter((h): h is string => typeof h === "string" && h.length > 0) : [];
       if (hosts.length === 0) throw new CommandBuildError("push needs at least one --host");
-      // IR-121: 4 parallel rsync streams is the fleet default for node→node
-      // pushes — every hub path passes jobs: 4 explicitly; this default also
-      // covers API-created pushes. modelctl's own default is 1 stream.
-      const jobs = num("jobs") ?? 4;
+      // IRI-179: the hub validates and always sends the stream count
+      // (PUSH_STREAMS_DEFAULT when the caller gave none); this fallback only
+      // covers a pre-IRI-179 hub. modelctl's own default is 1 stream.
+      const jobs = num("jobs") ?? PUSH_STREAMS_DEFAULT;
       const cache = str("cacheDir");
       const ssh = str("ssh");
       // ADR-0014: probe every destination before modelctl touches it — a

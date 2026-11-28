@@ -137,6 +137,21 @@ export const JOB_STATUSES = ["queued", "running", "succeeded", "failed", "cancel
 export const jobStatusSchema = z.enum(JOB_STATUSES);
 export type JobStatus = (typeof JOB_STATUSES)[number];
 
+/** IRI-179: parallel rsync streams of one push (modelctl `--jobs`). */
+export const PUSH_STREAMS_DEFAULT = 8;
+export const PUSH_STREAMS_MIN = 1;
+export const PUSH_STREAMS_MAX = 16;
+
+/**
+ * IRI-179: the stream count a push runs with. Absent → the default; anything
+ * that is not an integer in range → null (the hub refuses, never clamps).
+ */
+export function pushStreamsOf(value: unknown): number | null {
+  if (value === undefined || value === null) return PUSH_STREAMS_DEFAULT;
+  if (typeof value !== "number" || !Number.isInteger(value)) return null;
+  return value >= PUSH_STREAMS_MIN && value <= PUSH_STREAMS_MAX ? value : null;
+}
+
 /** Job record as served by the API (never includes secrets). */
 export const jobInfoSchema = z.object({
   id: z.string().uuid(),

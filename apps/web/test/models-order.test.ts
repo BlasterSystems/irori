@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { fetchAllModelsNamed, modelNameCompare } from "../src/models";
+import modelsViewSource from "../src/components/ModelsView.vue?raw";
+import { fetchAllModelsNamed, loadPushStreams, modelNameCompare, PUSH_STREAMS_KEY, pushStreamsInput, savePushStreams } from "../src/models";
 
 const entry = (name: string) => ({
   name,
@@ -55,5 +56,50 @@ describe("fetchAllModelsNamed (IRI-051)", () => {
     const all = await fetchAllModelsNamed("");
     expect(all.map((m) => m.name)).toEqual(["only-one"]);
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("push stream prompt (IRI-179)", () => {
+  const storage = (initial: string | null) => {
+    let value = initial;
+    return { getItem: (k: string) => (k === PUSH_STREAMS_KEY ? value : null), setItem: (_k: string, v: string) => void (value = v), get value() { return value; } };
+  };
+
+  it("opens with 8, or the last valid choice", () => {
+    expect(loadPushStreams(storage(null))).toBe(8);
+    expect(loadPushStreams(storage("16"))).toBe(16);
+    expect(loadPushStreams(storage("1"))).toBe(1);
+    for (const junk of ["0", "17", "4.5", "x", "", "1e1", "-2", "008 "]) expect(loadPushStreams(storage(junk))).toBe(8);
+    expect(loadPushStreams(null)).toBe(8);
+    expect(loadPushStreams({ getItem: () => { throw new Error("blocked"); } })).toBe(8);
+  });
+
+  it("remembers the choice and survives blocked storage", () => {
+    const s = storage(null);
+    savePushStreams(s, 12);
+    expect(s.value).toBe("12");
+    expect(loadPushStreams(s)).toBe(12);
+    expect(() => savePushStreams({ setItem: () => { throw new Error("blocked"); } }, 4)).not.toThrow();
+    expect(() => savePushStreams(null, 4)).not.toThrow();
+  });
+
+  it("accepts only whole numbers from 1 to 16 from the field", () => {
+    expect([1, 8, 16, "1", " 12 ", "16"].map(pushStreamsInput)).toEqual([1, 8, 16, 1, 12, 16]);
+    expect([0, 17, 2.5, "", "0", "17", "2.5", "1e1", "-1", "abc", null, undefined].map(pushStreamsInput)).toEqual(Array(12).fill(null));
+  });
+});
+
+describe("ModelsView push prompt markup (IRI-179)", () => {
+  it("asks before pushing and sends the chosen stream count", () => {
+    expect(modelsViewSource).toContain('@click="askPush(row)"');
+    expect(modelsViewSource).not.toMatch(/'push',[^\n]*jobs: 4/);
+    expect(modelsViewSource).toContain('await runJob(ask.viaId, "push", { name: selected.value, hosts: ask.hosts, jobs: streams });');
+    expect(modelsViewSource).toContain('<label class="stat__sub" for="push-streams">Parallel jobs</label>');
+    expect(modelsViewSource).toContain("Percent progress is shown only with one job.");
+    // The job sheet's context line names the stream count.
+    expect(modelsViewSource).toContain('parts.push(`${streams} ${streams === 1 ? "stream" : "streams"}`);');
+    // Cancel only closes the ask; the submit is disabled on an invalid count.
+    expect(modelsViewSource).toContain('type="button" @click="pushAsk = null">Cancel</button>');
+    expect(modelsViewSource).toContain('type="submit" :disabled="pushStreamsChosen === null">Push</button>');
   });
 });

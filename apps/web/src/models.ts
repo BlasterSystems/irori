@@ -12,6 +12,8 @@ import {
   quarantinePruneSummarySchema,
   pruneCleanupQuarantineSummarySchema,
   stagingTreeReportSchema,
+  pushStreamsOf,
+  PUSH_STREAMS_DEFAULT,
   type DownloadQueueEntry,
   type JobView,
   type QuarantinePruneSummary,
@@ -578,4 +580,33 @@ export function parsePruneCleanupQuarantineSummary(line: string | undefined): Pr
   } catch {
     return null;
   }
+}
+
+/** IRI-179: the push prompt's remembered stream count (browser-local). */
+export const PUSH_STREAMS_KEY = "irori.models.pushStreams";
+
+/** The stream count the push prompt opens with: the last valid choice, else the default. */
+export function loadPushStreams(storage: Pick<Storage, "getItem"> | null): number {
+  try {
+    const raw = storage?.getItem(PUSH_STREAMS_KEY) ?? null;
+    if (raw === null || !/^\d{1,2}$/.test(raw)) return PUSH_STREAMS_DEFAULT;
+    return pushStreamsOf(Number(raw)) ?? PUSH_STREAMS_DEFAULT;
+  } catch {
+    return PUSH_STREAMS_DEFAULT; // storage blocked
+  }
+}
+
+export function savePushStreams(storage: Pick<Storage, "setItem"> | null, streams: number): void {
+  try {
+    storage?.setItem(PUSH_STREAMS_KEY, String(streams));
+  } catch {
+    /* storage blocked — the choice stays session-only */
+  }
+}
+
+/** What the prompt's field holds → a stream count the hub accepts, or null. */
+export function pushStreamsInput(raw: unknown): number | null {
+  if (typeof raw === "number") return pushStreamsOf(raw);
+  if (typeof raw !== "string" || !/^\s*\d{1,2}\s*$/.test(raw)) return null;
+  return pushStreamsOf(Number(raw.trim()));
 }

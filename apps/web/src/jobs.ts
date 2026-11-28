@@ -1,4 +1,4 @@
-import { jobInfoSchema, type JobInfo } from "@irori/core";
+import { jobInfoSchema, PUSH_STREAMS_DEFAULT, type JobInfo } from "@irori/core";
 
 /**
  * Recent-job client + pure helpers (IRI-028). The jobs map is seeded from
@@ -105,7 +105,7 @@ export function jobStreams(kind: string, params: Record<string, unknown> | undef
   if (kind !== "sync-local" && kind !== "push") return 1;
   const jobsParam = (params ?? {}).jobs;
   if (typeof jobsParam === "number" && Number.isFinite(jobsParam) && jobsParam >= 1) return Math.floor(jobsParam);
-  return kind === "push" ? 4 : 1;
+  return kind === "push" ? PUSH_STREAMS_DEFAULT : 1;
 }
 
 export async function fetchRecentJobs(limit = 20, signal?: AbortSignal): Promise<JobSummary[]> {

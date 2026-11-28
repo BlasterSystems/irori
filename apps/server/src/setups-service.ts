@@ -8,6 +8,7 @@ import {
   modelIdMatches,
   parseTransferProgress,
   pickStoreNode,
+  PUSH_STREAMS_DEFAULT,
   rankPushSources,
   setupInfoSchema,
   setupNodeSchema,
@@ -1063,7 +1064,7 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
             pushStage(`${byId.get(sourceId)!.name} → ${target.name} (push)`, targetId, sourceId, "push", {
               name: row.model,
               hosts: [target.cacheUser ? `${target.cacheUser}@${target.host}` : target.host],
-              jobs: 4,
+              jobs: PUSH_STREAMS_DEFAULT,
             });
             pending.delete(targetId);
             if (usable(targetId)) sources.add(targetId);

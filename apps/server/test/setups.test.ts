@@ -900,6 +900,7 @@ d("setups service", () => {
         ["push", ids.head, mid],
         ["push", mid, far],
       ]);
+      expect((chained.stages[0]!.params as { jobs: number }).jobs).toBe(8); // IRI-179
       // Without the node between as a target there is no push route: the
       // far node never gets a LAN push from the head.
       const alone = await ctx.service.createTransfer(setup.id, [far]);

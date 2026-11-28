@@ -139,3 +139,14 @@ describe("version gate", () => {
     expect(jobKindSchema.parse("nas-delete-batch")).toBe("nas-delete-batch");
   });
 });
+
+describe("push stream count (IRI-179)", () => {
+  it("defaults to 8 and accepts whole numbers from 1 to 16 only", async () => {
+    const { pushStreamsOf, PUSH_STREAMS_DEFAULT } = await import("../src/index.js");
+    expect(PUSH_STREAMS_DEFAULT).toBe(8);
+    expect(pushStreamsOf(undefined)).toBe(8);
+    expect(pushStreamsOf(null)).toBe(8);
+    expect([1, 4, 16].map(pushStreamsOf)).toEqual([1, 4, 16]);
+    expect([0, 17, -3, 2.5, Number.NaN, Number.POSITIVE_INFINITY, "8", true, {}].map(pushStreamsOf)).toEqual(Array(9).fill(null));
+  });
+});
