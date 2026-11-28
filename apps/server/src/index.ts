@@ -52,7 +52,7 @@ import { createPushRemediation, type PushRemediation } from "./push-remediation.
 import { initOtel, shutdownOtel } from "./otel.js";
 import { log } from "./logger.js";
 import { installProcessGuards } from "./process-guards.js";
-import { createNetPeersSync, createNetworkService, nodeIdForHost, rewritePushHosts, type NetPeersSync, type NetworkService } from "./network-service.js";
+import { applyPushTransport, createNetPeersSync, createNetworkService, nodeIdForHost, rewritePushHosts, type NetPeersSync, type NetworkService } from "./network-service.js";
 import { createNetworkSettingsService, type NetworkSettingsService } from "./network-settings.js";
 import { createNetLive, type NetLiveService } from "./network-live.js";
 import { createNetworkTests, createNetworkTestStore, type NetworkTestsService } from "./network-tests.js";
@@ -412,8 +412,16 @@ async function boot(): Promise<void> {
     // IRI-028: a job starts from many places (download queue, setups, web
     // pages) — the Activity drawer must learn about all of them.
     sse.send({ type: "job", serverTimeMs: Date.now(), nodeId: e.nodeId, jobId: e.jobId, kind: e.kind, status: "running", params: e.params, exitCode: null, durationMs: null });
-  }, () => (state.modelctlPin === null ? Promise.resolve(null) : state.modelctlPin.get()), (e) => pushRemediation?.(e), (sourceId, params) =>
-    rewritePushHosts({ listNodes: () => store.list(), network: state.network }, sourceId, params));
+  }, () => (state.modelctlPin === null ? Promise.resolve(null) : state.modelctlPin.get()), (e) => pushRemediation?.(e), async (sourceId, params) => {
+    const rewritten = await rewritePushHosts({ listNodes: () => store.list(), network: state.network }, sourceId, params);
+    return applyPushTransport(
+      {
+        setting: async () => (state.networkSettings === null ? "ssh" : (await state.networkSettings.get()).pushTransport),
+        sourceVersion: async () => jobsService.syncModelctlVersion(sourceId, (await store.get(sourceId))?.cacheUser ?? null),
+      },
+      rewritten,
+    );
+  });
 
   // IR-272: setup script paths for models-inventory params (stale-recipe
   // chip) — shared by the daily sweep and the provisioner.

@@ -114,6 +114,8 @@ function pushPreflightScript(opts: {
   ssh?: string;
   /** IRI-178: this push is the hub's one re-run after a repair. */
   remediated?: boolean;
+  /** IRI-181: only the literal "rsyncd" changes anything. */
+  transport?: string;
 }): string {
   // The hub repairs a pair once (ADR-0014): the re-run must not promise another.
   const wire = opts.remediated === true ? "the hub already repaired this pair once, so this failure is final — check ssh between the two nodes" : "the hub is wiring the pair and will re-run this push";
@@ -171,6 +173,8 @@ function pushPreflightScript(opts: {
   if (opts.jobs !== undefined) exec.push(`--jobs ${Math.floor(opts.jobs)}`);
   if (opts.cacheDir !== undefined) exec.push(`--cache-dir ${shq(opts.cacheDir)}`);
   if (opts.ssh !== undefined) exec.push(`--ssh ${shq(opts.ssh)}`);
+  // IRI-181 (ADR-0025): bulk data over a one-shot rsync daemon on the fabric.
+  if (opts.transport === "rsyncd") exec.push("--transport rsyncd");
   lines.push(exec.join(" "));
   return lines.join("\n");
 }
@@ -393,7 +397,7 @@ function buildKindArgs(kind: string, params: Record<string, unknown>, ctx: Model
         throw new CommandBuildError(`push: no modelctl for cache user "${user}" — install it for that user (sudo -u ${user} uv tool install "modelctl") or clear the node's cache user setting`);
       }
       const modelctlBin = resolved === null ? (ctx.modelctlPath ?? "modelctl") : resolved.binary;
-      const script = pushPreflightScript({ modelctlBin, name, hosts, jobs, cacheDir: cache, ssh, remediated: params._remediated === true });
+      const script = pushPreflightScript({ modelctlBin, name, hosts, jobs, cacheDir: cache, ssh, remediated: params._remediated === true, ...(params.transport === "rsyncd" ? { transport: "rsyncd" } : {}) });
       if (resolved === null) return { argv: ["bash", "-c", script], shell: "bash" };
       return { raw: true, argv: runuserScript(user!, resolved, script) };
     }

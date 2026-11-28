@@ -3,7 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import { deriveTopology, fabricHostsFor, hardwareSnapshotSchema, nodeForFabricIp, type Topology } from "@irori/core";
-import { nodeIdForHost, rewritePushHosts } from "../src/network-service.js";
+import { applyPushTransport, nodeIdForHost, rewritePushHosts } from "../src/network-service.js";
 import { createPushRemediation } from "../src/push-remediation.js";
 
 /** IRI-167 (ADR-0021): pushes between directly cabled Sparks use the fabric. */
@@ -144,5 +144,31 @@ describe("push remediation over the fabric", () => {
       ["10.100.113.1 ssh-ed25519 BBBB"],
     ]);
     expect(created.at(-1)!.params).toMatchObject({ hosts: ["piresbruno@10.100.112.1", "piresbruno@10.100.113.1"], _remediated: true });
+  });
+});
+
+/** IRI-181 (ADR-0025): the data transport is the hub's decision, off by default. */
+describe("push data transport", () => {
+  const params = { name: "m", hosts: ["op@10.100.112.1"], jobs: 8 };
+  const deps = (setting: "ssh" | "rsyncd", version: string | null) => ({ setting: async () => setting, sourceVersion: async () => version });
+
+  it("uses rsyncd only when switched on and the source modelctl supports it", async () => {
+    expect(await applyPushTransport(deps("rsyncd", "0.26.0"), params)).toEqual({ ...params, transport: "rsyncd" });
+    expect(await applyPushTransport(deps("rsyncd", "1.2.0"), params)).toEqual({ ...params, transport: "rsyncd" });
+    for (const version of ["0.25.1", null, "garbage", "0.26"]) expect(await applyPushTransport(deps("rsyncd", version), params)).toEqual(params);
+    expect(await applyPushTransport(deps("ssh", "0.26.0"), params)).toEqual(params);
+  });
+
+  it("never lets the caller choose the transport", async () => {
+    const asked = { ...params, transport: "rsyncd" };
+    expect(await applyPushTransport(deps("ssh", "0.26.0"), asked)).toEqual(params);
+    expect(await applyPushTransport(deps("rsyncd", "0.25.1"), asked)).toEqual(params);
+    expect(await applyPushTransport(deps("rsyncd", "0.26.0"), { ...params, transport: "anything" })).toEqual({ ...params, transport: "rsyncd" });
+  });
+
+  it("falls back to ssh when the setting or the version cannot be read", async () => {
+    const broken = async () => Promise.reject(new Error("db down"));
+    expect(await applyPushTransport({ setting: broken, sourceVersion: async () => "0.26.0" }, params)).toEqual(params);
+    expect(await applyPushTransport({ setting: async () => "rsyncd", sourceVersion: broken }, params)).toEqual(params);
   });
 });

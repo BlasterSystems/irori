@@ -158,11 +158,17 @@ d("network tables (db integration)", () => {
   it("round-trips the network settings row and ignores invalid stored values", async () => {
     const svc = createNetworkSettingsService(db);
     await db.delete(settings).where(eq(settings.key, NETWORK_SETTINGS_KEY));
-    expect(await svc.get()).toEqual({ testsEnabled: true, liveEnabled: true, probeIntervalS: 10 });
-    expect(await svc.set({ probeIntervalS: 30, liveEnabled: false })).toEqual({ testsEnabled: true, liveEnabled: false, probeIntervalS: 30 });
-    expect(await createNetworkSettingsService(db).get()).toEqual({ testsEnabled: true, liveEnabled: false, probeIntervalS: 30 });
+    expect(await svc.get()).toEqual({ testsEnabled: true, liveEnabled: true, probeIntervalS: 10, pushTransport: "ssh" });
+    expect(await svc.set({ probeIntervalS: 30, liveEnabled: false })).toEqual({ testsEnabled: true, liveEnabled: false, probeIntervalS: 30, pushTransport: "ssh" });
+    expect(await createNetworkSettingsService(db).get()).toEqual({ testsEnabled: true, liveEnabled: false, probeIntervalS: 30, pushTransport: "ssh" });
     await db.update(settings).set({ value: { probeIntervalS: -5, testsEnabled: "yes" } }).where(eq(settings.key, NETWORK_SETTINGS_KEY));
-    expect(await svc.get()).toEqual({ testsEnabled: true, liveEnabled: true, probeIntervalS: 10 });
+    expect(await svc.get()).toEqual({ testsEnabled: true, liveEnabled: true, probeIntervalS: 10, pushTransport: "ssh" });
     await expect(svc.set({ probeIntervalS: 99_999 })).rejects.toThrow();
+    // IRI-181: the push transport is opt-in, validated, and survives a row
+    // written before the field existed.
+    expect((await svc.set({ pushTransport: "rsyncd" })).pushTransport).toBe("rsyncd");
+    await expect(svc.set({ pushTransport: "ftp" as never })).rejects.toThrow();
+    await db.update(settings).set({ value: { testsEnabled: true, liveEnabled: true, probeIntervalS: 10 } }).where(eq(settings.key, NETWORK_SETTINGS_KEY));
+    expect((await svc.get()).pushTransport).toBe("ssh");
   });
 });

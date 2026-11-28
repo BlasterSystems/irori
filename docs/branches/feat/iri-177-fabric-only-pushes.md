@@ -35,12 +35,26 @@ This branch carries the Irori stories, one commit per ticket.
 - A setup transfer no longer fails its stage on such a push: the stage continues on the re-run, and the rest of that target's chain is kept.
 - The preflight lines no longer say "on the next push"; they say the hub is wiring the pair and will re-run the push. On the hub's one re-run they say the repair was already tried and the failure is final.
 
+### IR-296 / IRI-180: what limits a push (spike, partly done)
+
+- A hub link test showed four plain TCP streams filling one lane at 100 Gb/s. A push runs at about 1.7 Gb/s per stream. The limit is on the nodes, in ssh and rsync, not on the link.
+- Per-core CPU and disk write rate on the nodes were not measured: this work had no shell access to them.
+- ADR-0025 is proposed with these numbers.
+
+### IR-297 / IRI-181: an opt-in fast data path (ADR-0025, Proposed)
+
+- With the network setting `pushTransport` set to `rsyncd`, a push keeps its control on ssh and sends the model data to a short-lived rsync daemon on the destination's fabric addresses.
+- The data is **not encrypted** on that path, so it ships switched off. It also needs modelctl 0.26.0 on the source, which is not released yet.
+- The job sheet says when a push ran that way.
+- The modelctl side is on the branch `feat/push-rsyncd-transport` of the modelctl repository.
+
 ## Business rules and constraints
 
 - A push needs an up fabric path between source and destination: a direct link with at least one lane up, or a shared switched fabric subnet with both ports up.
 - A missing topology is never permission to use the LAN.
 - The NAS store sync is not a push and stays on the LAN.
 - One push never crosses a third node.
+- Only the hub chooses the data transport. A value sent by a caller is dropped, and any doubt means ssh.
 - A push is repaired and re-run once. A second preflight failure is final.
 - The repair state is kept in hub memory. After a hub restart during a repair, the job reads as failed.
 - "Jobs" on a push means the parallel rsync streams of that one transfer. The hub refuses a bad value instead of correcting it, so a caller never gets a different count than it asked for. Reaching a node two hops away takes two pushes.
@@ -65,7 +79,8 @@ This branch carries the Irori stories, one commit per ticket.
 
 ## Out of scope and follow-ups
 
-- IR-296 / IR-297: push throughput (move bulk data off ssh).
+- Releasing modelctl 0.26.0, raising the pin, switching `pushTransport` on, and measuring on the fleet.
+- Accepting or rejecting ADR-0025.
 - IRI-182 (proposed): a finished push should mark the destination as holding the model.
 - A "discard partial transfer" action for staged data on a node.
 
@@ -76,6 +91,8 @@ This branch carries the Irori stories, one commit per ticket.
 
 ## Changelog
 
+- 2026-11-28: IR-297 / IRI-181: opt-in `rsyncd` data transport (setting, version gate, hub decision, agent flag).
+- 2026-11-28: IR-296 / IRI-180: spike results and ADR-0025 (Proposed).
 - 2026-11-28: Review fixes (IR-293, IR-294): idle holder first, breadth-first waves that prefer real holders, dependent pushes skipped, cancel during a repair, real give-up reasons, re-run wording, destination user check.
 - 2026-11-28: IR-294 / IRI-178: repaired pushes read as one push (wiring state, sheet follows the re-run, transfer stages re-keyed, preflight wording).
 - 2026-11-28: IR-295 / IRI-179: push stream prompt (1 to 16, default 8), hub validation, setup transfers at 8.

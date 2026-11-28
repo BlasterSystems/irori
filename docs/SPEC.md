@@ -220,7 +220,8 @@ never drawn or measured.
   a time; refused while an endpoint serves a setup or runs a transfer unless
   overridden; results persisted (`network_tests`, newest 50 per link) and
   labelled TCP. Kill switches: `testsEnabled`, `liveEnabled`,
-  `probeIntervalS` in `/api/v1/settings/network`.
+  `probeIntervalS` in `/api/v1/settings/network`, next to the opt-in
+  `pushTransport` (ADR-0025).
 - **RDMA tests** (tool `rdma`): perftest `ib_write_bw` + `ib_send_lat` on the
   lane's RoCE v2 GID — the number NCCL sees — next to the TCP default.
 - **Per-link history:** one row per link per minute (rates from 10 s
@@ -312,7 +313,10 @@ never drawn or measured.
   - **push** node → node over the CX7 fabric only (parallel rsync streams,
     `--host` per link, round-robin; refused without an up fabric path). The
     Models page asks for the stream count before each push (1–16, default 8,
-    IRI-179); setup transfers use 8. Head pulls once, fans out to workers.
+    IRI-179); setup transfers use 8. Opt-in (`pushTransport: rsyncd`,
+    ADR-0025 Proposed): the bulk data leaves ssh for a one-shot rsync daemon
+    on the destination's fabric addresses, unencrypted; control and the
+    final validation stay on ssh. Head pulls once, fans out to workers.
   - **doctor / repair / catalog refresh** surfaced with two-click armed apply.
 - **Node drill-down inventory** (IRI-028): the node detail page lists what the
   node actually holds — the modelctl store (active models + failed-delete

@@ -838,7 +838,7 @@ RoCE fabric between Sparks only; the NAS and the management LAN never appear.
     `node-offline`, `push-not-on-fabric` (info).
   - `generatedAt` (ISO).
 - `GET`/`PUT /api/v1/settings/network` — `{testsEnabled, liveEnabled,
-  probeIntervalS}` (defaults `true`, `true`, `10`). `PUT` takes any subset,
+  probeIntervalS, pushTransport}` (defaults `true`, `true`, `10`, `"ssh"`). `PUT` takes any subset,
   rejects unknown keys (`400`), is audited (`settings.network.put`) and
   re-sends every online agent's `config-update`. `503` without a DB.
 - **Prober (IRI-165).** `config-update` carries `netProbeIntervalS` (0 =
@@ -908,6 +908,16 @@ RoCE fabric between Sparks only; the NAS and the management LAN never appear.
   a hub restart the job reads as failed, as before. A setup transfer stage
   whose push is repaired moves to the re-run instead of failing; a transfer
   cancelled during the repair stops the re-run.
+- **Push data transport (IRI-181, ADR-0025 Proposed).** With the network
+  setting `pushTransport: "rsyncd"`, the hub adds `transport: "rsyncd"` to a
+  push job whose source reports modelctl 0.26.0 or newer for the user the
+  push runs as. The agent then runs `modelctl push --transport rsyncd`:
+  control stays on ssh, the bulk data goes to a one-shot rsync daemon on the
+  destination's fabric addresses and is not encrypted. The hub drops any
+  `transport` a caller sends; with the setting at `ssh` (the default), an
+  unknown or older source version, or an unreadable setting, the push runs
+  entirely over ssh. A destination on an older modelctl is pushed to over
+  ssh by modelctl.
 - **Push streams (IRI-179).** A push job's `jobs` param is the number of
   parallel rsync streams of that one transfer (modelctl `--jobs`). The hub
   validates it at dispatch for every entry point: a whole number from 1 to

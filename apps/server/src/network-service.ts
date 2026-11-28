@@ -1,7 +1,7 @@
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import { JobDispatchError } from "./jobs-service.js";
-import { deriveTopology, expectedPeersOf, fabricHostsFor, nodeForFabricIp, type HardwareSnapshot, type LinkProbe, type NetworkEntry, type SetupInfo, type Topology } from "@irori/core";
+import { deriveTopology, expectedPeersOf, fabricHostsFor, nodeForFabricIp, pushTransportFor, type HardwareSnapshot, type LinkProbe, type NetworkEntry, type SetupInfo, type Topology } from "@irori/core";
 
 /**
  * IRI-162 (ADR-0021): the hub's view of the RoCE fabric. The topology is
@@ -184,6 +184,25 @@ export async function rewritePushHosts(
 
 const SSH_USER_RE = /^[a-z_][a-z0-9_.-]{0,31}$/i;
 const NO_TOPOLOGY = "the fabric topology is unavailable, and a push never uses the LAN (ADR-0024)";
+
+/**
+ * IRI-181 (ADR-0025): the hub alone decides how a push moves its bulk data,
+ * at the one dispatch point — never the caller, whose `transport` param is
+ * dropped. `rsyncd` (a one-shot, unencrypted rsync daemon on the fabric) is
+ * used only when the owner switched it on AND the source's reported modelctl
+ * supports it. Any doubt — a setting or version that cannot be read — is ssh.
+ */
+export async function applyPushTransport(
+  deps: { setting: () => Promise<"ssh" | "rsyncd">; sourceVersion: () => Promise<string | null> },
+  params: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  const { transport: _ignored, ...rest } = params;
+  void _ignored;
+  const setting = await deps.setting().catch(() => "ssh" as const);
+  if (setting !== "rsyncd") return rest;
+  const version = await deps.sourceVersion().catch(() => null);
+  return pushTransportFor(setting, version) === "rsyncd" ? { ...rest, transport: "rsyncd" } : rest;
+}
 
 /** IRI-167: resolve a push target host (registry host or fabric address) to its node id. */
 export async function nodeIdForHost(

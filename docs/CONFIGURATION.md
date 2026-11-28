@@ -111,6 +111,7 @@ defaults.
 |---|---|---|
 | `testsEnabled` | `true` | On-demand link tests (iperf3 / RDMA). `false` refuses new tests with `409`. |
 | `liveEnabled` | `true` | Opt-in live rates. `false` ends every lease and stops the agents' streams. |
+| `pushTransport` | `ssh` | How a push moves its bulk data (ADR-0025, Proposed). `rsyncd` sends it to a one-shot rsync daemon on the destination's fabric addresses: faster, **not encrypted**. Used only for a source whose modelctl is 0.26.0 or newer; otherwise the push stays on ssh. |
 | `probeIntervalS` | `10` | Agent fabric ping prober interval, 0–3600 s; `0` turns it off. Pushed to online agents via `config-update`; agents on an older hub keep 10 s. |
 
 A `PUT` re-sends `config-update` to every online agent. Link tests also
