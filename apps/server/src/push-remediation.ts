@@ -46,16 +46,7 @@ export function createPushRemediation(deps: PushRemediationDeps): (event: PushBl
       cacheDir?: unknown;
       ssh?: unknown;
       _remediated?: unknown;
-      _lanHosts?: unknown;
     };
-    // IRI-167: a fabric push whose destination did not answer falls back to
-    // the registry (LAN) hosts once; that push may still remediate normally.
-    if (Array.isArray(params._lanHosts) && event.output.some((o) => /^IRORI_PREFLIGHT \(.*\): unreachable/.test(o.line))) {
-      const { _lanHosts, _remediated: _r, ...rest } = params;
-      await deps.jobs.create(event.nodeId, "push", { ...rest, hosts: _lanHosts, _fabricFallback: true });
-      deps.log?.(`[irori-server] push remediation: fabric unreachable — push re-dispatched over the registry hosts`);
-      return;
-    }
     // The `_remediated` guard makes the re-push single-shot: if the gap
     // persists, the second preflight failure stands for the owner to read.
     if (params._remediated === true) return;

@@ -274,8 +274,8 @@ guarantees callers rely on, kept current when behavior changes. Last updated
 - `GET /api/v1/placement?model=` uses that view (IRI-173): a node that mounts
   the store but sees the model's link as a directory gets no `sync`. With no
   holder to push from it is `unavailable` with the reason "store link not
-  visible on this node's mount — check the NAS share settings"; a reachable
-  holder still gives `push`. Unknown keeps `sync`, and the agent's
+  visible on this node's mount — check the NAS share settings"; a cabled
+  holder (ADR-0024) still gives `push`. Unknown keeps `sync`, and the agent's
   `sync-local` pre-check then fails the job with a plain message before
   modelctl starts. A model-mutating job settle drops the node's report; the
   hub keeps that report's store view in memory until the next report, so the
@@ -886,14 +886,23 @@ RoCE fabric between Sparks only; the NAS and the management LAN never appear.
   SSE `network-test {testId, linkId, status, stage, summary}` frame, which
   the event journal keeps. A row a hub restart left running is settled
   `failed` at boot.
-- **Fabric pushes (IRI-167).** When the topology has a direct link between a
-  push job's source and its destination node, the hub rewrites the job's
-  `hosts` to the destination's fabric address on every up lane (modelctl
-  `--host` fan-out; `user@` is kept) and keeps the originals in `_lanHosts`.
-  Pushes between Sparks that are not directly cabled keep the registry host.
+- **Fabric-only pushes (IRI-167, IRI-177, ADR-0024).** A push runs only
+  over the fabric. At dispatch the hub rewrites a push job's `hosts` to the
+  destination's fabric address on every up lane (modelctl `--host` fan-out;
+  `user@` is kept), or on a switched fabric subnet both nodes share. Every
+  other push is refused with `409` and a message naming the two nodes: no up
+  fabric path between source and destination, a host that is not a
+  registered node, or an unavailable topology. There is no LAN retry: a
+  fabric destination whose preflight reports `unreachable` fails.
   Remediation (ADR-0014) resolves a fabric address to its node and pins the
-  host key per address; a fabric destination whose preflight reports
-  `unreachable` is re-pushed once over `_lanHosts` (`_fabricFallback: true`).
+  host key per address; its re-push keeps those addresses.
+- **Push sources (IRI-177).** `GET /api/v1/placement?model=` offers a target
+  only the holders with an up fabric path to it, in `viaNodeIds`: most up
+  lanes first, then a node with no active job, then name. With no such
+  holder the node gets `sync` when it can sync from the store, otherwise
+  `unavailable` with a reason such as "no cabled neighbour holds this model
+  — push it to DGX-1 or DGX-3 first". Setup transfers plan pushes in waves
+  through their own targets; a target no wave reaches syncs from the store.
 - **RDMA tests (IRI-168).** `tool: "rdma"` on either test route runs
   perftest instead of iperf3: `ib_write_bw` (10 s, `--report_gbits`) then
   `ib_send_lat` (1000 iterations) on the lane's RoCE v2 GID, rendezvous ports

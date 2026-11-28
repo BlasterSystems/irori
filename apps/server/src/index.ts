@@ -406,7 +406,7 @@ async function boot(): Promise<void> {
     // pages) — the Activity drawer must learn about all of them.
     sse.send({ type: "job", serverTimeMs: Date.now(), nodeId: e.nodeId, jobId: e.jobId, kind: e.kind, status: "running", params: e.params, exitCode: null, durationMs: null });
   }, () => (state.modelctlPin === null ? Promise.resolve(null) : state.modelctlPin.get()), (e) => pushRemediation?.(e), (sourceId, params) =>
-    state.network === null ? Promise.resolve(params) : rewritePushHosts({ listNodes: () => store.list(), network: state.network }, sourceId, params));
+    rewritePushHosts({ listNodes: () => store.list(), network: state.network }, sourceId, params));
 
   // IR-272: setup script paths for models-inventory params (stale-recipe
   // chip) — shared by the daily sweep and the provisioner.
@@ -482,6 +482,7 @@ async function boot(): Promise<void> {
     getStoreView: async (nodeId) =>
       (await state.inventory?.get(nodeId).catch(() => null))?.report?.store ?? jobsService.lastStoreView(nodeId),
     getSyncModelctlVersion: (nodeId, cacheUser) => jobsService.syncModelctlVersion(nodeId, cacheUser),
+    getTopology: () => (state.network === null ? Promise.reject(new Error("network service unavailable")) : state.network.topology()),
     log: (message) => log.info(message),
   });
 

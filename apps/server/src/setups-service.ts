@@ -8,6 +8,7 @@ import {
   modelIdMatches,
   parseTransferProgress,
   pickStoreNode,
+  rankPushSources,
   setupInfoSchema,
   setupNodeSchema,
   transferStageSchema,
@@ -26,6 +27,7 @@ import {
   syncNeedsVisibleLink,
   STORE_LINK_HIDDEN_REASON,
   type InventoryStore,
+  type Topology,
 } from "@irori/core";
 import { nodes, setupRuns, setups, setupTransfers, type Db, type NodeRecord } from "@irori/db";
 import type { Rings } from "./rings.js";
@@ -91,6 +93,8 @@ export interface SetupsServiceDeps {
   /** IRI-175: the node's reported modelctl version for the user a sync
    *  runs as (null = unknown). */
   getSyncModelctlVersion?: (nodeId: string, cacheUser: string | null) => Promise<string | null>;
+  /** IRI-177 (ADR-0024): the fabric topology; absent or failing = no push route. */
+  getTopology?: () => Promise<Pick<Topology, "links" | "switches" | "nodes">>;
   log?: (message: string) => void;
 }
 
@@ -999,14 +1003,8 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
         stages.push({ label, targetId, nodeId, kind, params, jobId: null, status: "pending", progress: null, error: null });
       };
 
-      // Pass 1: NAS-mounting targets sync from the store; they become push
-      // sources for pass 2 (the staged NAS→head→worker chain). Sync on the
-      // store node itself is a local disk copy and always stays. Every other
-      // NAS-mounting target defers to pass 2 when a reachable node already
-      // holds the model locally — the CX7 push beats the SMB store hop
-      // (IR-100, same policy as planPlacement).
       // IRI-173: a target that sees the store link as a directory cannot
-      // sync-local — it falls through to pass 2 (push, else HF download).
+      // sync-local — it waits for a push, else an HF download.
       const linkHidden = new Set<string>();
       for (const targetId of targetNodeIds) {
         const node = byId.get(targetId);
@@ -1018,21 +1016,17 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
         const view = (await deps.getStoreView?.(targetId).catch(() => null)) ?? null;
         if (storeLinkVisible(view, modelEntry?.name ?? shortName(row.model)) === false) linkHidden.add(targetId);
       }
-      const nasTargets: string[] = [];
-      for (const targetId of targetNodeIds) {
-        const target = byId.get(targetId);
-        if (target && !holderIds.has(targetId) && modelEntry !== null && target.nasRoot !== null && !linkHidden.has(targetId)) {
-          const holderReachable =
-            targetId !== nasNode?.id &&
-            allNodes.some((n) => holderIds.has(n.id) && n.id !== targetId && n.enabled && online.has(n.id));
-          if (holderReachable) continue;
-          pushStage(`NAS → ${target.name} (sync)`, targetId, targetId, "sync-local", { name: row.model });
-          nasTargets.push(targetId);
-        }
-      }
-      // Pass 2: everything else pushes from a holder — a node that already
-      // holds the model, or a NAS-mounting target planned above (it will hold
-      // it once its sync completes). Last resort: a direct HF download.
+
+      // IRI-177 (ADR-0024): a push never uses the LAN. A target is pushed to
+      // only from a node with an up fabric path to it; no topology = no push.
+      const topology = (await deps.getTopology?.().catch(() => null)) ?? null;
+      const usable = (id: string): boolean => {
+        const n = byId.get(id);
+        return n !== undefined && n.enabled && online.has(id);
+      };
+      /** Nodes that hold the model now or will once their planned stage ran. */
+      const sources = new Set([...holderIds].filter(usable));
+      const pending = new Set<string>();
       for (const targetId of targetNodeIds) {
         const target = byId.get(targetId);
         if (!target) {
@@ -1042,21 +1036,51 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
           last.error = "node not found";
           continue;
         }
-        if (holderIds.has(targetId) || nasTargets.includes(targetId)) continue; // covered
-
-        const source =
-          allNodes.find((n) => holderIds.has(n.id) && n.id !== targetId && n.enabled && online.has(n.id)) ??
-          allNodes.find((n) => nasTargets.includes(n.id) && n.enabled && online.has(n.id));
-        if (source !== undefined) {
-          // IR-101: dial the destination's cache user so the remote receive
-          // lands in that user's HF cache (modelctl ssh user == cache owner).
-          pushStage(`${source.name} → ${target.name} (push)`, targetId, source.id, "push", {
-            name: row.model,
-            hosts: [target.cacheUser ? `${target.cacheUser}@${target.host}` : target.host],
-            jobs: 4,
-          });
-          continue;
+        if (!holderIds.has(targetId)) pending.add(targetId);
+      }
+      const canSync = (id: string): boolean => {
+        const n = byId.get(id);
+        return n !== undefined && modelEntry !== null && n.nasRoot !== null && !linkHidden.has(id);
+      };
+      const planSync = (id: string): void => {
+        pushStage(`NAS → ${byId.get(id)!.name} (sync)`, id, id, "sync-local", { name: row.model });
+        pending.delete(id);
+        if (usable(id)) sources.add(id);
+      };
+      // Waves: a target cabled to a source is pushed to and becomes a source
+      // for the next wave, so a model reaches a node two hops away through
+      // the target between them. The CX7 push beats the SMB store hop (IR-100).
+      const planPushWaves = (): void => {
+        for (let progressed = true; progressed; ) {
+          progressed = false;
+          for (const targetId of [...pending]) {
+            const sourceId = topology === null ? undefined : rankPushSources(topology, targetId, [...sources])[0];
+            if (sourceId === undefined) continue;
+            const target = byId.get(targetId)!;
+            // IR-101: dial the destination's cache user so the remote receive
+            // lands in that user's HF cache (modelctl ssh user == cache owner).
+            // The hub rewrites the host to the fabric addresses at dispatch.
+            pushStage(`${byId.get(sourceId)!.name} → ${target.name} (push)`, targetId, sourceId, "push", {
+              name: row.model,
+              hosts: [target.cacheUser ? `${target.cacheUser}@${target.host}` : target.host],
+              jobs: 4,
+            });
+            pending.delete(targetId);
+            if (usable(targetId)) sources.add(targetId);
+            progressed = true;
+          }
         }
+      };
+      // The store node's own sync is a local disk copy and always stays.
+      if (nasNode !== null && pending.has(nasNode.id) && canSync(nasNode.id)) planSync(nasNode.id);
+      planPushWaves();
+      // Targets no push reaches sync from the store (the only transfer
+      // allowed on Ethernet), then may feed further pushes.
+      for (const targetId of [...pending]) if (canSync(targetId)) planSync(targetId);
+      planPushWaves();
+      // Last resorts for what is left.
+      for (const targetId of [...pending]) {
+        const target = byId.get(targetId)!;
         if (linkHidden.has(targetId)) {
           // IRI-173/IRI-174: nothing to push from, the node cannot sync, and
           // an HF download here would write the store through its mount

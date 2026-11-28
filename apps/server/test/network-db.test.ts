@@ -4,7 +4,7 @@ import { eq, inArray } from "drizzle-orm";
 import { createDbHandle, networkTests, nodes, settings, type Db, type DbHandle } from "@irori/db";
 import { createNetworkSettingsService, NETWORK_SETTINGS_KEY } from "../src/network-settings.js";
 import { createNetworkTestStore, KEEP_PER_LINK } from "../src/network-tests.js";
-import { createJobsService } from "../src/jobs-service.js";
+import { createJobsService, JobDispatchError } from "../src/jobs-service.js";
 import { createLinkHistoryStore } from "../src/network-history.js";
 import { jobs } from "@irori/db";
 
@@ -99,12 +99,21 @@ d("network tables (db integration)", () => {
     const svc = createJobsService(db, (_n, msg) => (sent.push(msg), true), undefined, undefined, undefined, undefined, async (_src, params) => ({
       ...params,
       hosts: ["10.100.112.1", "10.100.113.1"],
-      _lanHosts: params.hosts,
     }));
     const row = await svc.create(a, "push", { name: "m", hosts: ["dgx2.lan"], jobs: 4 });
-    expect(row.params).toMatchObject({ hosts: ["10.100.112.1", "10.100.113.1"], _lanHosts: ["dgx2.lan"] });
+    expect(row.params).toMatchObject({ hosts: ["10.100.112.1", "10.100.113.1"], jobs: 4 });
     expect(sent[0]).toMatchObject({ type: "job", kind: "push", params: { hosts: ["10.100.112.1", "10.100.113.1"] } });
     await db.delete(jobs).where(eq(jobs.id, row.id));
+  });
+
+  it("IRI-177: a push the fabric rule refuses creates no job and frames no agent", async () => {
+    const sent: unknown[] = [];
+    const svc = createJobsService(db, (_n, msg) => (sent.push(msg), true), undefined, undefined, undefined, undefined, async () => {
+      throw new JobDispatchError("push refused: no up fabric link");
+    });
+    await expect(svc.create(a, "push", { name: "m", hosts: ["dgx3.lan"] })).rejects.toThrow(/no up fabric link/);
+    expect(sent).toEqual([]);
+    expect(await db.select({ id: jobs.id }).from(jobs).where(eq(jobs.nodeId, a))).toEqual([]);
   });
 
   it("IRI-168: writes, upserts, bins and prunes link minute rows", async () => {

@@ -45,7 +45,7 @@ import {
 import { BenchBusyError, BenchNotFoundError, BenchOfflineError, type BenchRunRow, type BenchService } from "./bench-service.js";
 import { HfQuantsError, type HfQuantsService } from "./hf-quants.js";
 import type { HfTokenService } from "./hf-token.js";
-import { planPlacement, storeCompanionsStateSchema, storeLinkVisible, syncNeedsVisibleLink, type StoreCompanionsState } from "@irori/core";
+import { planPlacement, pushHoldersFor, storeCompanionsStateSchema, storeLinkVisible, syncNeedsVisibleLink, type StoreCompanionsState } from "@irori/core";
 import type { Rings } from "./rings.js";
 import type { SseHub } from "./sse.js";
 import { EVENT_FEED_CAP } from "./events-feed.js";
@@ -2000,16 +2000,19 @@ export function createApp(deps: AppDeps): Express {
     // plus every node a succeeded transfer left it on. The online flag feeds
     // the CX7-first planner (IR-100): a reachable holder beats the store hop.
     const presentNodeIds = await jobs.presentNodesFor(model);
-    const availableOn = [
-      { nodeId: "nas", bytes: entry.bytes },
-      ...presentNodeIds.map((nodeId) => ({ nodeId, bytes: entry.bytes, online: online.has(nodeId) })),
-    ];
+    // IRI-177 (ADR-0024): a push never uses the LAN, so each target is
+    // offered only the holders with an up fabric path to it, nearest first.
+    // No topology = no push route (the store sync remains).
+    const network = deps.getNetwork?.() ?? null;
+    const topology = network === null ? null : await network.topology().catch(() => null);
+    const busy = await jobs.activeNodeIds().catch(() => new Set<string>());
     const placements = [];
     const inventory = deps.getInventory?.() ?? null;
 
     for (const row of rows) {
       const snapshot = deps.rings.latest(row.id);
       const diskFreeBytes = maxDiskFree(snapshot);
+      const holders = pushHoldersFor(topology, row.id, presentNodeIds, busy);
       // IRI-173: the node's own view of the store link (undefined = unknown).
       // A job settle drops the report; the remembered view bridges the gap.
       const report = row.nasRoot === null ? null : ((await inventory?.get(row.id).catch(() => null))?.report ?? null);
@@ -2029,9 +2032,13 @@ export function createApp(deps: AppDeps): Express {
       placements.push({
         node: { id: row.id, name: row.name, kind: row.kind, role: row.role, host: row.host, cacheUser: row.cacheUser ?? null, online: online.has(row.id) },
         ...planPlacement({
-          availableOn,
+          availableOn: [
+            { nodeId: "nas", bytes: entry.bytes },
+            ...holders.ids.map((nodeId) => ({ nodeId, bytes: entry.bytes, online: online.has(nodeId) })),
+          ],
           target,
           reserveBytes: DEFAULT_RESERVE_BYTES,
+          ...(holders.noSourceReason === undefined ? {} : { noSourceReason: holders.noSourceReason }),
         }),
       });
     }

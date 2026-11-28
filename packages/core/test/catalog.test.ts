@@ -141,6 +141,16 @@ describe("planPlacement", () => {
       .toEqual({ action: "unavailable", reason: expect.stringContaining("no node holds it locally") });
   });
 
+  it("names why no holder can push when the caller dropped uncabled holders (IRI-177)", () => {
+    const noSourceReason = "no cabled neighbour holds this model — push it to DGX-1 or DGX-3 first";
+    expect(planPlacement({ availableOn: [{ nodeId: "nas", bytes: 100 }], target: { ...head, hasNasRoot: false }, reserveBytes: 0, noSourceReason }))
+      .toEqual({ action: "unavailable", reason: noSourceReason });
+    // A node that can sync from the store still does: the sync is the one
+    // transfer allowed on Ethernet.
+    expect(planPlacement({ availableOn: [{ nodeId: "nas", bytes: 100 }], target: { ...head, hasNasRoot: true }, reserveBytes: 0, noSourceReason }))
+      .toEqual({ action: "sync", bytes: 100 });
+  });
+
   it("unavailable when target offline or model nowhere", () => {
     expect(planPlacement({ availableOn: [{ nodeId: "nas", bytes: 100 }], target: { ...offline, hasNasRoot: true }, reserveBytes: 0 }))
       .toEqual({ action: "unavailable", reason: expect.stringContaining("not modelctl-capable") });

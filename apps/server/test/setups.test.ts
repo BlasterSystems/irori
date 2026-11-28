@@ -14,7 +14,7 @@ import {
   type SetupsServiceDeps,
 } from "../src/setups-service.js";
 import { makeLlmPort } from "./helpers.js";
-import { STORE_LINK_HIDDEN_REASON, type InventoryStore } from "@irori/core";
+import { STORE_LINK_HIDDEN_REASON, type InventoryStore, type Topology } from "@irori/core";
 
 /**
  * Requires a REAL Postgres (ADR-0002 — no :memory: exists for postgres.js).
@@ -42,7 +42,8 @@ interface Harness {
   /** IRI-173: per-node inventory store views (absent = no report). */
   storeViews: Map<string, InventoryStore>;
   /** IRI-175: the modelctl version every node reports for its sync user. */
-  pin: { value: string | null };
+  pin: { value: string | null };  /** IRI-177: fabric cabling — "mesh" (every pair), explicit pairs, or null (no topology). */
+  fabric: { value: "mesh" | Array<[string, string]> | null };
 }
 
 function makeHarness(db: DbHandle["db"], rings: Rings, sse: Pick<SseHub, "send">, store: NodeStore, owned: () => string[]): Harness {
@@ -54,6 +55,22 @@ function makeHarness(db: DbHandle["db"], rings: Rings, sse: Pick<SseHub, "send">
   const catalog = new Map<string, { name: string; repository: string; runtime: string; bytes: number }>();
   const storeViews = new Map<string, InventoryStore>();
   const pin: { value: string | null } = { value: null };
+  const fabric: Harness["fabric"] = { value: "mesh" };
+  const fakeTopology = async (): Promise<Pick<Topology, "links" | "switches" | "nodes">> => {
+    if (fabric.value === null) throw new Error("no topology");
+    const all = await myNodes();
+    const pairs: Array<[string, string]> =
+      fabric.value === "mesh" ? all.flatMap((x, i) => all.slice(i + 1).map((y): [string, string] => [x.id, y.id])) : fabric.value;
+    const ep = (nodeId: string, ip: string) => ({ nodeId, iface: "enp1s0f0np0", ip, mac: null, mtu: null, speedMbps: null, operState: "up", rdma: null });
+    return {
+      nodes: all.map((n) => ({ id: n.id, name: n.name, online: true, role: "standalone" as const, clusterIds: [], fabricIfaces: 2, hostOnFabric: false })),
+      switches: [],
+      links: pairs.map(([x, y], i) => ({
+        id: `${x}|${y}`, a: x, b: y, medium: "roce" as const, speedMbps: null, lanesUp: 1,
+        lanes: [{ a: ep(x, `10.100.${i}.1`), b: ep(y, `10.100.${i}.2`), subnet: `10.100.${i}.0/24`, evidence: "confirmed" as const, up: true, probe: null }],
+      })),
+    };
+  };
 
   // The disposable DB may carry rows from other runs/suites — only our own
   // nodes are visible to the service.
@@ -92,9 +109,10 @@ function makeHarness(db: DbHandle["db"], rings: Rings, sse: Pick<SseHub, "send">
     },
     getStoreView: async (nodeId) => storeViews.get(nodeId) ?? null,
     getSyncModelctlVersion: async () => pin.value,
+    getTopology: fakeTopology,
     log: () => {},
   };
-  return { service: createSetupsService(deps), sent, refreshed, online, created, holders, catalog, storeViews, pin };
+  return { service: createSetupsService(deps), sent, refreshed, online, created, holders, catalog, storeViews, pin, fabric };
 }
 
 interface Ids {
@@ -847,6 +865,64 @@ d("setups service", () => {
     expect(transfer.stages).toHaveLength(1);
     expect(transfer.stages[0]!.kind).toBe("push");
     expect((transfer.stages[0]!.params as { hosts: string[] }).hosts).toEqual(["operator@spark4.lan"]);
+  });
+
+  it("pushes only over the fabric, in waves through the node between (IRI-177)", async () => {
+    const mk = async (label: string, nasRoot: string | null): Promise<string> => {
+      const id = randomUUID();
+      const name = `${label}-${id.slice(0, 8)}`;
+      await h.db.insert(nodes).values({ id, name, kind: "spark", role: "worker", host: `${name}.lan`, nasRoot, agentTokenHash: "x", agentTokenEnc: "x" });
+      extraOwned.push(id);
+      return id;
+    };
+    const mid = await mk("mid", null);
+    const far = await mk("far", null);
+    const mounted = await mk("mounted", "/mnt/nas");
+    const setup = await ctx.service.create({
+      name: "fabric-only",
+      kind: "single",
+      model: "Ring-Model",
+      port: 9177,
+      headNodeId: ids.head,
+      nodes: [],
+      scriptStart: "/s/start.sh",
+      scriptStop: "/s/stop.sh",
+      env: { modelName: false, port: false, extraArgs: "", modelPath: false },
+    });
+    ctx.catalog.set("Ring-Model", { name: "Ring-Model", repository: "org/Ring-Model", runtime: "vllm", bytes: 1024 });
+    ctx.holders.set("Ring-Model", new Set([ids.head]));
+    for (const id of [mid, far, mounted]) ctx.online.add(id);
+    try {
+      // head — mid — far: the head is not cabled to far.
+      ctx.fabric.value = [[ids.head, mid], [mid, far]];
+      const chained = await ctx.service.createTransfer(setup.id, [far, mid]);
+      expect(chained.stages.map((s) => [s.kind, s.nodeId, s.targetId])).toEqual([
+        ["push", ids.head, mid],
+        ["push", mid, far],
+      ]);
+      // Without the node between as a target there is no push route: the
+      // far node never gets a LAN push from the head.
+      const alone = await ctx.service.createTransfer(setup.id, [far]);
+      expect(alone.stages.map((s) => [s.kind, s.nodeId])).toEqual([["download", far]]);
+      // A store-mounting target with no cabled holder syncs from the store
+      // (the only transfer allowed on Ethernet) and then feeds its neighbour.
+      ctx.fabric.value = [[mounted, far]];
+      const viaStore = await ctx.service.createTransfer(setup.id, [far, mounted]);
+      expect(viaStore.stages.map((s) => [s.kind, s.nodeId, s.targetId])).toEqual([
+        ["sync-local", mounted, mounted],
+        ["push", mounted, far],
+      ]);
+      // No topology at all: nothing is pushed.
+      ctx.fabric.value = null;
+      const blind = await ctx.service.createTransfer(setup.id, [mid, mounted]);
+      expect(blind.stages.map((s) => [s.kind, s.targetId])).toEqual([
+        ["sync-local", mounted],
+        ["download", mid],
+      ]);
+    } finally {
+      ctx.fabric.value = "mesh";
+      for (const id of [mid, far, mounted]) ctx.online.delete(id);
+    }
   });
 
   it("plans no NAS sync for a target that sees the store link as a directory (IRI-173)", async () => {

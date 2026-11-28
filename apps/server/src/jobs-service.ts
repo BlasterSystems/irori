@@ -244,6 +244,8 @@ export interface JobsService {
   /** Same rows ordered by first_seen_at descending (recently-added default). */
   listModelsByRecent(): Promise<Array<{ name: string; repository: string; runtime: string; bytes: number; firstSeenAt: Date; updatedAt: Date; meta: unknown }>>;
   findModel(name: string): Promise<{ name: string; repository: string; runtime: string; bytes: number; firstSeenAt: Date; updatedAt: Date } | null>;
+  /** IRI-177: node ids that hold the one active job slot right now. */
+  activeNodeIds(): Promise<Set<string>>;
   /** Node ids where a succeeded transfer (sync/download/push source) left the model. */
   presentNodesFor(name: string): Promise<string[]>;
   /** IRI-173: the store view of the node's last report, kept after a
@@ -369,7 +371,8 @@ export function createJobsService(
   getModelctlPin?: () => Promise<string | null>,
   /** ADR-0014: a failed push whose preflight reported a provisionable gap. */
   onPushBlocked?: (event: PushBlockedEvent) => void,
-  /** IRI-167 (ADR-0021): rewrite push hosts to direct fabric addresses. */
+  /** IRI-167 / IRI-177 (ADR-0024): rewrite push hosts to fabric addresses; throws
+   *  JobDispatchError when the destination has no fabric path from the source. */
   rewritePushParams?: (sourceNodeId: string, params: Record<string, unknown>) => Promise<Record<string, unknown>>,
 ): JobsService {
   /** IR-272: last auto-dispatched modelctl-install per node and user. */
@@ -677,11 +680,10 @@ export function createJobsService(
           .where(eq(jobOutput.jobId, jobId))
           .orderBy(desc(jobOutput.seq))
           .limit(MAX_OUTPUT_LINES);
+        // IRI-177 (ADR-0024): an unreachable fabric destination is not
+        // remediable — there is no LAN retry; the classified line stands.
         const parsed = parsePushBlocked(output.reverse());
-        // IRI-167: a fabric push whose destination did not answer gets one LAN retry.
-        const fabricUnreachable =
-          (row.params as { _lanHosts?: unknown } | null)?._lanHosts !== undefined && output.some((o) => /^IRORI_PREFLIGHT \(.*\): unreachable/.test(o.line));
-        if ((parsed !== null && (row.params as { _remediated?: unknown } | null)?._remediated !== true) || fabricUnreachable) {
+        if (parsed !== null && (row.params as { _remediated?: unknown } | null)?._remediated !== true) {
           try {
             onPushBlocked({ jobId, nodeId, params: (row.params ?? {}) as Record<string, unknown>, output });
           } catch {
@@ -825,6 +827,11 @@ export function createJobsService(
         if (parsed.data.local.some((cache) => cache.models.some((m) => m.name === name))) ids.add(row.nodeId);
       }
       return [...ids];
+    },
+
+    async activeNodeIds() {
+      const rows = await db.select({ nodeId: jobs.nodeId }).from(jobs).where(inArray(jobs.status, [...ACTIVE]));
+      return new Set(rows.map((r) => r.nodeId));
     },
 
     async reapOffline(onlineNodes) {

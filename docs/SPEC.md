@@ -225,10 +225,12 @@ never drawn or measured.
   lane's RoCE v2 GID — the number NCCL sees — next to the TCP default.
 - **Per-link history:** one row per link per minute (rates from 10 s
   samples, prober RTT/loss), 7 days, shown as a 24 h sparkline per link.
-- **Pushes use the fabric** between directly cabled Sparks: the destination's
-  fabric address on each up lane replaces the registry (LAN) host, with a
-  one-shot LAN fallback when the fabric does not answer. Multi-hop paths are
-  never used.
+- **Pushes are fabric-only** (ADR-0024): the destination's fabric address on
+  each up lane replaces the registry (LAN) host, and the hub refuses a push
+  between nodes with no up fabric path instead of sending it over the LAN.
+  A push starts from a cabled holder, nearest first; the NAS store sync is
+  the only model transfer on Ethernet. Multi-hop paths are never used for
+  one push; setup transfers chain pushes through their own targets.
 
 ## 5. Inference monitoring
 
@@ -290,9 +292,10 @@ never drawn or measured.
     outcomes reconcile per entry, with retry reusing published objects.
   - **Delete**: dry-run plan → armed `--apply --yes`.
   - **sync-local** NAS → node HF cache (resumable rsync, ETag validation).
-    Placement prefers a **push from an online local holder** when one exists —
+    Placement prefers a **push from a cabled online holder** when one exists —
     the CX7 fabric beats the SMB store hop (IR-100); sync-local is the
-    fallback when no holder is reachable, and staged transfers apply the same
+    fallback when no holder has an up fabric path to the node (ADR-0024: a
+    push never uses the LAN), and staged transfers apply the same
     preference (the store node's own sync stays — local disk copy).
     IRI-173: a node must see the store's `active/` entries as **symlinks**
     to sync; an SMB mount shows them as directories. The inventory reports
@@ -306,8 +309,8 @@ never drawn or measured.
     destination's cache user; prerequisites: modelctl installed for the cache
     user and passwordless user-level ssh between sparks. Unset = the agent
     user (root).
-  - **push** node → node over the CX7 fabric (parallel rsync streams,
-    `--host` per link, round-robin). Head pulls once, fans out to workers.
+  - **push** node → node over the CX7 fabric only (parallel rsync streams,
+    `--host` per link, round-robin; refused without an up fabric path). Head pulls once, fans out to workers.
   - **doctor / repair / catalog refresh** surfaced with two-click armed apply.
 - **Node drill-down inventory** (IRI-028): the node detail page lists what the
   node actually holds — the modelctl store (active models + failed-delete
