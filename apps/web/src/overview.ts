@@ -1,4 +1,4 @@
-import { DEFAULT_BASE_OVERHEAD_W, GB10_SYSTEM_ENVELOPE_W, type AnalyticsPoint, type AnalyticsSeries, type HardwareSnapshot, type LlmPortSnapshot, type SseEvent } from "@irori/core";
+import { DEFAULT_BASE_OVERHEAD_W, GB10_SYSTEM_ENVELOPE_W, type AnalyticsPoint, type AnalyticsSeries, type HardwareSnapshot, type LlmPortSnapshot, type SseEvent, type UsageRange } from "@irori/core";
 import { jobLabel } from "./jobs";
 import type { LlmHistoryPoint } from "./api";
 import { fmtBucket, lensChart, type LensChart } from "./analytics";
@@ -68,6 +68,113 @@ export function heroDataForPort(p: LlmPortSnapshot): HeroData {
     itlP95Ms: p.itlP95Ms,
     cacheHitPct,
   };
+}
+
+// ─── IR-320: engines that publish no metrics ────────────────────────────────
+
+/** True when the probe read any engine metric for the port. An engine with
+ *  no metrics endpoint (detected only as OpenAI-compatible) keeps every one
+ *  null for as long as it serves; an idle engine with metrics reports zeros. */
+export function engineReportsMetrics(h: HeroData): boolean {
+  return (
+    h.decodeTps !== null ||
+    h.prefillTps !== null ||
+    h.queueRunning !== null ||
+    h.queueWaiting !== null ||
+    h.kvCachePct !== null ||
+    h.ttftP95Ms !== null ||
+    h.e2eP95Ms !== null ||
+    h.itlP95Ms !== null ||
+    h.cacheHitPct !== null
+  );
+}
+
+export interface HeroStateView {
+  cls: string;
+  dot: string;
+  label: string;
+}
+
+/**
+ * The only chip a hero may render (IR-127): OFFLINE when the probe went
+ * stale, "starting" while the owning setup starts or its engine is not yet
+ * detected (weights loading). Null otherwise: a detected engine is serving
+ * whether or not it publishes metrics. `setupStatus` is null for an engine
+ * no setup owns, which is a hero only once detected.
+ */
+export function heroStateView(s: { stale: boolean; setupStatus: string | null; detected: boolean }): HeroStateView | null {
+  if (s.stale) return { cls: "chip--warn", dot: "dot--warn", label: "OFFLINE" };
+  if (s.setupStatus === "starting" || !s.detected) return { cls: "", dot: "dot--run", label: "starting" };
+  return null;
+}
+
+/** The backend word in the hero meta line. The probe's last detection step
+ *  names any OpenAI-compatible server "vllm"; a real vLLM always reports
+ *  gauges, so a detected "vllm" with no metrics is that fallback and is
+ *  named for what is known. "" when nothing is known yet. `engineMetrics`
+ *  is the probe's own reading (IR-321: captured values never count). */
+export function heroBackendLabel(backend: string, detected: boolean, engineMetrics: boolean): string {
+  if (backend === "unknown") return "";
+  if (backend === "vllm" && detected && !engineMetrics) return "openai-compatible";
+  return backend;
+}
+
+/** One line on the card for a detected engine that publishes no metrics, so
+ *  the empty tiles read as "not available" rather than "still loading". */
+export function heroMetricsNote(s: { stale: boolean; detected: boolean; engineMetrics: boolean; captured?: boolean }): string | null {
+  if (s.stale || !s.detected || s.engineMetrics) return null;
+  return s.captured === true
+    ? `no engine metrics · decode and TTFT p95 from captured requests, last ${HERO_CAPTURED_RANGE}`
+    : "no engine metrics";
+}
+
+// ─── IR-321: captured requests stand in for missing engine metrics ──────────
+
+/** The hero's captured window: the shortest the usage API offers, so the
+ *  stand-in for a live decode speed stays recent. */
+export const HERO_CAPTURED_RANGE: UsageRange = "1h";
+
+/** Captured-request figures a metrics-less hero can show, for the model they
+ *  were fetched for. */
+export interface CapturedHero {
+  model: string | null;
+  requests: number;
+  decodeTps: number | null;
+  ttftP95Ms: number | null;
+}
+
+/** The usage API's ranges are coarser than the Overview's: each Overview
+ *  range maps to the narrowest usage range that covers it. */
+export function capturedUsageRange(r: OverviewRange): UsageRange {
+  switch (r) {
+    case "30m":
+    case "1h":
+      return "1h";
+    case "4h":
+    case "24h":
+      return "24h";
+    case "7d":
+      return "7d";
+    case "30d":
+      return "30d";
+  }
+}
+
+/** Label of a usage range in the Overview's words (7d is "week"). */
+export function capturedRangeLabel(r: UsageRange): string {
+  return OVERVIEW_RANGES.find((o) => o.value === r)?.label ?? r;
+}
+
+/** Decode and TTFT p95 from captured requests for an engine that reports no
+ *  metrics of its own. Returned untouched when the engine has metrics (the
+ *  probe always wins; the sources are never mixed), when the figures belong
+ *  to another model (the engine swapped models), or when the captured
+ *  requests carry neither figure. */
+export function heroWithCaptured(h: HeroData, c: CapturedHero | null): HeroData {
+  if (engineReportsMetrics(h) || c === null || c.requests === 0) return h;
+  if (c.model !== h.model) return h;
+  if (c.decodeTps === null && c.ttftP95Ms === null) return h;
+  return { ...h, decodeTps: c.decodeTps, ttftP95Ms: c.ttftP95Ms };
 }
 
 /** Highest decode tok/s in the window (the hero's "peak" sub-label). */

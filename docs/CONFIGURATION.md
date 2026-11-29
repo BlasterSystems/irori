@@ -65,7 +65,14 @@ The Overview range control and the Add node CTA live in the sidebar menu
 (hamburger ≤900; the collapsed rail shows a range popover). The pick
 persists in the browser under `irori.range` (default 24h) and drives the
 serving heroes and the Token stats card; the power card is pinned to the
-24h window and the Fleet now surfaces read live snapshots. The sidebar
+24h window and the Fleet now surfaces read live snapshots.
+
+When an engine publishes no metrics (IR-320, IR-321), its hero says "no
+engine metrics" and shows Decode and TTFT p95 from the capture proxy's
+requests over the last hour, labelled "captured". Token stats shows captured
+totals only while the token ledger has no tokens in range; the usage API's
+ranges are coarser, so 30m reads the last 1h and 4h the last 24h, and the
+card's chip names the window used. Captured totals carry no deltas. The sidebar
 collapse persists under `irori.sidebar.collapsed`. Neither is a server
 setting; both degrade to session-only when localStorage is unavailable.
 
