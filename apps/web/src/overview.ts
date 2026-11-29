@@ -70,6 +70,61 @@ export function heroDataForPort(p: LlmPortSnapshot): HeroData {
   };
 }
 
+// ─── IR-320: engines that publish no metrics ────────────────────────────────
+
+/** True when the probe read any engine metric for the port. An engine with
+ *  no metrics endpoint (detected only as OpenAI-compatible) keeps every one
+ *  null for as long as it serves; an idle engine with metrics reports zeros. */
+export function engineReportsMetrics(h: HeroData): boolean {
+  return (
+    h.decodeTps !== null ||
+    h.prefillTps !== null ||
+    h.queueRunning !== null ||
+    h.queueWaiting !== null ||
+    h.kvCachePct !== null ||
+    h.ttftP95Ms !== null ||
+    h.e2eP95Ms !== null ||
+    h.itlP95Ms !== null ||
+    h.cacheHitPct !== null
+  );
+}
+
+export interface HeroStateView {
+  cls: string;
+  dot: string;
+  label: string;
+}
+
+/**
+ * The only chip a hero may render (IR-127): OFFLINE when the probe went
+ * stale, "starting" while the owning setup starts or its engine is not yet
+ * detected (weights loading). Null otherwise: a detected engine is serving
+ * whether or not it publishes metrics. `setupStatus` is null for an engine
+ * no setup owns, which is a hero only once detected.
+ */
+export function heroStateView(s: { stale: boolean; setupStatus: string | null; detected: boolean }): HeroStateView | null {
+  if (s.stale) return { cls: "chip--warn", dot: "dot--warn", label: "OFFLINE" };
+  if (s.setupStatus === "starting" || !s.detected) return { cls: "", dot: "dot--run", label: "starting" };
+  return null;
+}
+
+/** The backend word in the hero meta line. The probe's last detection step
+ *  names any OpenAI-compatible server "vllm"; a real vLLM always reports
+ *  gauges, so a detected "vllm" with no metrics is that fallback and is
+ *  named for what is known. "" when nothing is known yet. */
+export function heroBackendLabel(h: HeroData, detected: boolean): string {
+  if (h.backend === "unknown") return "";
+  if (h.backend === "vllm" && detected && !engineReportsMetrics(h)) return "openai-compatible";
+  return h.backend;
+}
+
+/** One line on the card for a detected engine that publishes no metrics, so
+ *  the empty tiles read as "not available" rather than "still loading". */
+export function heroMetricsNote(s: { stale: boolean; detected: boolean; engineMetrics: boolean }): string | null {
+  if (s.stale || !s.detected || s.engineMetrics) return null;
+  return "no engine metrics";
+}
+
 /** Highest decode tok/s in the window (the hero's "peak" sub-label). */
 export function peakDecode(points: LlmHistoryPoint[]): number | null {
   const values = points.map((p) => p.decodeTps).filter((v): v is number => v !== null);

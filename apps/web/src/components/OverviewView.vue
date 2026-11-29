@@ -26,8 +26,12 @@ import {
   fleetTemps,
   fmtEnergy,
   granularityMs,
+  engineReportsMetrics,
+  heroBackendLabel,
   heroDataForPort,
+  heroMetricsNote,
   heroSpark,
+  heroStateView,
   hottestSourceLabel,
   OVERVIEW_RANGES,
   peakDecode,
@@ -40,6 +44,7 @@ import {
   tokenTotals,
   type FleetPowerPoint,
   type HeroData,
+  type HeroStateView,
   type OverviewRange,
 } from "../overview";
 import { fmtBytes, fmtBucket, fmtTps, fmtWatts, type LensChart } from "../analytics";
@@ -117,6 +122,12 @@ interface HeroProcess {
   /** Cluster workers beyond the head (0 for single setups and engines). */
   workers: number;
   hero: HeroData;
+  /** IR-320: the owning setup's status; null for an engine no setup owns. */
+  setupStatus: SetupInfo["status"] | null;
+  /** IR-320: the probe has identified the engine on the port. */
+  detected: boolean;
+  /** IR-320: the probe read at least one engine metric. */
+  engineMetrics: boolean;
 }
 
 const setups = ref<SetupInfo[]>([]);
@@ -153,6 +164,7 @@ const heroProcesses = computed<HeroProcess[]>(() => {
     if (s.status !== "running" && s.status !== "starting") continue;
     covered.add(`${s.headNodeId}:${s.port}`);
     const snap = live.getLlm(s.headNodeId)?.ports?.find((p) => p.port === s.port) ?? null;
+    const hero = snap === null ? { ...EMPTY_HERO, port: s.port, model: s.model } : heroDataForPort(snap);
     processes.push({
       key: s.id,
       title: s.name,
@@ -160,7 +172,10 @@ const heroProcesses = computed<HeroProcess[]>(() => {
       nodeId: s.headNodeId,
       nodeName: live.nodes.get(s.headNodeId)?.name ?? "node",
       workers: s.nodes.length,
-      hero: snap === null ? { ...EMPTY_HERO, port: s.port, model: s.model } : heroDataForPort(snap),
+      hero,
+      setupStatus: s.status,
+      detected: snap?.detected === true,
+      engineMetrics: engineReportsMetrics(hero),
     });
   }
   // Engines probed on some node but managed by no setup still serve traffic —
@@ -170,6 +185,7 @@ const heroProcesses = computed<HeroProcess[]>(() => {
       const key = `${node.id}:${p.port}`;
       if (covered.has(key) || p.detected !== true) continue;
       covered.add(key);
+      const hero = heroDataForPort(p);
       processes.push({
         key: `engine-${key}`,
         title: p.model ?? `port ${p.port}`,
@@ -177,7 +193,10 @@ const heroProcesses = computed<HeroProcess[]>(() => {
         nodeId: node.id,
         nodeName: node.name,
         workers: 0,
-        hero: heroDataForPort(p),
+        hero,
+        setupStatus: null,
+        detected: true,
+        engineMetrics: engineReportsMetrics(hero),
       });
     }
   }
@@ -556,7 +575,8 @@ const avgLineY = computed(() => {
  *  engines with no setup). An unprobed backend (weights still loading) is
  *  simply omitted — ":8081 · DGX-1". */
 function heroMeta(p: HeroProcess): string {
-  const backend = p.hero.backend === "unknown" ? "" : `${p.hero.backend} `;
+  const label = heroBackendLabel(p.hero, p.detected);
+  const backend = label === "" ? "" : `${label} `;
   const workers = p.kind === "cluster" && p.workers > 0 ? ` +${p.workers} worker${p.workers === 1 ? "" : "s"}` : "";
   const unmanaged = p.kind === "engine" ? " · unmanaged" : "";
   return `${backend}:${p.hero.port} · ${p.nodeName}${workers}${unmanaged}`;
@@ -568,14 +588,13 @@ function isProbeStale(p: HeroProcess): boolean {
   return node !== undefined && !node.online;
 }
 
-type HeroStateView = { cls: string; dot: string; label: string } | null;
-
-/** The only chip a hero may render: OFFLINE when the probe went stale,
- *  "starting" while weights load (no probe data yet). Null while healthy. */
-function heroStateView(p: HeroProcess): HeroStateView {
-  if (isProbeStale(p)) return { cls: "chip--warn", dot: "dot--warn", label: "OFFLINE" };
-  if (p.hero.decodeTps === null) return { cls: "", dot: "dot--run", label: "starting" };
-  return null;
+/** IR-320: the chip follows the owning setup and probe detection, never an
+ *  empty decode speed — an engine without metrics has none while serving. */
+function heroChip(p: HeroProcess): HeroStateView | null {
+  return heroStateView({ stale: isProbeStale(p), setupStatus: p.setupStatus, detected: p.detected });
+}
+function heroNote(p: HeroProcess): string | null {
+  return heroMetricsNote({ stale: isProbeStale(p), detected: p.detected, engineMetrics: p.engineMetrics });
 }
 </script>
 
@@ -637,7 +656,7 @@ function heroStateView(p: HeroProcess): HeroStateView {
             <div class="row" style="min-width: 0;">
               <h3 class="hero__title" :title="p.title">{{ p.title }}</h3>
               <span class="hero__meta">{{ heroMeta(p) }}</span>
-              <span v-if="heroStateView(p) !== null" class="chip hero__state" :class="heroStateView(p)!.cls"><span class="dot" :class="heroStateView(p)!.dot" aria-hidden="true"></span> {{ heroStateView(p)!.label }}</span>
+              <span v-if="heroChip(p) !== null" class="chip hero__state" :class="heroChip(p)!.cls"><span class="dot" :class="heroChip(p)!.dot" aria-hidden="true"></span> {{ heroChip(p)!.label }}</span>
             </div>
           </div>
           <div :class="heroSplitClass(p.hero)">
@@ -659,6 +678,7 @@ function heroStateView(p: HeroProcess): HeroStateView {
               </div>
             </div>
           </div>
+          <p v-if="heroNote(p) !== null" class="hero__note">{{ heroNote(p) }}</p>
         </article>
       </section>
       <div v-else class="ghost-grid" style="min-height: 120px; flex-direction: column; gap: 8px;">
@@ -902,6 +922,13 @@ function heroStateView(p: HeroProcess): HeroStateView {
   text-overflow: ellipsis;
 }
 /* One mono meta line carries backend :port · node · workers (IR-127). */
+.hero__note {
+  margin: 0;
+  padding: 0 var(--space-4) var(--space-4);
+  font-family: var(--font-mono);
+  font-size: var(--fs-data-sm);
+  color: var(--ink-3);
+}
 .hero__meta {
   font-family: var(--font-mono);
   font-size: var(--fs-data-sm);
