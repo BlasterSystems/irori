@@ -309,6 +309,20 @@ d("job settle events (db integration)", () => {
     await db.delete(nodeModels).where(eq(nodeModels.model, name));
   });
 
+  it("records no node-model row for a repository id; the store name is the model (IRI-183)", async () => {
+    const repo = "jobevt-org/jobevt-repo";
+    await db.delete(nodeModels).where(eq(nodeModels.model, repo));
+    for (const kind of ["register-local", "sync-local"]) {
+      await db.delete(nodeInventory).where(eq(nodeInventory.nodeId, nodeId));
+      await db.insert(nodeInventory).values({ nodeId, report: { generatedAtMs: 1, store: null, local: [] } });
+      const row = await service.create(nodeId, kind, { name: repo, user: "operator" });
+      await service.onDone(nodeId, row.id, "succeeded", 0);
+      expect(await db.select().from(nodeModels).where(eq(nodeModels.model, repo))).toHaveLength(0);
+      // The settle still drops the report, so the next read records the real name.
+      expect(await db.select().from(nodeInventory).where(eq(nodeInventory.nodeId, nodeId))).toHaveLength(0);
+    }
+  });
+
   it("reconciles node presence from an inventory settle and prunes only on a complete report (IR-140)", async () => {
     const names = { resident: "iri140-resident", ghost: "iri140-ghost", late: "iri140-late" };
     await db.delete(nodeModels).where(inArray(nodeModels.model, Object.values(names)));

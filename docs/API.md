@@ -308,6 +308,16 @@ guarantees callers rely on, kept current when behavior changes. Last updated
   agent resolves the binary/home/cache dir, never the request) and
   `gc-objects` (leftover, params `{targets: [ORG/REPO/COMMIT--SELECTION],
   apply: true}`).
+- IRI-183: `register-local` and `sync-local` take the **store name** in
+  `name` (params `{name, user}`). modelctl also accepts a repository id
+  (`org/repo`), but it resolves one by listing the store's symlinks, so an id
+  fails with "has no active NAS model" on a mount that hides them, and with
+  "active under multiple model names" when several store models share the
+  repository. The node page resolves an unregistered cache entry against
+  `report.store.models[].repository` (compared without case) and sends the
+  name; it sends the id only when the node reports no store models. A
+  succeeded job whose `name` contains a slash records no model for the node:
+  the next inventory read records the real name.
 - `nas-delete-apply` now preflights: the agent runs `modelctl delete NAME
   --json` (read-only plan), probes every object/staging directory with a
   create+unlink, and only then runs `--apply --yes`. A denied tree fails the

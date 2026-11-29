@@ -745,7 +745,12 @@ export function createJobsService(
       // here so its own branch below runs.
       if (status === "succeeded" && (name.length > 0 || row.kind === "nas-delete-batch")) {
         if (row.kind === "sync-local" || row.kind === "download" || row.kind === "push" || row.kind === "register-local") {
-          await db.insert(nodeModels).values({ nodeId, model: name }).onConflictDoNothing();
+          // IRI-183: modelctl also takes a repository id (`org/repo`) for
+          // sync-local and register-local, and no store name contains a
+          // slash. Recording the id would list a model that does not exist;
+          // the node's next inventory read records the real name.
+          const repositoryId = (row.kind === "sync-local" || row.kind === "register-local") && name.includes("/");
+          if (!repositoryId) await db.insert(nodeModels).values({ nodeId, model: name }).onConflictDoNothing();
         } else if (row.kind === "delete-local" || row.kind === "nas-delete-apply") {
           await db.delete(nodeModels).where(and(eq(nodeModels.nodeId, nodeId), eq(nodeModels.model, name)));
           // IRI-018: model_meta is upsert-only (onCatalog), so a model deleted
