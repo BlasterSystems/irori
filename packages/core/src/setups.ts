@@ -44,8 +44,9 @@ export const MAX_SCRIPT_ARG_LENGTH = 256;
 /**
  * IRI-184: ordered arguments for a start/stop script (`service.sh start`).
  * They reach the script as argv entries, never through a shell, so nothing in
- * them is expanded. Control characters are refused: a NUL cannot ride an argv
- * at all, and a newline would split the driver's one-line log markers.
+ * them is expanded. Control characters are refused (C0, C1 and the Unicode
+ * line separators): a NUL cannot ride an argv at all, and anything a viewer
+ * breaks lines on would split the driver's one-line log markers.
  */
 export const scriptArgsSchema = z
   .array(
@@ -53,7 +54,7 @@ export const scriptArgsSchema = z
       .string()
       .min(1)
       .max(MAX_SCRIPT_ARG_LENGTH)
-      .refine((arg) => !/[\u0000-\u001f\u007f]/.test(arg), "arguments cannot contain control characters"),
+      .refine((arg) => !/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(arg), "arguments cannot contain control characters"),
   )
   .max(MAX_SCRIPT_ARGS);
 

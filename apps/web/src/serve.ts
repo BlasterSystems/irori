@@ -647,7 +647,7 @@ export function parseCommand(text: string): ParsedCommand {
   if (args.some((arg) => arg.length > MAX_SCRIPT_ARG_LENGTH)) {
     return fail(`argument too long — each is capped at ${MAX_SCRIPT_ARG_LENGTH} characters`);
   }
-  if (args.some((arg) => /[\u0000-\u001f\u007f]/.test(arg))) return fail("arguments cannot contain control characters");
+  if (args.some((arg) => /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(arg))) return fail("arguments cannot contain control characters");
   return { script, args, error: null };
 }
 

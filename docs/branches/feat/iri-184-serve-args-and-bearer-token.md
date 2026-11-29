@@ -30,6 +30,8 @@ This branch carries the two stories of epic IR-300, one commit per ticket. Resea
 - A script path containing a space is quoted automatically when the setup is reopened for editing.
 - A run record written before this change has no arguments and stops with none.
 - A stored argument list that fails the contract is displayed as empty but refuses to start.
+- Going back to the Scripts step from Review and leaving a half-quoted command cannot be saved: Save and Create & start name the command to fix.
+- Before rolling the hub or an agent back, stop setups that carry arguments. Older code would run their bare script.
 
 ## Integration impact
 
@@ -52,4 +54,5 @@ This branch carries the two stories of epic IR-300, one commit per ticket. Resea
 
 ## Changelog
 
+- 2026-11-29: IR-301 / IRI-184 — review fixes: no save path sends a command that did not parse; wider control-character rule; hub and transport tests; rollback caveat.
 - 2026-11-29: IR-301 / IRI-184 — start and stop commands accept arguments.

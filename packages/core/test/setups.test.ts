@@ -168,6 +168,9 @@ describe("script arguments (IRI-184)", () => {
     expect(ok(["a\u0000b"])).toBe(false);
     expect(ok(["a\nb"])).toBe(false);
     expect(ok(["tab\there"])).toBe(false);
+    expect(ok(["next\u0085line"])).toBe(false);
+    expect(ok(["line\u2028sep"])).toBe(false);
+    expect(ok(["para\u2029sep"])).toBe(false);
     expect(ok(["start", 7])).toBe(false);
     expect(ok("start")).toBe(false);
   });

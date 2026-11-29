@@ -735,9 +735,15 @@ function targetIds(): string[] {
   return wizard.value.kind === "cluster" ? [wizard.value.headNodeId, ...wizard.value.workerIds] : [wizard.value.headNodeId];
 }
 
-/** The setup payload from the wizard's current state. */
+/** The setup payload from the wizard's current state. Throws on a command
+ *  that did not parse (IRI-184 review): the step chips can return to Review
+ *  past an edited Scripts step, and a half-quoted command still yields a
+ *  schema-valid argument list the server could not tell from an intended one.
+ *  Every save path builds its payload here, inside its own try/catch. */
 function wizardInput(): SetupCreateInput {
   const w = wizard.value;
+  const commandError = startCommand.value.error ?? stopCommand.value.error;
+  if (commandError !== null) throw new Error(`fix the ${startCommand.value.error !== null ? "start" : "stop"} command on the Scripts step: ${commandError}`);
   return {
     name: w.name.trim() || w.model,
     kind: w.kind,

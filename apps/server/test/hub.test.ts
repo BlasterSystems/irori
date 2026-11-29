@@ -71,6 +71,26 @@ it("carries the hub modelctl pin in the hello config-update (IR-105)", async () 
   ws.close();
 });
 
+it("learns the scriptArgs capability from each hello, and forgets it when a later hello omits it (IRI-184)", async () => {
+  const { url, created, hub } = await setup();
+  const connect = async (extra: Record<string, unknown>): Promise<WebSocket> => {
+    const ws = new WebSocket(url);
+    await opened(ws);
+    const reply = nextMessage(ws);
+    ws.send(JSON.stringify({ ...(JSON.parse(hello(created.token)) as Record<string, unknown>), ...extra }));
+    expect(await reply).toMatchObject({ type: "hello-ok" });
+    return ws;
+  };
+  expect(hub.supportsScriptArgs(created.id)).toBe(false);
+  const capable = await connect({ scriptArgs: true });
+  expect(hub.supportsScriptArgs(created.id)).toBe(true);
+  capable.close();
+  // The same node reconnects on a bundle that predates script arguments.
+  const older = await connect({});
+  expect(hub.supportsScriptArgs(created.id)).toBe(false);
+  older.close();
+});
+
 it("IR-272: onNodeOnline fires only after the hello config-update is on the wire", async () => {
   // The provisioner dispatches its inventory from onNodeOnline: a job frame
   // ahead of the config-update would run before the agent knows its cache user.

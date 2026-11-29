@@ -408,6 +408,8 @@ never drawn or measured.
   The head runs the script directly with those words as separate arguments —
   no shell, so `$VAR`, `;` and `*` arrive as written. `test -x` checks the
   script path alone. A stop uses the arguments the run was started with.
+  A name with a space is two words here, so a script path containing a space
+  must be quoted (stored paths are quoted for you when a setup is reopened).
 - **Optional env**: Irori exports `MODEL_NAME`, `PORT`, `EXTRA_ARGS`, and
   `MODEL_PATH` (`modelctl path --local`) for scripts that want them — scripts
   may define their own ports/config and ignore it. A **stop script is

@@ -102,13 +102,13 @@ Ticket: [IR-301](https://blastersystems.atlassian.net/browse/IR-301), epic [IR-3
 ## Review
 
 - Correctness: covered by the tests above.
-- Security (security-check result): see below.
+- Security (security-check result): no CRITICAL or WARNING. Arguments always follow `--` and the script operand in the `systemd-run` / `runuser` / `env` argv, so none can be read as an option; no shell; length, count and control-character limits. INFO: arguments are plain text in the setup, audit trail and run log (documented: not for secrets).
 - Data isolation and authorization: unchanged.
 - Compatibility and migrations: additive; old agents refused only for setups with arguments.
 - Tests: added in all four packages.
 - Documentation and ADRs: API and SPEC updated; no ADR.
-- Adversarial review (`quality-review` verdict; fresh context or self-review): pending.
-- Residual risks: working directory (see Excluded).
+- Adversarial review (`quality-review` verdict; fresh context or self-review): fresh read-only context on commit `08ecc3f` — **approve with nits**, no BLOCK. One low WARN (a command with an unclosed quote could be saved by jumping back to Review through the step chips) and four NITs. Fixed in the follow-up commit: every save path now refuses a command that did not parse; the control-character rule also covers C1 and U+2028/2029; hub and transport tests cover the capability and the start/stop argument order; the rollback caveat is documented. The reviewer's fuzz of ~195,000 command round-trips found no failure. Not confirmed by the reviewer: `env` operand handling under the real `runuser` wrap (needs root; asserted on the argv array only).
+- Residual risks: working directory (see Excluded). Rolling the hub or an agent back while a setup with arguments runs makes older code stop the bare script — stop such setups first.
 
 ## Completion summary
 

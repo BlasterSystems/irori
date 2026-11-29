@@ -778,7 +778,10 @@ guarantees callers rely on, kept current when behavior changes. Last updated
   `POST /api/v1/setups/:id/start` refuses (409) a setup with arguments when the
   head's agent did not report the `scriptArgs` hello capability: an older agent
   would drop the lists and run the bare script. Update the agent, then start.
-  Setups without arguments start on any agent. Arguments are stored and shown
+  Setups without arguments start on any agent. The refusal covers starts
+  only: before downgrading an agent or rolling the hub back, stop every setup
+  that carries arguments, because older code stops (and starts) the bare
+  script. Arguments are stored and shown
   in plain text (setup reads, audit trail, run log) — never put a secret in one.
 - `POST /api/v1/setups/:id/start` refuses (409) when the setup resolves
   `MODEL_PATH` and the model is not staged on the head's local store — stage
