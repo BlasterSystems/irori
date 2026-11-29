@@ -19,7 +19,9 @@ On 2026-11-28 a push from DGX-4 to DGX-1 succeeded, and more than two hours late
 ## Edge cases handled
 
 - A push that dials two lanes of one node records that node once.
-- A destination address that belongs to no registered node, or a lookup that fails, is ignored; the push still settles as succeeded.
+- The destination is the node the hub chose when it started the push, so it is recorded even if that node's agent is disconnected when the push ends.
+- An inventory read of the destination that was already running when the push finished cannot wipe the new record.
+- A failure to record is logged; the push still settles as succeeded.
 
 ## Integration impact
 
@@ -31,8 +33,9 @@ On 2026-11-28 a push from DGX-4 to DGX-1 succeeded, and more than two hours late
 
 ## Verification
 
-- `IRORI_TEST_DATABASE_URL=… pnpm test` (Docker Postgres 17): core 163, proxy 24, db 16, web 624, agent 414, server 580 passed (2026-11-28). `pnpm build` passed.
+- `IRORI_TEST_DATABASE_URL=… pnpm test` (Docker Postgres 17): core 163, proxy 24, db 16, web 624, agent 414, server 582 passed (2026-11-28). `pnpm build` passed.
 
 ## Changelog
 
+- 2026-11-28: Review fixes: destinations resolved at dispatch, protection against an older inventory read, failures logged.
 - 2026-11-28: IR-298 / IRI-182: a succeeded push records the model for its destination and invalidates that node's inventory.

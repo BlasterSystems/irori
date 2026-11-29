@@ -39,19 +39,21 @@ without a manual inventory refresh.
 ### Files to modify or create
 
 - `apps/server/src/jobs-service.ts` - on a succeeded push, record the model for each destination node and drop its inventory report; `dropInventory` helper shared with the source path.
-- `apps/server/src/index.ts` - pass the host resolver (`nodeIdForHost`).
+- `apps/server/src/network-service.ts` - `rewritePushHosts` records `_destNodeIds`.
+- `apps/server/src/index.ts` - hub log for the jobs service.
 - `apps/server/test/network-db.test.ts` - db-backed test.
 - `docs/API.md`.
 
 ### Key changes
 
-- Destinations are resolved from the job's own `hosts`, which the hub rewrote to fabric addresses at dispatch (ADR-0024), so a destination is always a registered node's address.
-- Best-effort: a lookup that fails or finds no node never fails the settle.
+- Destinations are the node ids the hub resolved when it dispatched the push (`_destNodeIds`, set in `rewritePushHosts`; a caller's value is replaced). They are not re-derived at settle from the live topology, which drops a node whose agent is disconnected and could match another node after re-cabling.
+- An inventory read of the destination that started before the push settled scanned too early: its report is dropped again and the record is kept.
+- Best-effort: a failure to record is logged and never fails the settle.
 - The destination's store view is remembered across the reset, exactly as for the source (IRI-173).
 
 ### Test approach
 
-- Db-backed: success with two lanes of one destination; failed and cancelled; unknown host, failing lookup, empty entry and the source's own address; no resolver.
+- Db-backed: success with two lanes of one destination; failed and cancelled; malformed ids, an unknown node and the source's own id; an inventory read that started before the push and one that started after.
 
 ## Plan
 
@@ -86,6 +88,6 @@ See the pull request.
 ## Completion summary
 
 - **Technical decisions:** Record presence and invalidate, rather than dispatching an inventory job on the destination: the destination may be busy, and the existing readers already rebuild a missing report.
-- **Known limitations:** If the destination's model is deleted by hand before its next inventory read, placement shows it present until that read.
+- **Known limitations:** If the destination's model is deleted by hand before its next inventory read, placement shows it present until that read. The protection against an older inventory read is in hub memory and is lost on a hub restart.
 - **Deployment notes:** Hub only.
 - **Follow-ups:** None.

@@ -43,6 +43,8 @@ describe("fabric push hosts", () => {
       name: "GLM-5.3",
       hosts: ["piresbruno@10.100.112.1", "piresbruno@10.100.113.1"],
       jobs: 4,
+      // IRI-182: the destination is resolved once, here, for the settle.
+      _destNodeIds: [id("DGX-2")],
     });
   });
 
@@ -67,10 +69,15 @@ describe("fabric push hosts", () => {
     await expect(rewritePushHosts(deps, id("DGX-4"), { name: "m", hosts: ["10.100.112.1"] })).rejects.toThrow(/DGX-4 has no up fabric link to DGX-2/);
   });
 
+  it("IRI-182: records the destination node once, and never takes it from the caller", async () => {
+    const out = await rewritePushHosts(deps, id("DGX-1"), { name: "m", hosts: [host("DGX-2"), "10.100.113.1"], _destNodeIds: [id("DGX-4"), "x"] });
+    expect(out._destNodeIds).toEqual([id("DGX-2")]);
+  });
+
   it("keeps a remediated re-push on the fabric addresses whose keys were pinned", async () => {
     // Review U2: the remediator pinned host keys for exactly these hosts.
     const remediated = { name: "m", hosts: ["piresbruno@10.100.112.1", "piresbruno@10.100.113.1"], _remediated: true, _lanHosts: ["x"] };
-    expect(await rewritePushHosts(deps, id("DGX-1"), remediated)).toEqual({ name: "m", hosts: ["piresbruno@10.100.112.1", "piresbruno@10.100.113.1"], _remediated: true });
+    expect(await rewritePushHosts(deps, id("DGX-1"), remediated)).toEqual({ name: "m", hosts: ["piresbruno@10.100.112.1", "piresbruno@10.100.113.1"], _remediated: true, _destNodeIds: [id("DGX-2")] });
     // A re-push given only one of the lanes stays on that lane.
     expect(await rewritePushHosts(deps, id("DGX-1"), { name: "m", hosts: ["10.100.113.1"], _remediated: true })).toMatchObject({ hosts: ["10.100.113.1"] });
   });
@@ -170,9 +177,9 @@ describe("push data transport", () => {
     const decide = async (p: Record<string, unknown>) => ({ ...p, transport: "rsyncd" });
     // Ring fixture: DGX-1 and DGX-2 share a cable.
     const direct = await rewritePushHosts(deps, id("DGX-1"), { name: "m", hosts: [`op@${host("DGX-2")}`], transport: "ssh" }, decide);
-    expect(direct).toEqual({ name: "m", hosts: ["op@10.100.112.1", "op@10.100.113.1"], transport: "rsyncd" });
+    expect(direct).toEqual({ name: "m", hosts: ["op@10.100.112.1", "op@10.100.113.1"], transport: "rsyncd", _destNodeIds: [id("DGX-2")] });
     // Without a decider, or for a caller that asked, there is no transport.
-    expect(await rewritePushHosts(deps, id("DGX-1"), { name: "m", hosts: [host("DGX-2")], transport: "rsyncd" })).toEqual({ name: "m", hosts: ["10.100.112.1", "10.100.113.1"] });
+    expect(await rewritePushHosts(deps, id("DGX-1"), { name: "m", hosts: [host("DGX-2")], transport: "rsyncd" })).toEqual({ name: "m", hosts: ["10.100.112.1", "10.100.113.1"], _destNodeIds: [id("DGX-2")] });
     // A switched subnet is a fabric path for ADR-0024 but not a private cable.
     const sw = { id: "sw", subnet: "10.9.0.0/24", members: [
       { nodeId: id("DGX-1"), iface: "p9", ip: "10.9.0.1", mac: null, mtu: null, speedMbps: null, operState: "up", rdma: null },
@@ -180,7 +187,7 @@ describe("push data transport", () => {
     ] };
     const switched = { listNodes: async () => fixture.nodes, network: { topology: async () => ({ ...topology, switches: [sw], generatedAt: "x" }) } };
     const called = vi.fn(decide);
-    expect(await rewritePushHosts(switched, id("DGX-1"), { name: "m", hosts: [host("DGX-3")], transport: "rsyncd" }, called)).toEqual({ name: "m", hosts: ["10.9.0.3"] });
+    expect(await rewritePushHosts(switched, id("DGX-1"), { name: "m", hosts: [host("DGX-3")], transport: "rsyncd" }, called)).toEqual({ name: "m", hosts: ["10.9.0.3"], _destNodeIds: [id("DGX-3")] });
     expect(called).not.toHaveBeenCalled();
   });
 

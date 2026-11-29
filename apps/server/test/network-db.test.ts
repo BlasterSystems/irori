@@ -4,6 +4,7 @@ import { eq, inArray } from "drizzle-orm";
 import { createDbHandle, networkTests, nodeInventory, nodeModels, nodes, settings, type Db, type DbHandle } from "@irori/db";
 import { createNetworkSettingsService, NETWORK_SETTINGS_KEY } from "../src/network-settings.js";
 import { createNetworkTestStore, KEEP_PER_LINK } from "../src/network-tests.js";
+import { nodeInventorySchema } from "@irori/core";
 import { createJobsService, JobDispatchError } from "../src/jobs-service.js";
 import { createLinkHistoryStore } from "../src/network-history.js";
 import { jobs } from "@irori/db";
@@ -133,12 +134,9 @@ d("network tables (db integration)", () => {
   });
 
   it("IRI-182: a succeeded push marks its destination as holding the model", async () => {
-    const hostOf: Record<string, string | null> = { "10.100.112.1": b, "10.100.113.1": b, "elsewhere.lan": null };
-    const resolve = async (host: string) => {
-      if (host === "boom.lan") throw new Error("topology down");
-      return hostOf[host] ?? null;
-    };
-    const svc = createJobsService(db, () => true, undefined, undefined, undefined, undefined, undefined, resolve);
+    // The hub records the destination node ids at dispatch (rewritePushHosts).
+    const dest: { ids: unknown } = { ids: [b] };
+    const svc = createJobsService(db, () => true, undefined, undefined, undefined, undefined, async (_src, params) => ({ ...params, _destNodeIds: dest.ids }));
     const holders = async (model: string) => (await svc.presentNodesFor(model)).sort();
     const report = { generatedAtMs: 1, store: null, local: [] };
     const cleanup = async () => {
@@ -148,9 +146,9 @@ d("network tables (db integration)", () => {
     };
     await cleanup();
     try {
-      // Succeeded, two lanes of the same destination, with a cache user.
       await db.insert(nodeInventory).values([{ nodeId: a, report }, { nodeId: b, report }]);
-      const ok = await svc.create(a, "push", { name: "iri182-model", hosts: ["op@10.100.112.1", "op@10.100.113.1"] });
+      const ok = await svc.create(a, "push", { name: "iri182-model", hosts: ["op@10.100.112.1", "op@10.100.113.1"], _destNodeIds: ["caller-supplied"] });
+      expect((ok.params as { _destNodeIds: string[] })._destNodeIds).toEqual([b]);
       await svc.onDone(a, ok.id, "succeeded", 0);
       expect(await holders("iri182-model")).toEqual([a, b].sort());
       // Both reports are dropped: the next read rebuilds them.
@@ -165,20 +163,59 @@ d("network tables (db integration)", () => {
       }
       expect(await db.select().from(nodeInventory).where(eq(nodeInventory.nodeId, b))).toHaveLength(1);
 
-      // A host that is no registered node, a failing lookup, a malformed
-      // entry and the source's own address are ignored; the settle succeeds.
-      hostOf["10.100.112.2"] = a;
-      const odd = await svc.create(a, "push", { name: "iri182-odd", hosts: ["elsewhere.lan", "boom.lan", "", "10.100.112.2"] });
+      // Ids that are not node ids, a node that does not exist, and the
+      // source itself are ignored; the settle still succeeds.
+      dest.ids = ["not-a-uuid", 7, null, randomUUID(), a];
+      const odd = await svc.create(a, "push", { name: "iri182-odd", hosts: ["op@10.100.112.1"] });
       await svc.onDone(a, odd.id, "succeeded", 0);
       expect(await holders("iri182-odd")).toEqual([a]);
       expect((await svc.get(odd.id))?.status).toBe("succeeded");
       expect(await db.select().from(nodeInventory).where(eq(nodeInventory.nodeId, b))).toHaveLength(1);
+      dest.ids = "nonsense";
+      const none = await svc.create(a, "push", { name: "iri182-none", hosts: ["op@10.100.112.1"] });
+      await svc.onDone(a, none.id, "succeeded", 0);
+      expect(await holders("iri182-none")).toEqual([a]);
+    } finally {
+      await cleanup();
+    }
+  });
 
-      // Without a resolver (older wiring) nothing changes for the destination.
-      const plain = createJobsService(db, () => true);
-      const old = await plain.create(a, "push", { name: "iri182-plain", hosts: ["op@10.100.112.1"] });
-      await plain.onDone(a, old.id, "succeeded", 0);
-      expect(await holders("iri182-plain")).toEqual([a]);
+  it("IRI-182: an inventory read that started before the push landed does not erase the record", async () => {
+    const svc = createJobsService(db, () => true, undefined, undefined, undefined, undefined, async (_src, params) => ({ ...params, _destNodeIds: [b] }));
+    const holders = async (model: string) => (await svc.presentNodesFor(model)).sort();
+    const cleanup = async () => {
+      await db.delete(nodeModels).where(inArray(nodeModels.nodeId, [a, b]));
+      await db.delete(nodeInventory).where(inArray(nodeInventory.nodeId, [a, b]));
+      await db.delete(jobs).where(inArray(jobs.nodeId, [a, b]));
+    };
+    // A complete report that does not list the pushed model: what a scan
+    // taken before the push published would say.
+    const stale = JSON.stringify({ generatedAtMs: 1, store: null, local: [{ user: "op", home: "/home/op", cacheDir: "/c", modelctlVersion: "0.26.0", models: [], orphans: [], error: null }] });
+    expect(nodeInventorySchema.safeParse(JSON.parse(stale)).success).toBe(true);
+    const settleInventoryOn = async (jobId: string) => {
+      await svc.onOutput(b, jobId, 0, stale);
+      await svc.onDone(b, jobId, "succeeded", 0);
+    };
+    await cleanup();
+    try {
+      // The inventory job on the destination starts first…
+      const scan = await svc.create(b, "models-inventory", {});
+      await new Promise((r) => setTimeout(r, 15));
+      // …the push from the other node settles while it runs…
+      const push = await svc.create(a, "push", { name: "iri182-race", hosts: ["op@10.100.112.1"] });
+      await svc.onDone(a, push.id, "succeeded", 0);
+      expect(await holders("iri182-race")).toEqual([a, b].sort());
+      // …then the older scan settles. It must not undo the push.
+      await settleInventoryOn(scan.id);
+      expect(await holders("iri182-race")).toEqual([a, b].sort());
+      expect(await db.select().from(nodeInventory).where(eq(nodeInventory.nodeId, b))).toHaveLength(0);
+
+      // A read that starts AFTER the push is ground truth again.
+      await new Promise((r) => setTimeout(r, 15));
+      const fresh = await svc.create(b, "models-inventory", {});
+      await settleInventoryOn(fresh.id);
+      expect(await holders("iri182-race")).toEqual([a]);
+      expect(await db.select().from(nodeInventory).where(eq(nodeInventory.nodeId, b))).toHaveLength(1);
     } finally {
       await cleanup();
     }
