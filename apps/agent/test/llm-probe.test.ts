@@ -678,6 +678,28 @@ it("detects ds4 from owned_by; counters are live, window gauges are fallback", a
   expect(gauged.prefillTps).toBe(197.78);
 });
 
+it("never reports an earlier engine's model for the next engine on the port (IRI-187)", async () => {
+  const clock = makeClock();
+  const state = { locked: false };
+  const srv = await startTracked({
+    "/v1/models": () =>
+      state.locked
+        ? { status: 401, json: { error: "unauthorized" } }
+        : { json: { data: [{ id: "glm-5.3-flash-exl3", owned_by: "ds4.c" }] } },
+    "/metrics": () => ({ text: DS4_METRICS }),
+  });
+  const probe = new LlmPortProbe({ port: srv.port, now: clock.now });
+  expect(parseSnapshot(await probe.probe(false)).model).toBe("glm-5.3-flash-exl3");
+
+  // A different engine behind a token takes the port; at the next detection
+  // its model cannot be read — it must read as unknown, not as the old one.
+  state.locked = true;
+  clock.advance(61_000);
+  const next = parseSnapshot(await probe.probe(false));
+  expect(next.detected).toBe(true);
+  expect(next.model).toBeNull();
+});
+
 // ─── LM Studio / Ollama ───────────────────────────────────────────────────
 
 it("detects LM Studio before /v1/models and reports the model list only", async () => {

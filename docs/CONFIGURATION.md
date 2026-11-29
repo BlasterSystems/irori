@@ -94,10 +94,15 @@ It is entered in the Serve wizard (Scripts step, "API bearer token") or with
 probe and benchmarks. Without it a token-protected engine is detected but its
 setup reads `foreign`, never `healthy`.
 
-The token is presented only while the setup is starting or running. That
-includes an engine started by hand: once it answers on the setup's port the
-hub adopts the setup as running and presents the token. Put a token only on a
-setup whose port you control on that node.
+The token is presented while the setup is starting or running. For an engine
+started by hand (ADR-0026 §5, revised with ADR-0027): while an engine answers
+the setup's port but its model cannot be read, no live setup there presents a
+token, and no stop is under way on that port, the hub lends the token of the
+most recently created stopped setup on that port to the probe, and to
+benchmarks against that port. Once the model reads, the setup that declares it
+adopts the engine and presents its own token. If the model reads as one the
+lender does not declare, the loan ends and is not offered to that engine again. Put a token only on a setup whose port
+you control on that node.
 
 It is stored encrypted under `ENCRYPTION_KEY`, is never returned by the API
 (reads say only `apiKeySet`), and is pushed to the head agent in

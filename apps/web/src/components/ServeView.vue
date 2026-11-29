@@ -94,7 +94,10 @@ const summaryLine = computed(() => (setups.value.length === 0 ? "" : setupSummar
  * port to a later start) must not read "serving :PORT" off someone else's engine.
  */
 function probeSees(setup: SetupInfo): boolean {
-  return ownsProbePort(setup, setups.value) && probeSeesEngine(setup, probes.value);
+  if (!probeSeesEngine(setup, probes.value)) return false;
+  // IRI-187: the engine's model decides which row owns it.
+  const model = probes.value.get(setup.headNodeId)?.ports.find((p) => p.port === setup.port)?.model ?? null;
+  return ownsProbePort(setup, setups.value, model);
 }
 
 /**
@@ -1241,8 +1244,9 @@ function fmtGiB(bytes: number | null): string {
             </div>
             <div class="bs-field bs-field--mono">
               <label class="bs-field__label">Serving port (script-defined; probed for health)</label>
-              <div class="bs-field__box" :class="{ 'is-invalid': portClash !== null }"><input v-model.number="wizardPort" class="bs-field__input" type="number" min="1" max="65535" /></div>
-              <p v-if="portClash !== null" class="bs-field__hint field-error">{{ portClash }}</p>
+              <div class="bs-field__box"><input v-model.number="wizardPort" class="bs-field__input" type="number" min="1" max="65535" /></div>
+              <!-- IRI-186: a note, not an error — saving is never port-blocked; only Start is. -->
+              <p v-if="portClash !== null" class="bs-field__hint">{{ portClash }}</p>
             </div>
           </div>
         </section>
@@ -1368,6 +1372,7 @@ function fmtGiB(bytes: number | null): string {
                 <dt>port</dt><dd>{{ wizardPort }} <span class="faint">· probed for health</span></dd>
                 <dt>bearer token</dt><dd>{{ apiKeyReviewText(apiKeyDraft) }}</dd>
               </dl>
+              <p v-if="portClash !== null" class="stat__sub faint" style="margin: 4px 0 0">{{ portClash }}</p>
             </div>
             <div>
               <p class="stat__sub" style="margin: 0 0 4px"><strong>Scripts</strong></p>

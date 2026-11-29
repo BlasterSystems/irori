@@ -17,6 +17,8 @@ import {
   setupStartMsgSchema,
   setupTransferSchema,
   transferStageSchema,
+  modelIdExact,
+  pickPortEngineOwner,
 } from "@irori/core";
 
 describe("parseTransferProgress (rsync --info=progress2 over \\r)", () => {
@@ -245,5 +247,72 @@ describe("engine bearer token (IRI-185)", () => {
       { port: 8081, host: "127.0.0.1" },
     ]);
     expect(configUpdateMsgSchema.safeParse({ type: "config-update", cadenceMs: 2000, llmPorts: [{ port: 8080, apiKey: "a b" }] }).success).toBe(false);
+  });
+});
+
+describe("pickPortEngineOwner / modelIdExact (IRI-187)", () => {
+  type Row = { id: string; model?: string | null; started: number | null };
+  const pick = (probe: string | null, rows: Row[]) =>
+    pickPortEngineOwner(probe, rows, (r) => ({ model: r.model, lastStartedAtMs: r.started }))?.id ?? null;
+
+  it("matches ids exactly regardless of case and org prefix", () => {
+    expect(modelIdExact("deepseek-ai/DeepSeek-V4.1-Flash-1017", "DeepSeek-V4.1-Flash-1017")).toBe(true);
+    expect(modelIdExact("glm-5.3-flash", "GLM-5.3-Flash-EXL3")).toBe(false);
+    expect(modelIdExact(null, "x")).toBe(false);
+  });
+
+  it("gives the engine to the setup declaring its model, even one that never started", () => {
+    const rows: Row[] = [
+      { id: "glm", model: "GLM-5.3-Flash-EXL3", started: 1_000 },
+      { id: "ds", model: "DeepSeek-V4.1-Flash-1017", started: null },
+    ];
+    expect(pick("deepseek-v4.1-flash-1017", rows)).toBe("ds");
+    expect(pick("glm-5.3-flash-exl3", rows)).toBe("glm");
+  });
+
+  it("owns nothing when no setup declares the answering model", () => {
+    expect(pick("qwen3-8b", [{ id: "glm", model: "GLM-5.3-Flash-EXL3", started: 1_000 }])).toBeNull();
+  });
+
+  it("prefers an exact match over a substring one, then the most recent start", () => {
+    const rows: Row[] = [
+      { id: "short", model: "GLM-5.3-Flash", started: 5_000 },
+      { id: "exact", model: "GLM-5.3-Flash-EXL3", started: 1_000 },
+    ];
+    expect(pick("glm-5.3-flash-exl3", rows)).toBe("exact");
+    const twins: Row[] = [
+      { id: "older", model: "M", started: 1_000 },
+      { id: "never", model: "M", started: null },
+      { id: "newer", model: "M", started: 2_000 },
+    ];
+    expect(pick("m", twins)).toBe("newer");
+  });
+
+  it("never hands a live setup's engine to a parked sibling, and treats path prefixes as one model", () => {
+    type LiveRow = Row & { live: boolean };
+    const rows: LiveRow[] = [
+      { id: "running-loose", model: "GLM-5.3-Flash", started: 1_000, live: true },
+      { id: "parked-exact", model: "GLM-5.3-Flash-EXL3", started: null, live: false },
+    ];
+    const owner = pickPortEngineOwner("glm-5.3-flash-exl3", rows, (r) => ({ model: r.model, lastStartedAtMs: r.started, live: r.live }));
+    expect(owner?.id).toBe("running-loose");
+    // Same start (or none): the live row wins the tie.
+    const tie: LiveRow[] = [
+      { id: "parked", model: "M", started: null, live: false },
+      { id: "adopted", model: "M", started: null, live: true },
+    ];
+    expect(pickPortEngineOwner("m", tie, (r) => ({ model: r.model, lastStartedAtMs: r.started, live: r.live }))?.id).toBe("adopted");
+    expect(modelIdMatches("/models/qwen3-8b", "Qwen/Qwen3-8B")).toBe(true);
+  });
+
+  it("falls back to the most recent start when the model cannot be read or compared", () => {
+    const rows: Row[] = [
+      { id: "never", model: "A", started: null },
+      { id: "ran", model: "B", started: 1_000 },
+    ];
+    expect(pick(null, rows)).toBe("ran");
+    expect(pick(null, [{ id: "never", model: "A", started: null }])).toBeNull();
+    // Callers that do not know the models keep the IR-155 rule.
+    expect(pick("anything", [{ id: "ran", started: 1_000 }])).toBe("ran");
   });
 });

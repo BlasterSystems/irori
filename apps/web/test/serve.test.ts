@@ -443,6 +443,33 @@ describe("runningEnginesFromProbes (IR-152 Running now)", () => {
   });
 });
 
+describe("engine attribution follows the model (IRI-187)", () => {
+  const headId = "0b6c1c26-1f1e-4a2f-9c2a-9d6a2f7b1e02";
+  const rows = [
+    { id: "glm", name: "GLM-5.3-Flash-EXL3-TP4", headNodeId: headId, port: 8081, status: "running", lastStartedAt: "2026-11-28T01:00:00.000Z", model: "GLM-5.3-Flash-EXL3" },
+    { id: "ds", name: "DeepSeek-4.1-Flash-1017", headNodeId: headId, port: 8081, status: "stopped", lastStartedAt: null, model: "DeepSeek-V4.1-Flash-1017" },
+  ];
+  const engine = (model: string | null) => [{ nodeId: headId, ports: [{ port: 8081, detected: true, backend: "ds4", model, decodeTps: 30 }] }];
+
+  it("labels a hand-started engine with the setup that declares its model", () => {
+    const [row] = runningEnginesFromProbes(engine("deepseek-v4.1-flash-1017"), [node(headId, "DGX-1", true)], rows);
+    expect(row).toMatchObject({ managedSetupId: "ds", managedName: "DeepSeek-4.1-Flash-1017" });
+  });
+
+  it("lists an engine no setup declares as unmanaged, not as the last setup started", () => {
+    const [row] = runningEnginesFromProbes(engine("qwen3-8b"), [node(headId, "DGX-1", true)], rows);
+    expect(row).toMatchObject({ managedSetupId: null, managedName: null });
+  });
+
+  it("ownsProbePort follows the probe model when given", () => {
+    const all = rows.map((r) => setup({ ...r, status: r.status as SetupInfo["status"] }));
+    expect(ownsProbePort(all[1]!, all, "deepseek-v4.1-flash-1017")).toBe(true);
+    expect(ownsProbePort(all[0]!, all, "deepseek-v4.1-flash-1017")).toBe(false);
+    // Without a model the IR-155 start-order rule still applies.
+    expect(ownsProbePort(all[0]!, all)).toBe(true);
+  });
+});
+
 describe("probeSeesEngine (IR-151)", () => {
   const headId = "0b6c1c26-1f1e-4a2f-9c2a-9d6a2f7b1e02";
   const port = (detected: boolean, model: string | null) => ({ port: 8081, detected, model });
@@ -537,11 +564,12 @@ describe("portClashMessage (IR-155)", () => {
     ...o,
   });
 
-  it("warns when a live setup already serves the head port", () => {
+  it("notes (without blocking the save) that a live setup holds the head port (IRI-186)", () => {
     for (const status of ["starting", "running", "stopping"] as const) {
       const msg = portClashMessage([setup({ headNodeId: HEAD, port: 8081, status })], draft({}), nameOf);
       expect(msg).toContain("port 8081 on DGX-1");
       expect(msg).toContain("GLM-5.3-Flash-EXL3");
+      expect(msg).toContain("you can save");
     }
   });
 
@@ -560,6 +588,6 @@ describe("portClashMessage (IR-155)", () => {
     const mine = setup({ headNodeId: HEAD, port: 8081, status: "running" });
     expect(portClashMessage([mine], draft({ editId: mine.id }), nameOf)).toBeNull();
     const other = setup({ headNodeId: HEAD, port: 8081, status: "running" });
-    expect(portClashMessage([mine, other], draft({}), nameOf)).toContain("already served by");
+    expect(portClashMessage([mine, other], draft({}), nameOf)).toContain("is in use by");
   });
 });

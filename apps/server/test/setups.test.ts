@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { eq, sql } from "drizzle-orm";
+import { eq, inArray, sql } from "drizzle-orm";
 import { createDbHandle, createNodeStore, nodes, setups, type DbHandle, type NodeRecord, type NodeStore } from "@irori/db";
 import { createRings, type Rings } from "../src/rings.js";
 import { createSseHub, type SseHub } from "../src/sse.js";
@@ -516,14 +516,29 @@ d("setups service", () => {
       expect((await ctx.service.get(setup.id))!.status).toBe("stopped");
       expect((await keys()).has(9053)).toBe(false);
 
-      // An engine answers behind its auth wall (started by hand): the hub's
-      // poll-truth rule adopts the setup as running, and its token goes out —
-      // that is how the probe gets to read the model.
+      // An engine answers behind its auth wall (started by hand): its model
+      // cannot be read, so no setup can claim it yet (IRI-187) — the row stays
+      // stopped. IRI-188: the tick lends the stopped setup's token to that
+      // port's probe and tells the head.
       rings.pushLlm(ids.head, { serverTimeMs: Date.now(), ports: [makeLlmPort({ port: 9053, host: "127.0.0.1", detected: true, model: null })] });
+      await pollReply();
+      expect((await ctx.service.get(setup.id))!.status).toBe("stopped");
       let mark = ctx.refreshed.length;
+      await ctx.service.tick();
+      expect(ctx.refreshed.slice(mark)).toContain(ids.head);
+      expect((await keys()).get(9053)).toBe("sk-adopt");
+      // The loan stays while the engine answers, even once the model reads
+      // (no flapping), until the setup adopts the engine.
+      rings.pushLlm(ids.head, { serverTimeMs: Date.now(), ports: [makeLlmPort({ port: 9053, host: "127.0.0.1", detected: true, model: "adopted-model" })] });
+      mark = ctx.refreshed.length;
+      await ctx.service.tick();
+      expect(ctx.refreshed.length).toBe(mark);
+      expect((await keys()).get(9053)).toBe("sk-adopt");
+      // With the model readable the poll adopts it; the token is now its own.
       await pollReply();
       expect((await ctx.service.get(setup.id))!.status).toBe("running");
-      expect(ctx.refreshed.slice(mark)).toContain(ids.head);
+      expect((await ctx.service.get(setup.id))!.health).toBe("healthy");
+      await ctx.service.tick();
       expect((await keys()).get(9053)).toBe("sk-adopt");
 
       // Stop: from the moment the row is `stopping`, no token is presented.
@@ -549,6 +564,68 @@ d("setups service", () => {
       expect((await keys()).has(9053)).toBe(false);
       ctx.service.onDriverAck({ type: "setup-ack", setupId: setup.id, ok: true, error: null }, ids.head);
       await again;
+    });
+
+    it("lends a stopped setup's token only to an unreadable engine on its own port (IRI-188)", async () => {
+      const lender = await ctx.service.create({ ...base, headNodeId: ids.head, name: "lender", model: "lender-model", port: 9057, apiKey: "sk-lend" });
+      const plain = await ctx.service.create({ ...base, headNodeId: ids.head, name: "lend-plain", model: "plain-model", port: 9057 });
+      // Nothing answers: no loan.
+      rings.pushLlm(ids.head, { serverTimeMs: Date.now(), ports: [makeLlmPort({ port: 9057, host: "127.0.0.1", detected: false, model: null })] });
+      await ctx.service.tick();
+      expect((await keys()).has(9057)).toBe(false);
+      // An engine whose model reads without any token: no loan either.
+      rings.pushLlm(ids.head, { serverTimeMs: Date.now(), ports: [makeLlmPort({ port: 9057, host: "127.0.0.1", detected: true, model: "open-engine" })] });
+      await ctx.service.tick();
+      expect((await keys()).has(9057)).toBe(false);
+      // The token-less setup runs healthy: its engine is never sent the token.
+      rings.pushLlm(ids.head, { serverTimeMs: Date.now(), ports: [makeLlmPort({ port: 9057, host: "127.0.0.1", detected: false, model: null })] });
+      await start(plain.id);
+      rings.pushLlm(ids.head, { serverTimeMs: Date.now(), ports: [makeLlmPort({ port: 9057, host: "127.0.0.1", detected: true, model: "plain-model" })] });
+      await ctx.service.tick();
+      expect((await ctx.service.get(plain.id))!.health).toBe("healthy");
+      rings.pushLlm(ids.head, { serverTimeMs: Date.now(), ports: [makeLlmPort({ port: 9057, host: "127.0.0.1", detected: true, model: null })] });
+      expect((await keys()).has(9057)).toBe(false);
+      await settle(plain.id);
+      // Right after a stop the engine answering is the one being stopped: no loan.
+      await ctx.service.tick();
+      expect((await keys()).has(9057)).toBe(false);
+      // Past the stop grace an unreadable engine answers and no live setup
+      // presents a token: lent.
+      const realNow = Date.now;
+      const later = realNow() + 31_000;
+      const clock = vi.spyOn(Date, "now").mockImplementation(() => later);
+      try {
+        rings.pushLlm(ids.head, { serverTimeMs: later, ports: [makeLlmPort({ port: 9057, host: "127.0.0.1", detected: true, model: null })] });
+        await ctx.service.tick();
+        expect((await keys()).get(9057)).toBe("sk-lend");
+        // Another port is never offered it.
+        expect([...(await keys()).keys()]).toEqual([9057]);
+        // The model then reads as one the lender does not declare: the loan ends.
+        rings.pushLlm(ids.head, { serverTimeMs: later, ports: [makeLlmPort({ port: 9057, host: "127.0.0.1", detected: true, model: "someone-else-7b" })] });
+        await ctx.service.tick();
+        expect((await keys()).has(9057)).toBe(false);
+        // Without the token it reads unreadable again — but this engine was
+        // shown not to be the lender's: no new loan, tick after tick.
+        rings.pushLlm(ids.head, { serverTimeMs: later, ports: [makeLlmPort({ port: 9057, host: "127.0.0.1", detected: true, model: null })] });
+        await ctx.service.tick();
+        await ctx.service.tick();
+        expect((await keys()).has(9057)).toBe(false);
+        // Once that engine goes away, the next unreadable engine may be lent to.
+        rings.pushLlm(ids.head, { serverTimeMs: later, ports: [makeLlmPort({ port: 9057, host: "127.0.0.1", detected: false, model: null })] });
+        await ctx.service.tick();
+        rings.pushLlm(ids.head, { serverTimeMs: later, ports: [makeLlmPort({ port: 9057, host: "127.0.0.1", detected: true, model: null })] });
+        await ctx.service.tick();
+        expect((await keys()).get(9057)).toBe("sk-lend");
+      } finally {
+        clock.mockRestore();
+      }
+      // The engine goes away: the loan is withdrawn and the head told.
+      rings.pushLlm(ids.head, { serverTimeMs: Date.now(), ports: [makeLlmPort({ port: 9057, host: "127.0.0.1", detected: false, model: null })] });
+      const mark = ctx.refreshed.length;
+      await ctx.service.tick();
+      expect(ctx.refreshed.slice(mark)).toContain(ids.head);
+      expect((await keys()).has(9057)).toBe(false);
+      await h.db.delete(setups).where(inArray(setups.id, [lender.id, plain.id]));
     });
 
     it("a live setup's token follows it to a new port", async () => {
@@ -705,13 +782,18 @@ d("setups service", () => {
     expect(held!.status).toBe("running");
     expect(held!.health).toBe("healthy");
 
-    // A DIFFERENT engine answering the port → foreign, not a false healthy.
+    // IRI-187: the process is gone and a DIFFERENT engine answers the port —
+    // that engine is someone else's, so the row is stopped (never "running" on
+    // a foreign engine) and says what answers instead.
     rings.pushLlm(ids.head, {
       serverTimeMs: Date.now(),
       ports: [makeLlmPort({ port: 9151, host: "127.0.0.1", detected: true, model: "someone-else-7b" })],
     });
     await ctx.service.onDriverEvent({ type: "setup-event", setupId: setup.id, runId: null, state: "stopped", exitCode: null, pid: null, pgid: null, error: null }, ids.head);
-    expect((await ctx.service.get(setup.id))!.health).toBe("foreign");
+    const displaced = await ctx.service.get(setup.id);
+    expect(displaced!.status).toBe("stopped");
+    expect(displaced!.health).toBeNull();
+    expect(displaced!.lastError).toContain("answers someone-else-7b");
 
     // Nothing answering → the poll demotes (engine really gone).
     rings.pushLlm(ids.head, {
@@ -794,7 +876,7 @@ d("setups service", () => {
     ctx.online.add(ids.head);
   });
 
-  it("refuses a second live setup on the same head port (IR-155)", async () => {
+  it("saves any number of setups on one head port; only start refuses a busy port (IRI-186)", async () => {
     const base = {
       kind: "single" as const,
       headNodeId: ids.head,
@@ -809,26 +891,143 @@ d("setups service", () => {
     ctx.service.onDriverAck({ type: "setup-ack", setupId: holder.id, ok: true, error: null }, ids.head);
     await starting;
 
-    // Two engines cannot bind one port, and probe truth cannot tell them apart
-    // (IR-155): the sibling that never started reads the live engine as its own
-    // and its Stop kills the real engine via the shared script pair.
-    await expect(ctx.service.create({ ...base, name: "clash-dup", model: "Clash-Dup", port: 9160 })).rejects.toThrowError(SetupInvalidError);
+    // Alternative configs for the same port are saved while the holder runs:
+    // a create, and a patch that moves another setup onto the port.
+    const dup = await ctx.service.create({ ...base, name: "clash-dup", model: "Clash-Dup", port: 9160 });
+    expect(dup.port).toBe(9160);
     const parked = await ctx.service.create({ ...base, name: "clash-parked", model: "Clash-Parked", port: 9170 });
-    await expect(ctx.service.patch(parked.id, { port: 9160 })).rejects.toThrowError(SetupInvalidError);
-    // The refused patch left the parked row on its own port, not half-moved.
-    expect((await ctx.service.get(parked.id))!.port).toBe(9170);
+    expect((await ctx.service.patch(parked.id, { port: 9160 })).port).toBe(9160);
 
-    // A row sharing the port from before the guard cannot start onto the live
-    // engine either — the error names the holder so the owner can act.
-    await h.db.update(setups).set({ port: 9160 }).where(eq(setups.id, parked.id));
-    await expect(ctx.service.start(parked.id)).rejects.toThrowError(/already served by setup "clash-holder"/);
+    // Two engines cannot bind one port (IR-155): starting either of them is
+    // refused, and the error names the holder so the owner can act.
+    await expect(ctx.service.start(dup.id)).rejects.toThrowError(/in use by setup "clash-holder"/);
+    await expect(ctx.service.start(parked.id)).rejects.toThrowError(SetupStartError);
+    expect(ctx.sent.some((s) => (s.msg as { type?: string }).type === "setup-start" && (s.msg as { setupId?: string }).setupId === dup.id)).toBe(false);
 
     // Once the holder is stopped the port is free again.
     const stopping = ctx.service.stop(holder.id);
     await waitFor(() => ctx.sent.some((s) => (s.msg as { type?: string }).type === "setup-stop" && (s.msg as { setupId?: string }).setupId === holder.id));
     ctx.service.onDriverAck({ type: "setup-ack", setupId: holder.id, ok: true, error: null }, ids.head);
     await stopping;
-    expect((await ctx.service.create({ ...base, name: "clash-after", model: "Clash-After", port: 9160 })).port).toBe(9160);
+    await h.db.delete(setups).where(inArray(setups.id, [holder.id, dup.id, parked.id]));
+  });
+
+  it("credits a hand-started engine to the setup that declares its model, not the last one started (IRI-187)", async () => {
+    const base = {
+      kind: "single" as const,
+      headNodeId: ids.head,
+      nodes: [],
+      scriptStart: "/s/start.sh",
+      scriptStop: "/s/stop.sh",
+      env: { modelName: false, port: false, extraArgs: "", modelPath: false },
+    };
+    // GLM ran here before; DeepSeek is saved on the same port and never started.
+    const glm = await ctx.service.create({ ...base, name: "GLM-5.3-Flash-EXL3-TP4", model: "GLM-5.3-Flash-EXL3", port: 9180 });
+    const ds = await ctx.service.create({ ...base, name: "DeepSeek-4.1-Flash-1017", model: "DeepSeek-V4.1-Flash-1017", port: 9180 });
+    const starting = ctx.service.start(glm.id);
+    await waitFor(() => ctx.sent.some((s) => (s.msg as { type?: string }).type === "setup-start" && (s.msg as { setupId?: string }).setupId === glm.id));
+    ctx.service.onDriverAck({ type: "setup-ack", setupId: glm.id, ok: true, error: null }, ids.head);
+    await starting;
+    rings.pushLlm(ids.head, { serverTimeMs: Date.now(), ports: [makeLlmPort({ port: 9180, host: "127.0.0.1", detected: true, model: "glm-5.3-flash-exl3" })] });
+    await ctx.service.tick();
+    expect((await ctx.service.get(glm.id))!.health).toBe("healthy");
+
+    // The operator kills GLM by hand and starts DeepSeek by hand on the port.
+    rings.pushLlm(ids.head, { serverTimeMs: Date.now(), ports: [makeLlmPort({ port: 9180, host: "127.0.0.1", detected: true, model: "deepseek-v4.1-flash-1017" })] });
+    // The engine is DeepSeek's (the setup that declares its model). While
+    // GLM's driver may still be live, the health watcher only flags the wrong
+    // engine and says who serves the port — it never stops a row itself.
+    await ctx.service.tick();
+    const glmFlagged = await ctx.service.get(glm.id);
+    expect(glmFlagged!.health).toBe("foreign");
+    expect(glmFlagged!.lastError).toContain("DeepSeek-4.1-Flash-1017");
+    // The driver-truth poll: GLM's process is gone → GLM is stopped.
+    const poll = (id: string) =>
+      ctx.service.onDriverEvent({ type: "setup-event", setupId: id, runId: null, state: "stopped", exitCode: null, pid: null, pgid: null, error: null }, ids.head);
+    await poll(glm.id);
+    const glmAfter = await ctx.service.get(glm.id);
+    expect(glmAfter!.status).toBe("stopped");
+    expect(glmAfter!.health).toBeNull();
+    expect(glmAfter!.lastError).toContain("deepseek-v4.1-flash-1017");
+    // DeepSeek never started through Irori, yet the engine is its model: adopted.
+    await poll(ds.id);
+    const dsAfter = await ctx.service.get(ds.id);
+    expect(dsAfter!.status).toBe("running");
+    expect(dsAfter!.health).toBe("healthy");
+    // Further polls and ticks keep it that way; GLM is not resurrected.
+    await poll(glm.id);
+    await ctx.service.tick();
+    expect((await ctx.service.get(glm.id))!.status).toBe("stopped");
+    expect((await ctx.service.get(ds.id))!.health).toBe("healthy");
+
+    // An engine whose model no setup declares belongs to nobody.
+    rings.pushLlm(ids.head, { serverTimeMs: Date.now(), ports: [makeLlmPort({ port: 9180, host: "127.0.0.1", detected: true, model: "qwen3-8b" })] });
+    await poll(ds.id);
+    expect((await ctx.service.get(ds.id))!.status).toBe("stopped");
+    await poll(glm.id);
+    expect((await ctx.service.get(glm.id))!.status).toBe("stopped");
+    await h.db.delete(setups).where(inArray(setups.id, [glm.id, ds.id]));
+  });
+
+  it("a setup whose process is gone does not keep an engine its parked sibling declares exactly (review N1)", async () => {
+    const base = {
+      kind: "single" as const,
+      headNodeId: ids.head,
+      nodes: [],
+      scriptStart: "/s/start.sh",
+      scriptStop: "/s/stop.sh",
+      env: { modelName: false, port: false, extraArgs: "", modelPath: false },
+    };
+    const loose = await ctx.service.create({ ...base, name: "qwen-loose", model: "Qwen3", port: 9188 });
+    const exact = await ctx.service.create({ ...base, name: "qwen-exact", model: "Qwen3-32B", port: 9188 });
+    const starting = ctx.service.start(loose.id);
+    await waitFor(() => ctx.sent.some((s) => (s.msg as { type?: string }).type === "setup-start" && (s.msg as { setupId?: string }).setupId === loose.id));
+    ctx.service.onDriverAck({ type: "setup-ack", setupId: loose.id, ok: true, error: null }, ids.head);
+    await starting;
+    // Killed by hand; qwen3-32b started by hand on the port.
+    rings.pushLlm(ids.head, { serverTimeMs: Date.now(), ports: [makeLlmPort({ port: 9188, host: "127.0.0.1", detected: true, model: "qwen3-32b" })] });
+    const poll = (id: string) =>
+      ctx.service.onDriverEvent({ type: "setup-event", setupId: id, runId: null, state: "stopped", exitCode: null, pid: null, pgid: null, error: null }, ids.head);
+    await poll(loose.id);
+    expect((await ctx.service.get(loose.id))!.status).toBe("stopped");
+    await poll(exact.id);
+    expect((await ctx.service.get(exact.id))!.status).toBe("running");
+    expect((await ctx.service.get(exact.id))!.health).toBe("healthy");
+    await h.db.delete(setups).where(inArray(setups.id, [loose.id, exact.id]));
+  });
+
+  it("start adopts an engine already serving the setup's model and refuses an unmanaged one (IRI-186/187)", async () => {
+    const base = {
+      kind: "single" as const,
+      headNodeId: ids.head,
+      nodes: [],
+      scriptStart: "/s/start.sh",
+      scriptStop: "/s/stop.sh",
+      env: { modelName: false, port: false, extraArgs: "", modelPath: false },
+    };
+    const row = await ctx.service.create({ ...base, name: "adopt-me", model: "Adopt-Model", port: 9185 });
+    // A probe pass from before a reboot (rings outlive reconnects) is no basis
+    // to adopt or refuse: Start launches as before.
+    const stale = await ctx.service.create({ ...base, name: "stale-snap", model: "Stale-Model", port: 9186 });
+    rings.pushLlm(ids.head, { serverTimeMs: Date.now() - 120_000, ports: [makeLlmPort({ port: 9186, host: "127.0.0.1", detected: true, model: "stale-model" })] });
+    const launching = ctx.service.start(stale.id);
+    await waitFor(() => ctx.sent.some((s) => (s.msg as { type?: string }).type === "setup-start" && (s.msg as { setupId?: string }).setupId === stale.id));
+    ctx.service.onDriverAck({ type: "setup-ack", setupId: stale.id, ok: true, error: null }, ids.head);
+    expect((await launching).status).toBe("starting");
+    const before = ctx.sent.length;
+
+    rings.pushLlm(ids.head, { serverTimeMs: Date.now(), ports: [makeLlmPort({ port: 9185, host: "127.0.0.1", detected: true, model: "someone-else-7b" })] });
+    await expect(ctx.service.start(row.id)).rejects.toThrowError(/already answering someone-else-7b/);
+
+    rings.pushLlm(ids.head, { serverTimeMs: Date.now(), ports: [makeLlmPort({ port: 9185, host: "127.0.0.1", detected: true, model: "adopt-model" })] });
+    const adopted = await ctx.service.start(row.id);
+    expect(adopted.status).toBe("running");
+    expect(adopted.health).toBe("healthy");
+    // Nothing was launched: a second process could only fail to bind the port.
+    expect(ctx.sent.slice(before).some((s) => (s.msg as { type?: string }).type === "setup-start")).toBe(false);
+    // The adoption counts as this row's start (owner ties, F4).
+    expect(adopted.lastStartedAt).not.toBeNull();
+    await h.db.delete(setups).where(inArray(setups.id, [row.id, stale.id]));
   });
 
   it("probe truth never promotes the sibling that never started (IR-155)", async () => {
