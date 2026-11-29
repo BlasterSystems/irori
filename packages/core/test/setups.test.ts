@@ -288,6 +288,23 @@ describe("pickPortEngineOwner / modelIdExact (IRI-187)", () => {
     expect(pick("m", twins)).toBe("newer");
   });
 
+  it("never hands a live setup's engine to a parked sibling, and treats path prefixes as one model", () => {
+    type LiveRow = Row & { live: boolean };
+    const rows: LiveRow[] = [
+      { id: "running-loose", model: "GLM-5.3-Flash", started: 1_000, live: true },
+      { id: "parked-exact", model: "GLM-5.3-Flash-EXL3", started: null, live: false },
+    ];
+    const owner = pickPortEngineOwner("glm-5.3-flash-exl3", rows, (r) => ({ model: r.model, lastStartedAtMs: r.started, live: r.live }));
+    expect(owner?.id).toBe("running-loose");
+    // Same start (or none): the live row wins the tie.
+    const tie: LiveRow[] = [
+      { id: "parked", model: "M", started: null, live: false },
+      { id: "adopted", model: "M", started: null, live: true },
+    ];
+    expect(pickPortEngineOwner("m", tie, (r) => ({ model: r.model, lastStartedAtMs: r.started, live: r.live }))?.id).toBe("adopted");
+    expect(modelIdMatches("/models/qwen3-8b", "Qwen/Qwen3-8B")).toBe(true);
+  });
+
   it("falls back to the most recent start when the model cannot be read or compared", () => {
     const rows: Row[] = [
       { id: "never", model: "A", started: null },

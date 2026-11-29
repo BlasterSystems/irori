@@ -224,12 +224,18 @@ export function parseTransferProgress(line: string): TransferProgress | null {
   return sawNumber ? progress : null;
 }
 
-/** True when the probe-reported model id refers to the setup's model. */
+/**
+ * True when the probe-reported model id refers to the setup's model: one id
+ * contains the other, or (IRI-187) both name the same model once an `org/` or
+ * path prefix is dropped (`/models/qwen3-8b` vs `Qwen/Qwen3-8B`). This is the
+ * one "declares" predicate for health, adoption and port ownership.
+ */
 export function modelIdMatches(probeModel: string | null | undefined, setupModel: string): boolean {
   if (!probeModel) return false;
   const a = probeModel.trim().toLowerCase();
   const b = setupModel.trim().toLowerCase();
-  return a.length > 0 && b.length > 0 && (a.includes(b) || b.includes(a));
+  if (a.length === 0 || b.length === 0) return false;
+  return a.includes(b) || b.includes(a) || modelIdExact(probeModel, setupModel);
 }
 
 /** The last path segment of a model id, lower-cased (`org/Name` → `name`). */
@@ -252,15 +258,20 @@ export interface PortOwnerView {
   model?: string | null;
   /** Epoch ms of the row's last start; null when it never started. */
   lastStartedAtMs: number | null;
+  /** True while the row is starting, running or stopping (its own driver may
+   *  hold the engine). Absent = not known, treated as not live. */
+  live?: boolean;
 }
 
 /**
  * IRI-187: which of the setups declaring one head port owns the engine that
  * answers it. The probe names the engine's model, so ownership follows it:
  *
- *  - a known probe model goes to the setup that declares it — an exact match
- *    before a substring one; among equals the most recent start wins and a
- *    never-started row is still eligible (a hand-started engine is adopted by
+ *  - a known probe model goes to the setup that declares it. A live setup
+ *    that declares it wins over one that is not live (an engine Irori
+ *    launched is never handed to a parked sibling); then an exact match
+ *    before a substring one; then the most recent start, live first on a tie.
+ *    A never-started row is still eligible (a hand-started engine is adopted by
  *    the setup that describes it). A known model that no setup declares is
  *    owned by none: it is an unmanaged engine, never "a wrong engine" of
  *    whichever setup ran last.
@@ -277,11 +288,15 @@ export function pickPortEngineOwner<T>(
   const newest = (rows: readonly T[]): T | null => {
     let best: T | null = null;
     let bestMs = Number.NEGATIVE_INFINITY;
+    let bestLive = false;
     for (const row of rows) {
-      const ms = view(row).lastStartedAtMs ?? Number.NEGATIVE_INFINITY;
-      if (best === null || ms > bestMs) {
+      const v = view(row);
+      const ms = v.lastStartedAtMs ?? Number.NEGATIVE_INFINITY;
+      const live = v.live === true;
+      if (best === null || ms > bestMs || (ms === bestMs && live && !bestLive)) {
         best = row;
         bestMs = ms;
+        bestLive = live;
       }
     }
     return best;
@@ -292,10 +307,11 @@ export function pickPortEngineOwner<T>(
     return typeof m === "string" && m.trim().length > 0;
   });
   if (known && comparable.length > 0) {
-    const exact = comparable.filter((c) => modelIdExact(probeModel, view(c).model!));
-    if (exact.length > 0) return newest(exact);
-    const loose = comparable.filter((c) => modelIdMatches(probeModel, view(c).model!));
-    return loose.length > 0 ? newest(loose) : null;
+    const matching = comparable.filter((c) => modelIdMatches(probeModel, view(c).model!));
+    const liveMatching = matching.filter((c) => view(c).live === true);
+    const pool = liveMatching.length > 0 ? liveMatching : matching;
+    const exact = pool.filter((c) => modelIdExact(probeModel, view(c).model!));
+    return newest(exact.length > 0 ? exact : pool);
   }
   return newest(candidates.filter((c) => view(c).lastStartedAtMs !== null));
 }

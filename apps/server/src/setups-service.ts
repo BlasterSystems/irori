@@ -495,10 +495,13 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
     await finalize();
   };
 
-  const latestPortSnap = (nodeId: string, port: number): { model: string | null; detected: boolean } | null => {
+  const latestPortSnap = (
+    nodeId: string,
+    port: number,
+  ): { model: string | null; detected: boolean; receivedMs: number } | null => {
     const entry = deps.rings.latestLlm(nodeId);
     const snap = entry?.ports.find((p) => p.port === port);
-    return snap ? { model: snap.model, detected: snap.detected } : null;
+    return snap && entry ? { model: snap.model, detected: snap.detected, receivedMs: entry.serverTimeMs } : null;
   };
 
   /**
@@ -553,6 +556,7 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
     return pickPortEngineOwner(probeModel, rows, (r) => ({
       model: r.model,
       lastStartedAtMs: r.lastStartedAt?.getTime() ?? null,
+      live: isLiveStatus(r.status),
     }));
   };
 
@@ -584,16 +588,25 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
     const next = new Map<number, string>();
     for (const port of new Set(onHead.filter((r) => r.apiKeyEnc !== null).map((r) => r.port))) {
       const onPort = onHead.filter((r) => r.port === port);
+      // Never while a stop is under way or settling: the engine answering is
+      // the one being stopped, and its own token was just withdrawn.
+      if (rowsStopSettling(onPort)) continue;
       const live = onPort.filter((r) => presentsToken(r.status));
-      if (live.some((r) => r.apiKeyEnc !== null || r.health === "healthy")) continue;
+      // A live setup with its own token presents it; no loan.
+      if (live.some((r) => r.apiKeyEnc !== null)) continue;
       const snap = latestPortSnap(headNodeId, port);
       if (snap?.detected !== true) continue;
       const eligible = onPort.filter((r) => r.apiKeyEnc !== null && (r.status === "stopped" || r.status === "failed"));
       const kept = eligible.find((r) => r.id === previous.get(port));
-      if (kept !== undefined) {
+      // A standing loan holds while the engine answers — the model reads
+      // BECAUSE of it — unless the model now reads as one the lender does not
+      // declare: the token was opening someone else's engine.
+      if (kept !== undefined && !(modelKnown(snap.model) && !modelIdMatches(snap.model, kept.model))) {
         next.set(port, kept.id);
         continue;
       }
+      // A healthy live setup (tokenless) needs no loan; nor does a readable engine.
+      if (live.some((r) => r.health === "healthy")) continue;
       if (modelKnown(snap.model)) continue;
       const lender = eligible.reduce<typeof eligible[number] | undefined>(
         (best, r) => (best === undefined || r.createdAt.getTime() > best.createdAt.getTime() ? r : best),
@@ -612,12 +625,21 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
    *  probe's last pass can still show the engine that stop just killed. */
   const portStopSettling = async (headNodeId: string, port: number): Promise<boolean> => {
     const rows = await deps.db
-      .select({ id: setups.id })
+      .select({ id: setups.id, status: setups.status })
       .from(setups)
       .where(and(eq(setups.headNodeId, headNodeId), eq(setups.port, port)));
-    const now = Date.now();
-    return rows.some((r) => now - (stopSettledMs.get(r.id) ?? 0) < STOP_TRUTH_GRACE_MS);
+    return rowsStopSettling(rows);
   };
+
+  /** A stop is under way (`stopping`) or settled inside the IR-151 grace. */
+  const rowsStopSettling = (rows: ReadonlyArray<{ id: string; status: string }>): boolean => {
+    const now = Date.now();
+    return rows.some((r) => r.status === "stopping" || now - (stopSettledMs.get(r.id) ?? 0) < STOP_TRUTH_GRACE_MS);
+  };
+
+  /** A probe pass recent enough to act on at Start (F5: rings outlive a
+   *  reconnect, so the last pass can predate a reboot). */
+  const SNAP_FRESH_MS = 15_000;
 
   /** Live sibling on the same head port — what refuses a second create/patch/start. */
   const liveRivalOnPort = async (
@@ -697,12 +719,13 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
       status = "running";
       lastError = null;
     } else if (snap?.detected === true && owner !== null && owner.id !== row.id) {
-      // The engine answering this port is a sibling's. This row's own engine
-      // cannot be the one serving: report stopped instead of letting the
-      // probe's truth about the port read as a live engine here too.
-      health = null;
-      status = "stopped";
-      lastError = `port ${row.port} is served by "${owner.name}" — this setup's own engine is not running`;
+      // The engine answering this port is a sibling's, never this row's. Only
+      // driver truth may stop a row whose own process can still be live (a
+      // stale snapshot right after a model swap, a sibling that declares the
+      // engine more exactly): flag the wrong engine, keep the status. The
+      // driver-truth poll stops the row once its process is gone.
+      health = "foreign";
+      lastError = `port ${row.port} is served by "${owner.name}" — this setup's own engine is not answering`;
     } else if (snap?.detected === true) {
       // Another engine — one no setup declares, or one whose model cannot be
       // read — answers while this row's driver is still live (a driver-truth
@@ -852,10 +875,11 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
       // stop that just settled on this port may still show in the probe's
       // last pass, so that window launches as before.
       const snapNow = latestPortSnap(row.headNodeId, row.port);
-      if (snapNow?.detected === true && !(await portStopSettling(row.headNodeId, row.port))) {
+      const snapFresh = snapNow !== null && Date.now() - snapNow.receivedMs < SNAP_FRESH_MS;
+      if (snapFresh && snapNow.detected && !(await portStopSettling(row.headNodeId, row.port))) {
         const owner = await portOwner(row.headNodeId, row.port, snapNow.model);
         if (owner?.id === row.id && modelIdMatches(snapNow.model, row.model)) {
-          await updateRow(row.id, { status: "running", health: "healthy", lastError: null });
+          await updateRow(row.id, { status: "running", health: "healthy", lastError: null, lastStartedAt: new Date() });
           announce(row.id, "running", "healthy", null);
           const [adopted] = await deps.db.select().from(setups).where(eq(setups.id, row.id)).limit(1);
           return toInfoWithRun(adopted!);
@@ -1072,6 +1096,7 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
       let health = row.health;
       let probePromoted = false;
       let foreignNote: string | null = null;
+      let adoptedAt: Date | null = null;
       switch (msg.state) {
         case "starting":
           status = "starting";
@@ -1116,6 +1141,8 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
             if (mine && modelIdMatches(snap.model, row.model)) {
               status = "running";
               health = "healthy";
+              // An adopted engine counts as this row's start (owner ties).
+              if (row.status !== "running") adoptedAt = new Date();
               // Mirror evaluateHealth: the engine answering clears the stale
               // "stopped answering" note.
               probePromoted = true;
@@ -1141,7 +1168,7 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
       // Driver-truth polls repeat every 15 s; re-announcing an unchanged state
       // floods the feed with identical lines (and rewrites the row for nothing).
       if (status === row.status && health === row.health && lastError === row.lastError) return;
-      await updateRow(row.id, { status, health, lastError });
+      await updateRow(row.id, { status, health, lastError, ...(adoptedAt !== null ? { lastStartedAt: adoptedAt } : {}) });
       announce(row.id, status, health, lastError);
     },
 

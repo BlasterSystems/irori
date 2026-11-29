@@ -577,11 +577,10 @@ function pickPortOwner(candidates: readonly PortCandidate[], probeModel: string 
   if (candidates.length === 0) return null;
   const evidence = candidates.some((c) => c.lastStartedAt !== undefined || c.model !== undefined);
   if (!evidence) return candidates[0]!;
-  // IR-155 tie-break kept: among equals, a live row outranks a stopped one.
-  const ranked = [...candidates].sort((a, b) => Number(isLiveSetup(b) && b.status !== undefined) - Number(isLiveSetup(a) && a.status !== undefined));
-  return pickPortEngineOwner(probeModel, ranked, (c) => ({
+  return pickPortEngineOwner(probeModel, candidates, (c) => ({
     model: c.model,
     lastStartedAtMs: c.lastStartedAt == null ? null : Date.parse(c.lastStartedAt),
+    live: c.status !== undefined && isLiveSetup(c),
   }));
 }
 
@@ -724,6 +723,7 @@ export function ownsProbePort(
   const owner = pickPortEngineOwner(probeModel, onPort, (s) => ({
     model: s.model,
     lastStartedAtMs: s.lastStartedAt === null ? null : Date.parse(s.lastStartedAt),
+    live: isLiveSetup(s),
   }));
   return owner?.id === setup.id;
 }

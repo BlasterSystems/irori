@@ -775,10 +775,13 @@ guarantees callers rely on, kept current when behavior changes. Last updated
   setup "X"`), or while an engine no setup accounts for answers it (`… is
   already answering MODEL`). When the answering engine already serves this
   setup's model, the start adopts it (`running`/`healthy`) and launches nothing.
-  The engine on a port belongs to the setup that declares its model (exact id,
-  then substring, then most recent start); a setup whose own process is gone
-  reads `running` only on its own model, `stopped` otherwise, with `lastError`
-  naming what answers.
+  The engine on a port belongs to the setup that declares its model (a live
+  setup first, then exact id, then containment, then most recent start). Only
+  the driver-truth poll stops a setup: once its own process is gone it reads
+  `running` only on its own model, `stopped` otherwise, with `lastError`
+  naming what answers. While its driver may be live, another engine on its
+  port reads `health: "foreign"`. Start checks the probe only when its last
+  pass is under 15 s old.
 - **Script arguments** (IRI-184): `POST /api/v1/setups` and
   `PATCH /api/v1/setups/:id` accept `scriptStartArgs` and `scriptStopArgs`,
   ordered string arrays passed to the script as separate arguments (default

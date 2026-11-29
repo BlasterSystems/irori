@@ -362,7 +362,12 @@ export class LlmPortProbe {
       this.consecutiveFailures = 0;
     } else {
       this.consecutiveFailures += 1;
-      if (this.consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) this.detection = null;
+      if (this.consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+        this.detection = null;
+        // The engine is gone: its model must not outlive it (IRI-187).
+        this.model = null;
+        this.contextLength = null;
+      }
     }
 
     return {
@@ -424,6 +429,12 @@ export class LlmPortProbe {
   // ── detection ──
 
   private async detect(): Promise<Detection> {
+    // IRI-187: every detection reads the model afresh. A model kept from an
+    // earlier engine would name the wrong engine — e.g. a token-protected one
+    // started by hand on the same port, whose /v1/models answers 401 — and the
+    // hub assigns the port to whichever setup declares the reported model.
+    this.model = null;
+    this.contextLength = null;
     // 1. llama.cpp /slots — a JSON array (or an auth wall) settles it; never
     //    probed again once the port is classified.
     const slots = await this.getJson("/slots");

@@ -6,7 +6,7 @@
 - **Scope:** Serving setups: status from probe truth, port ownership (hub and web), save/start port rules, bearer-token delivery to the probe
 - **Tags:** serving, setups, probe, security, secrets, agent
 - **Supersedes:** None
-- **Amends:** [ADR-0026](0026-per-setup-engine-bearer-token.md) §5 ("When a token is presented"), for the hand-started-engine case only.
+- **Related:** [ADR-0026](0026-per-setup-engine-bearer-token.md) §5 is revised in place for the token loan. ADR-0026 is still Proposed, so it is edited, not amended.
 - **Superseded by:** None
 
 ## Context
@@ -49,14 +49,19 @@ This brings back adoption that ignores which engine is answering, the fault this
 
 ## Decision
 
-1. **Ownership.** The engine answering (head, port) belongs to the setup that declares its model. An exact match (case-insensitive, `org/` prefix ignored) beats a substring match. Among equals, the most recent start wins, and a setup that never started is still eligible. If the model is known and no setup declares it, the engine belongs to none and is listed as unmanaged. If the model cannot be read, the IR-155 rule stands. Hub and web share one function, `pickPortEngineOwner` in `@irori/core`.
-2. **Status.** A setup whose own process is gone (driver-truth poll) is `running` only when its model answers. Another model answering makes it `stopped`, with a note naming what answers. `foreign` ("wrong engine") stays only while the setup's own driver is live. A setup that was already running keeps an engine whose model cannot be read.
-3. **Saving and starting.** Create and patch never check the port. Start refuses a port that a live sibling serves, or that an unaccounted engine answers. When the answering engine already serves the setup's own model, Start adopts it instead of launching a second process.
-4. **Token loan (amends ADR-0026 §5).** On each tick the hub may lend the token of a stopped or failed setup to the probe of **that setup's own port**. All of these must hold:
-   - no live setup on the port presents a token, and any live one is not healthy;
-   - the probe sees an engine there whose model it cannot read.
+1. **Ownership.** The engine answering (head, port) belongs to a setup that declares its model, using one "declares" predicate, `modelIdMatches`: one id contains the other, or both name the same model once an `org/` or path prefix is dropped. Among the declaring setups:
+   - a live one (starting, running or stopping) wins over one that is not, so an engine Irori launched is never handed to a parked sibling;
+   - then an exact id beats a containment match;
+   - then the most recent start wins, with a live row winning a tie;
+   - a setup that never started is still eligible.
 
-   The lender is the newest such setup. Once made, the loan stays while the engine answers, even after its model becomes readable, so it does not flap. It ends when the setup adopts the engine and presents its own token, when the engine goes away, or when the lender is removed. Every change re-sends the head's config. All other parts of ADR-0026 are unchanged: encryption at rest, write-only API, per-port delivery, the token sent only to the node's own engine, and no token for a setup that is stopping.
+   If the model is known and no setup declares it, the engine belongs to none and is listed as unmanaged. If the model cannot be read, the IR-155 rule stands. Hub and web share `pickPortEngineOwner` in `@irori/core`. Adopting an engine (by poll or at Start) records `lastStartedAt`, so the adopted row also wins ties later.
+2. **Status.** Only driver truth stops a setup.
+   - The health watcher never writes `stopped`. When a sibling owns the engine, or an undeclared engine answers, it sets `foreign` ("wrong engine") with a note.
+   - When the driver-truth poll finds the setup's process gone, the setup is `running` only if its own model answers. If another model answers, it is `stopped`, with a note naming that model.
+   - A setup that was already running keeps an engine whose model cannot be read (for example a daemonized recipe whose engine answers 401 for a moment), as `running` with health `foreign`. So `foreign` means: this setup's driver may be live but its model is not seen, or its engine cannot be identified.
+3. **Saving and starting.** Create and patch never check the port. Start refuses a port that a live sibling serves, or that an engine no setup accounts for answers. If the answering engine already serves this setup's model, Start adopts it instead of launching a second process. Start uses the probe's engine check only when the last pass arrived within 15 s, and never while a stop on that port is under way or settling; otherwise it launches as before.
+4. **Token loan.** ADR-0026 §5 is revised in place; that section is the authoritative text. In short: a stopped or failed setup's token may be lent to an engine on that setup's own port while the engine's model cannot be read. The loan ends as soon as the model reads as one the lender does not declare. It never happens while a stop is under way or settling on that port. A lent token also reaches benchmarks against that port, since the agent keeps one token per port.
 
 ## Consequences
 
@@ -77,11 +82,23 @@ This brings back adoption that ignores which engine is answering, the fault this
 
 - No schema or agent change. The loan state is in hub memory and is rebuilt on the first tick after a restart.
 
-## Validation
+### Risks and mitigations
 
-- `apps/server/test/setups.test.ts`: the hand-started DeepSeek scenario, adoption at Start, saving on a busy port, the lending limits, and adoption of a token-protected engine.
-- `packages/core/test/setups.test.ts`: the owner rule.
-- `apps/web/test/serve.test.ts`: attribution in the running-engines list.
+- **Stale model from the agent.** The probe kept a model id across engines, so a new engine was reported under the old one's name. The agent now clears the model at every detection and when an engine goes away. This is covered by an agent test, and the dev deploy ships it.
+- **Probe lag after a model swap.** A just-stopped engine can show in up to three passes. The health watcher never stops a row; lending and Start's engine check skip stopping and settling ports.
+- **Rollback.** Reverting is safe: there is no schema change, and the loan state is in hub memory. An older agent still reports a stale model, which only weakens attribution.
+
+## Implementation and validation
+
+- `apps/server/test/setups.test.ts` covers: the hand-started DeepSeek scenario; adoption at Start and the stale-snapshot launch; saving on a busy port; the loan limits (stop grace, foreign model, engine gone); and adoption of a token-protected engine.
+- `packages/core/test/setups.test.ts` covers the owner rule, including live-first and path prefixes.
+- `apps/agent/test/llm-probe.test.ts` covers the model being cleared between engines.
+- `apps/web/test/serve.test.ts` covers attribution in the running-engines list.
+
+## Revisit triggers
+
+- The probe gains a reliable signal for "authorization required" separate from "model unread".
+- Setups gain an explicit "adopt" action, or engines report an instance identity beyond the model id.
 
 ## Related decisions
 
