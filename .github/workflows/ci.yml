@@ -10,6 +10,20 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Versioning rule (docs/RELEASING.md): a PR that changes shipped code must
+  # bump the lockstep SemVer version with a CHANGELOG section for it.
+  version:
+    if: github.event_name == 'pull_request'
+    runs-on: iroiri-dev-vm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check the version moved with shipped code
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: python3 scripts/check-version-bump.py --base "$PR_BASE_SHA"
+
   verify:
     # Self-hosted runner (LXC 110): GitHub-hosted build minutes are exhausted.
     # Postgres runs as a throwaway cluster started/stopped per job — no docker

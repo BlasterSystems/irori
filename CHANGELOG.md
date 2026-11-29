@@ -6,6 +6,45 @@ All notable changes to Irori are recorded here. Format follows
 
 ## [Unreleased]
 
+## [0.8.0] — 2026-11-29
+
+Hub and agent versions now follow SemVer on every shipped change (see
+`docs/RELEASING.md`, versioning rule). 0.8.0 collects everything deployed
+since 0.7.0, which kept reporting 0.7.0.
+
+### Added
+
+- **Engine provenance: did Irori start it?** (IR-307: IR-308 / IRI-189,
+  IR-309 / IRI-190, IR-310 / IRI-191; ADR-0028).
+  - The agent reports who listens on each probed port, read from procfs:
+    `origin` is `irori` (with the setup), `external` or `unknown`.
+  - A token-protected engine's model is read locally from its command line.
+    Only the model id leaves the node.
+  - The hub and the Serve page decide ownership by provenance first. An
+    engine started outside Irori is never taken over silently: the new
+    **Adopt** action (`POST /api/v1/setups/:id/adopt`) takes it over, and
+    Start points there. Running engines show "started outside Irori".
+  - At rollout, setups already healthy on an engine older than the new agent
+    are adopted once, automatically.
+- **Setup port ownership follows the served model** (IR-303: IR-304 /
+  IRI-186, IR-305 / IRI-187, IR-306 / IRI-188; ADR-0027).
+  - Saving a setup never checks the port; only Start does.
+  - The engine on a port belongs to the setup that declares its model, and a
+    setup whose own process is gone never reads running on someone else's
+    engine.
+  - The agent no longer reports a previous engine's model for the next
+    engine on the port.
+  - A stopped setup's token may be lent to an unreadable engine on its own
+    port (ADR-0026 §5, revised).
+
+### Changed
+
+- **Versioning.** Every pull request that changes shipped behaviour bumps the
+  lockstep version (fix → PATCH, feature → MINOR, incompatible → MAJOR) with
+  its changelog entry, and the CI `version` job fails one that does not
+  (`scripts/check-version-bump.py`). Dev deploy tags carry the version
+  (`dev-<version>-<n>`).
+
 ### Added
 
 - **New nodes and new model cache users are set up automatically** (IR-272 /
