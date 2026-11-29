@@ -1,5 +1,8 @@
 import {
   MAX_SETUP_NODES,
+  MAX_SCRIPT_ARGS,
+  MAX_SCRIPT_ARG_LENGTH,
+  MAX_ENGINE_API_KEY_LENGTH,
   modelIdMatches,
   setupInfoSchema,
   setupTransferSchema,
@@ -579,18 +582,94 @@ function pickPortOwner(candidates: readonly PortCandidate[]): PortCandidate | nu
 
 /**
  * IRI-051: composes a script path from an optional recipe folder and a script
- * name. A path-shaped name (starts with `/` or `~`, or contains `/`) is used
- * VERBATIM with the folder ignored — pasting a full path into the name field
- * is always safe; an empty folder yields the name as-is; a trailing slash on
- * the folder never produces double slashes.
+ * name. An absolute or `~` name is used VERBATIM with the folder ignored —
+ * pasting a full path into the name field is always safe; an empty folder
+ * yields the name as-is; a trailing slash on the folder never produces double
+ * slashes.
+ *
+ * IRI-184: a relative name with a sub-path (`engine/server/service.sh`) joins
+ * the folder too. It used to be passed through verbatim, which could only
+ * ever fail the absolute-path rule.
  */
 export function composeScriptPath(folder: string, name: string): string {
   const n = name.trim();
   const f = folder.trim().replace(/\/+$/, "");
   if (n === "") return "";
-  if (n.startsWith("/") || n.startsWith("~") || n.includes("/")) return n;
+  if (n.startsWith("/") || n.startsWith("~")) return n;
   if (f === "") return n;
-  return `${f}/${n}`;
+  return `${f}/${n.replace(/^(\.\/)+/, "")}`;
+}
+
+export interface ParsedCommand {
+  /** First word: the script name or path (not yet joined to the folder). */
+  script: string;
+  /** Remaining words, in order — sent to the script as separate arguments. */
+  args: string[];
+  /** Null = usable; otherwise the actionable message. */
+  error: string | null;
+}
+
+/**
+ * IRI-184: splits a wizard command field (`engine/server/service.sh start`)
+ * into the script and its arguments. Words split on whitespace; single or
+ * double quotes keep whitespace inside one word and are removed. Nothing else
+ * is special — no escapes, no `$VAR`, no globbing — because the head runs the
+ * script directly, without a shell, and the review step shows exactly the
+ * words that will be passed.
+ */
+export function parseCommand(text: string): ParsedCommand {
+  const words: string[] = [];
+  let word = "";
+  let inWord = false;
+  let quote: '"' | "'" | null = null;
+  for (const ch of text) {
+    if (quote !== null) {
+      if (ch === quote) quote = null;
+      else word += ch;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+      inWord = true;
+    } else if (/\s/.test(ch)) {
+      if (inWord) words.push(word);
+      word = "";
+      inWord = false;
+    } else {
+      word += ch;
+      inWord = true;
+    }
+  }
+  if (inWord) words.push(word);
+  const [script = "", ...args] = words;
+  const fail = (error: string): ParsedCommand => ({ script, args, error });
+  if (quote !== null) return fail(`unclosed ${quote} quote — close it, or remove it`);
+  if (words.length > 0 && script === "") return fail("the command must start with the script, not an empty quoted word");
+  if (args.some((arg) => arg === "")) return fail("an empty quoted argument cannot be passed — remove it");
+  if (args.length > MAX_SCRIPT_ARGS) return fail(`too many arguments — the head accepts up to ${MAX_SCRIPT_ARGS}`);
+  if (args.some((arg) => arg.length > MAX_SCRIPT_ARG_LENGTH)) {
+    return fail(`argument too long — each is capped at ${MAX_SCRIPT_ARG_LENGTH} characters`);
+  }
+  if (args.some((arg) => /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(arg))) return fail("arguments cannot contain control characters");
+  return { script, args, error: null };
+}
+
+/** One word as parseCommand reads it back: bare when it has nothing special,
+ *  otherwise quoted with whichever quote the word does not contain. A word
+ *  holding both kinds cannot round-trip and is split across quote styles. */
+function quoteWord(word: string): string {
+  if (word !== "" && !/[\s"']/.test(word)) return word;
+  if (!word.includes('"')) return `"${word}"`;
+  if (!word.includes("'")) return `'${word}'`;
+  return word
+    .split('"')
+    .map((part) => (part === "" ? "" : `"${part}"`))
+    .join(`'"'`);
+}
+
+/** IRI-184: the command field text for a stored script + arguments — the
+ *  inverse of parseCommand, used to prefill the wizard on edit/duplicate. */
+export function formatCommand(script: string, args: readonly string[] = []): string {
+  if (script.trim() === "") return "";
+  return [script, ...args].map(quoteWord).join(" ");
 }
 
 export interface RecipeSplit {
@@ -676,4 +755,45 @@ export function splitRecipePaths(start: string, stop: string): RecipeSplit {
   const dt = dirOf(t);
   if (ds === dt) return { folder: ds, startName: baseOf(s), stopName: baseOf(t) };
   return { folder: "", startName: s, stopName: t };
+}
+
+/**
+ * IRI-185: the wizard's bearer-token field. `typed` is what the operator
+ * entered now; `stored` says the setup being edited already holds a token
+ * (which the browser never receives); `clear` is the "remove it" tick.
+ */
+export interface ApiKeyDraft {
+  typed: string;
+  stored: boolean;
+  clear: boolean;
+}
+
+/** Null = usable (or empty); otherwise the actionable message. Mirrors core's
+ *  engineApiKeySchema so the field explains itself before the server refuses. */
+export function apiKeyError(typed: string): string | null {
+  const token = typed.trim();
+  if (token === "") return null;
+  if (/^bearer\s/i.test(token)) return "enter the token only — Irori adds the “Bearer ” prefix itself";
+  if (!/^[\x21-\x7e]+$/.test(token)) return "the token may only contain visible ASCII characters, without spaces";
+  if (token.length > MAX_ENGINE_API_KEY_LENGTH) return `token too long — capped at ${MAX_ENGINE_API_KEY_LENGTH} characters`;
+  return null;
+}
+
+/**
+ * The `apiKey` part of a create/patch payload: a typed token wins; otherwise
+ * the tick clears a stored one; otherwise the key is left out, which keeps
+ * whatever the setup has (and creates a new setup with none).
+ */
+export function apiKeyPayload(draft: ApiKeyDraft): { apiKey?: string | null } {
+  const token = draft.typed.trim();
+  if (token !== "") return { apiKey: token };
+  if (draft.stored && draft.clear) return { apiKey: null };
+  return {};
+}
+
+/** What the review step says will happen to the token. */
+export function apiKeyReviewText(draft: ApiKeyDraft): string {
+  const typed = draft.typed.trim() !== "";
+  if (draft.stored) return typed ? "will be replaced" : draft.clear ? "will be removed" : "stored — unchanged";
+  return typed ? "set — sent on Irori’s health probe and benchmarks" : "none";
 }

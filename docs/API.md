@@ -768,6 +768,35 @@ guarantees callers rely on, kept current when behavior changes. Last updated
   reject worker lists containing duplicate node ids, unknown ids, the head
   itself, or a NAS node → `400` with the reason. The wizard filters NAS
   candidates client-side too.
+- **Script arguments** (IRI-184): `POST /api/v1/setups` and
+  `PATCH /api/v1/setups/:id` accept `scriptStartArgs` and `scriptStopArgs`,
+  ordered string arrays passed to the script as separate arguments (default
+  `[]`; a patch that omits one keeps it). Limits: at most 16 arguments, each
+  1–256 characters, no control characters → `400` otherwise. `scriptStart` and
+  `scriptStop` stay plain paths. Setup reads return both lists. No shell runs
+  the script, so an argument is never expanded or split.
+  `POST /api/v1/setups/:id/start` refuses (409) a setup with arguments when the
+  head's agent did not report the `scriptArgs` hello capability: an older agent
+  would drop the lists and run the bare script. Update the agent, then start.
+  Setups without arguments start on any agent. The refusal covers starts
+  only: before downgrading an agent or rolling the hub back, stop every setup
+  that carries arguments, because older code stops (and starts) the bare
+  script. Arguments are stored and shown
+  in plain text (setup reads, audit trail, run log) — never put a secret in one.
+- **Engine bearer token** (IRI-185, ADR-0026): `POST /api/v1/setups` accepts
+  an optional `apiKey`; `PATCH /api/v1/setups/:id` takes a string to replace
+  it, `null` to clear it, and keeps it when the field is absent. Visible ASCII
+  without spaces, 1–512 characters → `400` otherwise; `400` too when the hub
+  has no `ENCRYPTION_KEY`. The token is write-only: setup reads, SSE events and
+  the audit trail carry only `apiKeySet` (boolean). The hub sends it to the
+  head agent in `config-update` (`llmPorts[].apiKey`), where the LLM probe and
+  benchmarks present it as `Authorization: Bearer …` to the node's own engine.
+  It is never part of a job, a `bench-run` frame or a stored bench config.
+  The token is presented only while its setup is starting or running, and is
+  withdrawn when it stops. "Running" includes a setup the hub adopts because
+  something answers its port, so the token goes to whatever answers that port
+  on the head, whether Irori started it or not. Loopback targets only.
+  An early wizard save (staging transfers while editing) never changes it.
 - `POST /api/v1/setups/:id/start` refuses (409) when the setup resolves
   `MODEL_PATH` and the model is not staged on the head's local store — stage
   transfers first; the agent-side `modelctl path --local` refusal would only

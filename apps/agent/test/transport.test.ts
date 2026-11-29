@@ -176,6 +176,38 @@ it("reports scopeIsolation in the hello when the host supports scopes (ADR-0017)
   expect(server.hellos[0]!.scopeIsolation).toBe(true);
 });
 
+it("reports scriptArgs in the hello and hands a start frame's arguments to the driver in order (IRI-184)", async () => {
+  const server = await startFakeServer(30);
+  teardown.push(server.close);
+  const starts: unknown[][] = [];
+  const transport = makeTransport({
+    onSetupStart: async (...call) => {
+      starts.push(call);
+      return { ok: true, error: null };
+    },
+  });
+  transport.connect(server.url);
+  teardown.push(() => transport.stop());
+  await vi.waitFor(() => expect(server.hellos).toHaveLength(1));
+  expect(server.hellos[0]!.scriptArgs).toBe(true);
+
+  const frame = {
+    type: "setup-start",
+    setupId: randomUUID(),
+    runId: randomUUID(),
+    scriptStart: "/r/service.sh",
+    scriptStop: "/r/service.sh",
+    env: {},
+  };
+  server.broadcast({ ...frame, scriptStartArgs: ["start", "two words"], scriptStopArgs: ["stop"] });
+  // A hub that predates the fields sends neither: both lists read as empty.
+  server.broadcast({ ...frame, setupId: randomUUID() });
+  await vi.waitFor(() => expect(starts).toHaveLength(2));
+  expect(starts[0]![2]).toBe("/r/service.sh");
+  expect(starts[0]![7]).toEqual({ start: ["start", "two words"], stop: ["stop"] });
+  expect(starts[1]![7]).toEqual({ start: [], stop: [] });
+});
+
 it("reports the running bundle hash in the hello (IR-260)", async () => {
   const server = await startFakeServer(30);
   teardown.push(server.close);

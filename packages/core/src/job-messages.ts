@@ -3,6 +3,7 @@ import { storeModelSchema } from "./catalog.js";
 import { benchProgressMsgSchema, benchDoneMsgSchema } from "./bench.js";
 import { usageBatchMsgSchema, bodyRetentionSchema } from "./usage.js";
 import { logBatchMsgSchema } from "./logs.js";
+import { scriptArgsSchema } from "./setups.js";
 
 /** Server → agent: run one job (one active per node enforced by the server). */
 export const jobRequestMsgSchema = z.object({
@@ -58,6 +59,11 @@ export const setupStartMsgSchema = z.object({
   runId: z.string().uuid(),
   scriptStart: z.string().min(1),
   scriptStop: z.string().min(1),
+  /** IRI-184: argv entries after each script path. An agent that predates
+   *  them would drop the fields and run the bare script, so the hub sends a
+   *  non-empty list only to agents whose hello reports `scriptArgs`. */
+  scriptStartArgs: scriptArgsSchema.default([]),
+  scriptStopArgs: scriptArgsSchema.default([]),
   /** Env exports for the script (MODEL_NAME/PORT/EXTRA_ARGS). */
   env: z.record(z.string(), z.string()).default({}),
   /** When set, the agent resolves MODEL_PATH via `modelctl path --local`. */

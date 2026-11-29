@@ -17,6 +17,9 @@ const RECONNECT_MAX_MS = 30_000;
 export interface LlmPortConfig {
   port: number;
   host: string;
+  /** IRI-185: bearer token for this port; absent = none. Held in memory
+   *  only, and never part of a log line or a change-detection key. */
+  apiKey?: string;
 }
 
 /** Effective LLM probe runtime config (ports + cadence + detection-only flag). */
@@ -77,6 +80,7 @@ export interface AgentTransportOptions {
     env: Record<string, string>,
     modelPathName: string | null,
     capture: { proxyPort: number; retention: BodyRetention | null } | null,
+    args: { start: string[]; stop: string[] },
   ) => Promise<{ ok: boolean; error: string | null }>;
   onSetupStop?: (setupId: string, gracefulMs: number) => Promise<{ ok: boolean; error: string | null }>;
   onSetupStatus?: (setupId: string) => void;
@@ -134,6 +138,7 @@ export class AgentTransport {
     env: Record<string, string>,
     modelPathName: string | null,
     capture: { proxyPort: number; retention: BodyRetention | null } | null,
+    args: { start: string[]; stop: string[] },
   ) => Promise<{ ok: boolean; error: string | null }>;
   private readonly onSetupStop?: (setupId: string, gracefulMs: number) => Promise<{ ok: boolean; error: string | null }>;
   private readonly onSetupStatus?: (setupId: string) => void;
@@ -431,6 +436,8 @@ export class AgentTransport {
         // ADR-0017: host truth — evaluated lazily at hello time (the driver
         // is constructed after the transport; see the main.ts TDZ note).
         ...(this.getScopeIsolation?.() ? { scopeIsolation: true } : {}),
+        // IRI-184: this build passes script arguments to setup scripts.
+        scriptArgs: true,
         // IR-260: the running bundle's hash — absent on dev runs from
         // sources and on unreadable files; the hub then renders "unknown".
         ...(this.bundleSha256 !== null ? { bundleSha256: this.bundleSha256 } : {}),
@@ -504,12 +511,12 @@ export class AgentTransport {
         this.onBenchCancel?.(parsed.data.runId);
         break;
       case "setup-start": {
-        const { setupId, runId, scriptStart, scriptStop, env, modelPathName, capture } = parsed.data;
+        const { setupId, runId, scriptStart, scriptStop, scriptStartArgs, scriptStopArgs, env, modelPathName, capture } = parsed.data;
         if (this.onSetupStart === undefined) {
           this.sendAgentMsg({ type: "setup-ack", setupId, ok: false, error: "agent does not support setups" });
           break;
         }
-        void this.onSetupStart(setupId, runId, scriptStart, scriptStop, env, modelPathName, capture)
+        void this.onSetupStart(setupId, runId, scriptStart, scriptStop, env, modelPathName, capture, { start: scriptStartArgs, stop: scriptStopArgs })
           .then((result) => this.sendAgentMsg({ type: "setup-ack", setupId, ok: result.ok, error: result.error }))
           .catch((err: unknown) =>
             this.sendAgentMsg({
@@ -608,7 +615,7 @@ export class AgentTransport {
     if (this.ready) this.startSnapshotTimer();
 
     const serverConfig: LlmRuntimeConfig = {
-      llmPorts: msg.llmPorts.map((p) => ({ port: p.port, host: p.host })),
+      llmPorts: msg.llmPorts.map((p) => ({ port: p.port, host: p.host, ...(p.apiKey === undefined ? {} : { apiKey: p.apiKey }) })),
       llmCadenceMs: msg.llmCadenceMs,
       llmDetectOnly: msg.llmDetectOnly,
     };

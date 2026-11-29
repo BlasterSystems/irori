@@ -148,6 +148,10 @@ interface DriverRecord {
   runId: string;
   scriptStart: string;
   scriptStop: string;
+  /** IRI-184: argv entries after each script. Optional on disk: records
+   *  persisted before IRI-184 lack them and read as no arguments. */
+  scriptStartArgs?: string[];
+  scriptStopArgs?: string[];
   env: Record<string, string>;
   pid: number | null;
   pgid: number | null;
@@ -258,6 +262,12 @@ export const systemdScope: ScopeSurface = {
   },
 };
 
+/** IRI-184: a persisted argument list, tolerant of pre-IRI-184 records (no
+ *  field) and of a hand-edited state file (non-string entries dropped). */
+function recordArgs(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((arg): arg is string => typeof arg === "string") : [];
+}
+
 /** A cache user's serve execution context (IRI-045). */
 export interface ServeWrap {
   user: string;
@@ -271,14 +281,29 @@ export interface ServeWrap {
  * dereference them) and the ambient PATH (an engine needs more than
  * modelctl's 4-dir PATH). Without a wrap the script runs as the agent user
  * and the HOME fallback is injected at the env level instead.
+ *
+ * IRI-184: `args` follow the script as argv entries of their own. No shell
+ * sits between the agent and the script, so an argument is never expanded or
+ * split — `$(id)` reaches the script as those five characters.
  */
-export function serveSpawnArgv(script: string, wrap: ServeWrap | null, ambientPath: string | undefined): string[] {
-  if (wrap === null) return [script];
+export function serveSpawnArgv(
+  script: string,
+  wrap: ServeWrap | null,
+  ambientPath: string | undefined,
+  args: readonly string[] = [],
+): string[] {
+  if (wrap === null) return [script, ...args];
   return runuserWrap(wrap.user, wrap.home, {
     PATH: ambientPath ?? SYSTEMD_DEFAULT_PATH,
     USER: wrap.user,
     LOGNAME: wrap.user,
-  }, [script]);
+  }, [script, ...args]);
+}
+
+/** IRI-184: a script and its arguments as one log token list (JSON-quoted
+ *  when an argument holds whitespace, so the marker stays unambiguous). */
+export function describeCommand(script: string, args: readonly string[] = []): string {
+  return [script, ...args.map((arg) => (/^[\w@%+=:,./-]+$/.test(arg) ? arg : JSON.stringify(arg)))].join(" ");
 }
 
 /** Ephemeral free loopback port for the engine behind the capture proxy. */
@@ -491,6 +516,7 @@ export class SetupDriver {
     env: Record<string, string>,
     modelPathName: string | null,
     capture: { proxyPort: number; retention: BodyRetention | null } | null = null,
+    args: { start: readonly string[]; stop: readonly string[] } = { start: [], stop: [] },
   ): Promise<{ ok: boolean; error: string | null }> {
     const existing = this.records.get(setupId);
     if (existing && (this.children.has(setupId) || (existing.pgid !== null && groupAlive(existing.pgid)))) {
@@ -510,7 +536,7 @@ export class SetupDriver {
     this.mkLogDir();
     this.logPaths.set(setupId, join(this.deps.stateDir, LOG_DIR, `${setupId}-${runId}.log`));
     this.runIds.set(setupId, runId);
-    this.pushLog(setupId, `driver: starting ${scriptStart}`);
+    this.pushLog(setupId, `driver: starting ${describeCommand(scriptStart, args.start)}`);
     const startFailed = (error: string): { ok: false; error: string } => {
       this.pushLog(setupId, `driver: start failed: ${error}`);
       return { ok: false, error };
@@ -573,7 +599,7 @@ export class SetupDriver {
     }
 
     const logPath = this.logPaths.get(setupId) ?? join(this.deps.stateDir, LOG_DIR, `${setupId}-${runId}.log`);
-    const serviceArgv = serveSpawnArgv(scriptStart, wrap, process.env.PATH);
+    const serviceArgv = serveSpawnArgv(scriptStart, wrap, process.env.PATH, args.start);
     // ADR-0017: when systemd can host a transient scope, the script (and its
     // engine descendants) leave the agent unit's cgroup — an agent restart or
     // crash loop no longer kills the engine. The wrap costs nothing when
@@ -605,6 +631,8 @@ export class SetupDriver {
       runId,
       scriptStart,
       scriptStop,
+      scriptStartArgs: [...args.start],
+      scriptStopArgs: [...args.stop],
       env: finalEnv,
       pid: child.pid ?? null,
       pgid: child.pid ?? null, // detached → the child leads its own group
@@ -723,7 +751,7 @@ export class SetupDriver {
 
     let stopError: string | null = null;
     if (isExecutable(record.scriptStop)) {
-      this.pushLog(setupId, `driver: running stop script ${record.scriptStop}`);
+      this.pushLog(setupId, `driver: running stop script ${describeCommand(record.scriptStop, recordArgs(record.scriptStopArgs))}`);
       const { promise: scriptDone, resolve: settleScript } = Promise.withResolvers<void>();
       const exit = this.spawnStopScript(setupId, record, settleScript);
 
@@ -915,7 +943,9 @@ export class SetupDriver {
       typeof record.runUser === "string" && typeof record.runHome === "string"
         ? { user: record.runUser, home: record.runHome }
         : null;
-    const argv = serveSpawnArgv(record.scriptStop, wrap, process.env.PATH);
+    // IRI-184: the run's own stop arguments — a setup edited mid-run still
+    // stops with what it was started under.
+    const argv = serveSpawnArgv(record.scriptStop, wrap, process.env.PATH, recordArgs(record.scriptStopArgs));
     const env = { ...process.env, ...record.env };
     // Pre-IRI-045 records carry no HOME; the HOME-less agent unit would break
     // `set -u` stop scripts the same way the start did.

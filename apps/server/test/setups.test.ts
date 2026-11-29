@@ -24,6 +24,9 @@ import { STORE_LINK_HIDDEN_REASON, type InventoryStore, type Topology } from "@i
 const url = process.env.IRORI_TEST_DATABASE_URL;
 const d = url ? describe : describe.skip;
 
+/** IRI-185: the ADR-0002 key the service seals setup bearer tokens with. */
+const TEST_ENCRYPTION_KEY = "b".repeat(64);
+
 interface FakeJobView {
   id: string;
   nodeId: string;
@@ -48,6 +51,10 @@ interface Harness {
   repairing: Set<string>;
   /** IRI-177: fabric cabling — "mesh" (every pair), explicit pairs, or null (no topology). */
   fabric: { value: "mesh" | Array<[string, string]> | null };
+  /** IRI-184: nodes whose agent hello reported `scriptArgs`. */
+  scriptArgs: Set<string>;
+  /** The deps the service was built with, to build variants of it. */
+  deps: SetupsServiceDeps;
 }
 
 function makeHarness(db: DbHandle["db"], rings: Rings, sse: Pick<SseHub, "send">, store: NodeStore, owned: () => string[]): Harness {
@@ -62,6 +69,7 @@ function makeHarness(db: DbHandle["db"], rings: Rings, sse: Pick<SseHub, "send">
   const fabric: Harness["fabric"] = { value: "mesh" };
   const repairing = new Set<string>();
   const canceled: string[] = [];
+  const scriptArgs = new Set<string>();
   const fakeTopology = async (): Promise<Pick<Topology, "links" | "switches" | "nodes">> => {
     if (fabric.value === null) throw new Error("no topology");
     const all = await myNodes();
@@ -116,13 +124,15 @@ function makeHarness(db: DbHandle["db"], rings: Rings, sse: Pick<SseHub, "send">
       findModel: async (name) => catalog.get(name) ?? null,
       presentNodesFor: async (name) => [...(holders.get(name) ?? [])],
     },
+    supportsScriptArgs: (nodeId) => scriptArgs.has(nodeId),
+    encryptionKey: TEST_ENCRYPTION_KEY,
     getStoreView: async (nodeId) => storeViews.get(nodeId) ?? null,
     getSyncModelctlVersion: async () => pin.value,
     getTopology: fakeTopology,
     isPushBeingRepaired: (jobId) => repairing.has(jobId),
     log: () => {},
   };
-  return { service: createSetupsService(deps), sent, refreshed, online, created, holders, catalog, storeViews, pin, fabric, repairing, canceled };
+  return { service: createSetupsService(deps), sent, refreshed, online, created, holders, catalog, storeViews, pin, fabric, repairing, canceled, scriptArgs, deps };
 }
 
 interface Ids {
@@ -314,6 +324,260 @@ d("setups service", () => {
     const after = await ctx.service.get(setup.id);
     expect(after!.status).toBe("failed");
     expect(after!.lastError).toContain("not executable");
+  });
+
+  it("stores start/stop arguments and sends them only to an agent that passes them on (IRI-184)", async () => {
+    const service = "/home/me/recipes/pico/engine/server/service.sh";
+    const base = {
+      kind: "single" as const,
+      model: "m-args",
+      headNodeId: ids.head,
+      nodes: [],
+      scriptStart: service,
+      scriptStop: service,
+      env: { modelName: false, port: false, extraArgs: "", modelPath: false },
+    };
+    const setup = await ctx.service.create({ ...base, name: "args", port: 9031, scriptStartArgs: ["start", "two words"], scriptStopArgs: ["stop"] });
+    expect(setup.scriptStartArgs).toEqual(["start", "two words"]);
+    expect(setup.scriptStopArgs).toEqual(["stop"]);
+    expect((await ctx.service.get(setup.id))!.scriptStopArgs).toEqual(["stop"]);
+
+    // The head's agent predates arguments: starting would run the bare script.
+    const framesBefore = ctx.sent.filter((s) => (s.msg as { setupId?: string }).setupId === setup.id).length;
+    await expect(ctx.service.start(setup.id)).rejects.toBeInstanceOf(SetupStartError);
+    await expect(ctx.service.start(setup.id)).rejects.toThrow("predates start/stop command arguments");
+    expect(ctx.sent.filter((s) => (s.msg as { setupId?: string }).setupId === setup.id).length).toBe(framesBefore);
+    expect((await ctx.service.get(setup.id))!.status).toBe("stopped");
+
+    ctx.scriptArgs.add(ids.head);
+    try {
+      const starting = ctx.service.start(setup.id);
+      await waitFor(() => ctx.sent.some((s) => (s.msg as { type?: string }).type === "setup-start" && (s.msg as { setupId?: string }).setupId === setup.id));
+      ctx.service.onDriverAck({ type: "setup-ack", setupId: setup.id, ok: true, error: null }, ids.head);
+      await starting;
+      const frame = ctx.sent.find((s) => (s.msg as { type?: string }).type === "setup-start" && (s.msg as { setupId?: string }).setupId === setup.id)!;
+      expect(frame.msg).toMatchObject({ scriptStart: service, scriptStop: service, scriptStartArgs: ["start", "two words"], scriptStopArgs: ["stop"] });
+    } finally {
+      ctx.scriptArgs.delete(ids.head);
+    }
+
+    // A patch replaces the lists; leaving them out keeps them.
+    const patched = await ctx.service.patch(setup.id, { scriptStartArgs: ["start", "--fast"] });
+    expect(patched.scriptStartArgs).toEqual(["start", "--fast"]);
+    expect(patched.scriptStopArgs).toEqual(["stop"]);
+
+    // A setup without arguments starts on an old agent exactly as before.
+    const plain = await ctx.service.create({ ...base, name: "no-args", port: 9032, scriptStartArgs: [], scriptStopArgs: [] });
+    const plainStart = ctx.service.start(plain.id);
+    await waitFor(() => ctx.sent.some((s) => (s.msg as { type?: string }).type === "setup-start" && (s.msg as { setupId?: string }).setupId === plain.id));
+    ctx.service.onDriverAck({ type: "setup-ack", setupId: plain.id, ok: true, error: null }, ids.head);
+    await plainStart;
+    const plainFrame = ctx.sent.find((s) => (s.msg as { type?: string }).type === "setup-start" && (s.msg as { setupId?: string }).setupId === plain.id)!;
+    expect(plainFrame.msg).toMatchObject({ scriptStartArgs: [], scriptStopArgs: [] });
+
+    // A stored list the contract would refuse never starts as a bare script.
+    const broken = await ctx.service.create({ ...base, name: "broken-args", port: 9033, scriptStartArgs: ["start"], scriptStopArgs: [] });
+    await h.db.update(setups).set({ scriptStartArgs: ["start", 7] }).where(eq(setups.id, broken.id));
+    ctx.scriptArgs.add(ids.head);
+    try {
+      await expect(ctx.service.start(broken.id)).rejects.toThrow("not valid");
+    } finally {
+      ctx.scriptArgs.delete(ids.head);
+    }
+  });
+
+  describe("engine bearer token (IRI-185)", () => {
+    const base = {
+      kind: "single" as const,
+      model: "m-token",
+      nodes: [],
+      scriptStart: "/s/start.sh",
+      scriptStop: "/s/stop.sh",
+      scriptStartArgs: [],
+      scriptStopArgs: [],
+      env: { modelName: false, port: false, extraArgs: "", modelPath: false },
+    };
+    const start = async (id: string): Promise<void> => {
+      const before = ctx.sent.length;
+      const starting = ctx.service.start(id);
+      await waitFor(() => ctx.sent.slice(before).some((s) => (s.msg as { type?: string }).type === "setup-start" && (s.msg as { setupId?: string }).setupId === id));
+      ctx.service.onDriverAck({ type: "setup-ack", setupId: id, ok: true, error: null }, ids.head);
+      await starting;
+    };
+    const settle = async (id: string): Promise<void> => {
+      await ctx.service.onDriverEvent({ type: "setup-event", setupId: id, runId: null, state: "stopped", exitCode: 0, pid: null, pgid: null, error: null }, ids.head);
+      await waitFor(async () => (await ctx.service.get(id))!.status === "stopped");
+    };
+    const keys = (): Promise<Map<number, string>> => ctx.service.engineApiKeys(ids.head);
+
+    it("stores the token encrypted and never returns it", async () => {
+      const TOKEN = "sk-pico-Secret_123";
+      const setup = await ctx.service.create({ ...base, headNodeId: ids.head, name: "token", port: 9041, apiKey: TOKEN });
+      expect(setup.apiKeySet).toBe(true);
+      // Nothing the API serves carries the token.
+      expect(JSON.stringify(setup)).not.toContain(TOKEN);
+      expect(JSON.stringify(await ctx.service.get(setup.id))).not.toContain(TOKEN);
+      expect(JSON.stringify(await ctx.service.list())).not.toContain(TOKEN);
+      // At rest it is an AES-256-GCM envelope, not the token.
+      const [stored] = await h.db.select().from(setups).where(eq(setups.id, setup.id));
+      expect(stored!.apiKeyEnc).toMatch(/^v1:/);
+      expect(JSON.stringify(stored)).not.toContain(TOKEN);
+
+      // A patch that leaves the token out keeps it; null clears it.
+      expect((await ctx.service.patch(setup.id, { name: "token-renamed" })).apiKeySet).toBe(true);
+      expect((await ctx.service.patch(setup.id, { apiKey: null })).apiKeySet).toBe(false);
+      const [cleared] = await h.db.select().from(setups).where(eq(setups.id, setup.id));
+      expect(cleared!.apiKeyEnc).toBeNull();
+    });
+
+    it("presents the token only while the setup is starting or running, and tells the head at each change", async () => {
+      const setup = await ctx.service.create({ ...base, headNodeId: ids.head, name: "live-token", port: 9043, apiKey: "sk-live" });
+      // Saved but stopped: nothing listens for this setup, so no token goes out.
+      expect((await keys()).has(9043)).toBe(false);
+
+      let mark = ctx.refreshed.length;
+      await start(setup.id);
+      expect(ctx.refreshed.slice(mark)).toContain(ids.head);
+      expect((await keys()).get(9043)).toBe("sk-live");
+      // Another node's config never carries it.
+      expect((await ctx.service.engineApiKeys(ids.worker)).size).toBe(0);
+
+      // starting → running changes nothing the agent needs: no frame for it.
+      mark = ctx.refreshed.length;
+      rings.pushLlm(ids.head, { serverTimeMs: Date.now(), ports: [makeLlmPort({ port: 9043, host: "127.0.0.1", detected: true, model: "m-token" })] });
+      await ctx.service.tick();
+      expect((await ctx.service.get(setup.id))!.status).toBe("running");
+      expect(ctx.refreshed.length).toBe(mark);
+      expect((await keys()).get(9043)).toBe("sk-live");
+
+      // Replacing it takes effect on the next config-update, no restart.
+      mark = ctx.refreshed.length;
+      await ctx.service.patch(setup.id, { apiKey: "sk-rotated" });
+      expect(ctx.refreshed.slice(mark)).toContain(ids.head);
+      expect((await keys()).get(9043)).toBe("sk-rotated");
+
+      // A rename is not a token change and pushes nothing.
+      mark = ctx.refreshed.length;
+      await ctx.service.patch(setup.id, { name: "live-token-renamed" });
+      expect(ctx.refreshed.length).toBe(mark);
+
+      // Clearing it withdraws it.
+      mark = ctx.refreshed.length;
+      await ctx.service.patch(setup.id, { apiKey: null });
+      expect(ctx.refreshed.slice(mark)).toContain(ids.head);
+      expect((await keys()).has(9043)).toBe(false);
+
+      // Stopping withdraws it: the freed port must not be offered the token.
+      await ctx.service.patch(setup.id, { apiKey: "sk-again" });
+      expect((await keys()).get(9043)).toBe("sk-again");
+      // The engine is gone from the port before the driver reports the exit.
+      rings.pushLlm(ids.head, { serverTimeMs: Date.now(), ports: [makeLlmPort({ port: 9043, host: "127.0.0.1", detected: false, model: null })] });
+      mark = ctx.refreshed.length;
+      await settle(setup.id);
+      expect(ctx.refreshed.slice(mark)).toContain(ids.head);
+      expect((await keys()).has(9043)).toBe(false);
+    });
+
+    it("a stopped sibling on the same port never lends its token (review WARN 1-2)", async () => {
+      const withToken = await ctx.service.create({ ...base, headNodeId: ids.head, name: "sib-token", port: 9051, apiKey: "sk-sib" });
+      const plain = await ctx.service.create({ ...base, headNodeId: ids.head, name: "sib-plain", port: 9051 });
+      expect((await keys()).has(9051)).toBe(false);
+
+      // The token-less setup runs: its engine must not be sent the sibling's token,
+      // whatever was saved or touched last.
+      await start(plain.id);
+      await ctx.service.patch(withToken.id, { name: "sib-token-touched" });
+      expect((await keys()).has(9051)).toBe(false);
+      let mark = ctx.refreshed.length;
+      await settle(plain.id);
+      // Its stop still tells the head: a token exists on this port.
+      expect(ctx.refreshed.slice(mark)).toContain(ids.head);
+
+      // Now the token setup runs and gets its own token; writes to the stopped
+      // sibling (a rename, a refused start) change nothing.
+      mark = ctx.refreshed.length;
+      await start(withToken.id);
+      expect(ctx.refreshed.slice(mark)).toContain(ids.head);
+      expect((await keys()).get(9051)).toBe("sk-sib");
+      await ctx.service.patch(plain.id, { name: "sib-plain-touched" });
+      await expect(ctx.service.start(plain.id)).rejects.toBeInstanceOf(SetupStartError);
+      expect((await keys()).get(9051)).toBe("sk-sib");
+      await settle(withToken.id);
+      expect((await keys()).has(9051)).toBe(false);
+    });
+
+    it("a setup adopted on poll truth presents its token; stopping never does (second review)", async () => {
+      const setup = await ctx.service.create({ ...base, headNodeId: ids.head, name: "adopted", model: "adopted-model", port: 9053, apiKey: "sk-adopt" });
+      const pollReply = (): Promise<void> =>
+        ctx.service.onDriverEvent({ type: "setup-event", setupId: setup.id, runId: null, state: "stopped", exitCode: null, pid: null, pgid: null, error: null }, ids.head);
+
+      // Nothing answers the port: the driver poll leaves the row stopped.
+      await pollReply();
+      expect((await ctx.service.get(setup.id))!.status).toBe("stopped");
+      expect((await keys()).has(9053)).toBe(false);
+
+      // An engine answers behind its auth wall (started by hand): the hub's
+      // poll-truth rule adopts the setup as running, and its token goes out —
+      // that is how the probe gets to read the model.
+      rings.pushLlm(ids.head, { serverTimeMs: Date.now(), ports: [makeLlmPort({ port: 9053, host: "127.0.0.1", detected: true, model: null })] });
+      let mark = ctx.refreshed.length;
+      await pollReply();
+      expect((await ctx.service.get(setup.id))!.status).toBe("running");
+      expect(ctx.refreshed.slice(mark)).toContain(ids.head);
+      expect((await keys()).get(9053)).toBe("sk-adopt");
+
+      // Stop: from the moment the row is `stopping`, no token is presented.
+      mark = ctx.refreshed.length;
+      const stopping = ctx.service.stop(setup.id);
+      await waitFor(async () => (await ctx.service.get(setup.id))!.status === "stopping");
+      expect((await keys()).has(9053)).toBe(false);
+      expect(ctx.refreshed.slice(mark)).toContain(ids.head);
+      ctx.service.onDriverAck({ type: "setup-ack", setupId: setup.id, ok: true, error: null }, ids.head);
+      await stopping;
+      expect((await ctx.service.get(setup.id))!.status).toBe("stopped");
+      expect((await keys()).has(9053)).toBe(false);
+
+      // Inside the stop grace a stale "still answering" snapshot does not re-adopt it.
+      await pollReply();
+      expect((await ctx.service.get(setup.id))!.status).toBe("stopped");
+      expect((await keys()).has(9053)).toBe(false);
+
+      // Stop on the already-stopped row passes through `stopping` again:
+      // still no token, not even briefly.
+      const again = ctx.service.stop(setup.id);
+      await waitFor(async () => (await ctx.service.get(setup.id))!.status === "stopping");
+      expect((await keys()).has(9053)).toBe(false);
+      ctx.service.onDriverAck({ type: "setup-ack", setupId: setup.id, ok: true, error: null }, ids.head);
+      await again;
+    });
+
+    it("a live setup's token follows it to a new port", async () => {
+      const setup = await ctx.service.create({ ...base, headNodeId: ids.head, name: "mover", port: 9055, apiKey: "sk-move" });
+      await start(setup.id);
+      await ctx.service.patch(setup.id, { port: 9056 });
+      const moved = await keys();
+      expect(moved.get(9056)).toBe("sk-move");
+      expect(moved.has(9055)).toBe(false);
+      await settle(setup.id);
+    });
+
+    it("a token that cannot be decrypted is skipped, and none is stored without the hub key", async () => {
+      const setup = await ctx.service.create({ ...base, headNodeId: ids.head, name: "broken-token", port: 9061, apiKey: "sk-good" });
+      await start(setup.id);
+      expect((await keys()).get(9061)).toBe("sk-good");
+      await h.db.update(setups).set({ apiKeyEnc: "v1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }).where(eq(setups.id, setup.id));
+      expect((await keys()).has(9061)).toBe(false);
+      // The setup still reads; it reports a token as stored.
+      expect((await ctx.service.get(setup.id))!.apiKeySet).toBe(true);
+
+      const noKey = createSetupsService({ ...ctx.deps, encryptionKey: null });
+      await expect(noKey.create({ ...base, headNodeId: ids.head, name: "no-hub-key", port: 9062, apiKey: "sk-x" })).rejects.toBeInstanceOf(SetupInvalidError);
+      await expect(noKey.patch(setup.id, { apiKey: "sk-y" })).rejects.toThrow("ENCRYPTION_KEY");
+      expect((await noKey.engineApiKeys(ids.head)).size).toBe(0);
+      // Clearing needs no key.
+      expect((await noKey.patch(setup.id, { apiKey: null })).apiKeySet).toBe(false);
+      await settle(setup.id);
+    });
   });
 
   it("starts with env exports and modelPathName, then derives health from the probe", async () => {

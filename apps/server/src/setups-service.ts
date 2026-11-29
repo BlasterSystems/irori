@@ -12,6 +12,7 @@ import {
   rankPushSources,
   setupInfoSchema,
   setupNodeSchema,
+  scriptArgsSchema,
   transferStageSchema,
   type SetupAckMsg,
   type SetupCreateInput,
@@ -30,7 +31,7 @@ import {
   type InventoryStore,
   type Topology,
 } from "@irori/core";
-import { nodes, setupRuns, setups, setupTransfers, type Db, type NodeRecord } from "@irori/db";
+import { decryptSecret, encryptSecret, nodes, setupRuns, setups, setupTransfers, type Db, type NodeRecord } from "@irori/db";
 import type { Rings } from "./rings.js";
 import type { SseHub } from "./sse.js";
 import type { JobsService } from "./jobs-service.js";
@@ -83,6 +84,16 @@ export interface SetupsService {
   onPushRemediated(jobId: string, outcome: { retryJobId: string } | { reason: string }): Promise<void>;
   /** Re-attaches transfers that were running when the server restarted. */
   recover(): Promise<void>;
+  /**
+   * IRI-185 (ADR-0026): the bearer token per probed port of a head node, for
+   * its config-update. A token is presented only while its setup is starting
+   * or running; stopping and stopped setups present none. "Running" includes
+   * a setup the hub adopted because something answers its port (the IR-151
+   * poll-truth rule), so the token goes to whatever answers that port on the
+   * head — the setup's engine, started by Irori or by hand. A token that
+   * cannot be decrypted is skipped, never guessed.
+   */
+  engineApiKeys(nodeId: string): Promise<Map<number, string>>;
 }
 
 export interface SetupsServiceDeps {
@@ -94,6 +105,11 @@ export interface SetupsServiceDeps {
   online: () => ReadonlySet<string>;
   sendToNode: (nodeId: string, msg: unknown) => boolean;
   refreshNodeConfig: (nodeId: string) => Promise<boolean>;
+  /** IRI-185: ENCRYPTION_KEY hex (ADR-0002) for setup bearer tokens. Without
+   *  it a token cannot be saved and none is handed to agents. */
+  encryptionKey?: string | null;
+  /** IRI-184: the node's live agent passes script arguments (hello `scriptArgs`). */
+  supportsScriptArgs?: (nodeId: string) => boolean;
   jobs: Pick<JobsService, "create" | "cancel" | "findModel" | "presentNodesFor">;
   /** IRI-173: the node's latest inventory store view (null = no report). */
   getStoreView?: (nodeId: string) => Promise<InventoryStore | null>;
@@ -118,6 +134,9 @@ const DRIVER_POLL_EVERY = 3; // ticks
 /** Rows that may still own an engine on their head port (IR-155). */
 const LIVE_STATUS: Record<string, true> = { starting: true, running: true, stopping: true };
 const isLiveStatus = (status: string): boolean => LIVE_STATUS[status] === true;
+/** IRI-185 (ADR-0026): the statuses in which a setup's bearer token is handed
+ *  to its head's probe. Not `stopping`: a stop is already under way. */
+const presentsToken = (status: string): boolean => status === "starting" || status === "running";
 
 function iso(d: Date | null): string | null {
   return d === null ? null : d.toISOString();
@@ -134,6 +153,13 @@ function toNodes(raw: unknown): Array<{ nodeId: string; role: "worker" }> {
     const parsed = setupNodeSchema.safeParse(item);
     return parsed.success ? [parsed.data] : [];
   });
+}
+
+/** IRI-184: a stored argument list; anything the contract would refuse reads
+ *  as no arguments rather than failing every read of the row. */
+function toArgs(raw: unknown): string[] {
+  const parsed = scriptArgsSchema.safeParse(raw);
+  return parsed.success ? parsed.data : [];
 }
 
 function toStages(raw: unknown): TransferStage[] {
@@ -156,7 +182,10 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
       nodes: toNodes(row.nodes),
       scriptStart: row.scriptStart,
       scriptStop: row.scriptStop,
+      scriptStartArgs: toArgs(row.scriptStartArgs),
+      scriptStopArgs: toArgs(row.scriptStopArgs),
       env: envExportsSchema.parse(row.env),
+      apiKeySet: row.apiKeyEnc !== null,
       captureProxy: row.captureProxy === true,
       bodyRetention: row.bodyRetention === true,
       status: row.status,
@@ -233,7 +262,24 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
     return row.status as SetupStatus;
   };
 
+  /** IRI-185: re-send the head's config when a setup on that port holds a
+   *  bearer token — the set of tokens the probe should present may have
+   *  changed. A failed push is not an error here: the next hello carries it. */
+  const refreshIfTokenOnPort = async (headNodeId: string, port: number): Promise<void> => {
+    const onPort = await deps.db
+      .select({ apiKeyEnc: setups.apiKeyEnc })
+      .from(setups)
+      .where(and(eq(setups.headNodeId, headNodeId), eq(setups.port, port)));
+    if (onPort.some((s) => s.apiKeyEnc !== null)) await deps.refreshNodeConfig(headNodeId).catch(() => false);
+  };
+
   const updateRow = async (id: string, patch: Partial<typeof setups.$inferInsert>): Promise<void> => {
+    // IRI-185 (ADR-0026): a token is presented only while its setup is
+    // starting or running. The previous status comes from the in-memory mirror
+    // and is read and replaced in one synchronous step, so two writers cannot
+    // both act on the same "before" (a DB pre-read could). Unknown (first write
+    // since boot) counts as a change.
+    const previous = patch.status === undefined ? undefined : statusBySetup.get(id);
     if (patch.status !== undefined) {
       statusBySetup.set(id, patch.status);
       // IR-151: a settled stop arms the probe-truth grace (a pre-kill snapshot
@@ -242,6 +288,23 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
       else if (patch.status === "starting") stopSettledMs.delete(id);
     }
     await deps.db.update(setups).set({ ...patch, updatedAt: new Date() }).where(eq(setups.id, id));
+    // All status writes pass through here. Re-send the head's config when the
+    // write moves the setup into or out of {starting, running} and a setup on
+    // that port holds a token. A starting ↔ running flip changes nothing the
+    // agent needs, and must not send a frame each time. Best-effort: the
+    // status is already written, so a failed lookup is logged, not thrown.
+    if (patch.status !== undefined && (previous === undefined || presentsToken(previous) !== presentsToken(patch.status))) {
+      try {
+        const [row] = await deps.db
+          .select({ headNodeId: setups.headNodeId, port: setups.port })
+          .from(setups)
+          .where(eq(setups.id, id))
+          .limit(1);
+        if (row !== undefined) await refreshIfTokenOnPort(row.headNodeId, row.port);
+      } catch (err) {
+        deps.log?.(`setup ${id}: config refresh after a status change failed (${err instanceof Error ? err.message : String(err)}) — the next hello or status change re-sends it`);
+      }
+    }
   };
 
   // setupId → headNodeId cache. headNodeId is immutable post-create and setup
@@ -527,17 +590,29 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
     }
   };
 
-  const ensurePortAssigned = async (headNodeId: string, port: number): Promise<void> => {
+  /** Returns true when it pushed a fresh config-update to the head. */
+  const ensurePortAssigned = async (headNodeId: string, port: number): Promise<boolean> => {
     const [row] = await deps.db.select().from(nodes).where(eq(nodes.id, headNodeId)).limit(1);
-    if (!row) return;
+    if (!row) return false;
     const current = Array.isArray(row.llmPorts) ? (row.llmPorts as Array<{ port: number } | number>) : [];
     const ports = current.map((p) => (typeof p === "number" ? p : p.port));
-    if (ports.includes(port)) return;
+    if (ports.includes(port)) return false;
     await deps.db
       .update(nodes)
       .set({ llmPorts: [...ports, port].map((p) => ({ port: p, host: "127.0.0.1" })), updatedAt: new Date() })
       .where(eq(nodes.id, headNodeId));
     await deps.refreshNodeConfig(headNodeId);
+    return true;
+  };
+
+  /** IRI-185: a token as its stored envelope; null stays null. Saving a token
+   *  without the hub's ENCRYPTION_KEY is refused — never stored in the clear. */
+  const sealApiKey = (apiKey: string | null): string | null => {
+    if (apiKey === null) return null;
+    if (typeof deps.encryptionKey !== "string" || deps.encryptionKey.length === 0) {
+      throw new SetupInvalidError("the hub has no ENCRYPTION_KEY, so a bearer token cannot be stored");
+    }
+    return encryptSecret(deps.encryptionKey, apiKey);
   };
 
   /**
@@ -631,6 +706,9 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
           nodes: input.nodes,
           scriptStart: input.scriptStart,
           scriptStop: input.scriptStop,
+          scriptStartArgs: input.scriptStartArgs,
+          scriptStopArgs: input.scriptStopArgs,
+          apiKeyEnc: sealApiKey(input.apiKey ?? null),
           env: input.env,
           captureProxy: input.captureProxy,
           bodyRetention: input.bodyRetention,
@@ -642,6 +720,8 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
       // port push so its config-update carries the new role.
       await applyDerivedRoles([row.headNodeId, ...toNodes(row.nodes).map((n) => n.nodeId)]);
       // The head's LLM probe must watch the script-defined port from now on.
+      // (IRI-185: a new row is stopped, so its token is not presented yet —
+      // it goes out when the setup is started, through updateRow.)
       await ensurePortAssigned(row.headNodeId, row.port);
       return toInfo(row);
     },
@@ -660,6 +740,9 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
         ...(patch.nodes !== undefined ? { nodes: patch.nodes } : {}),
         ...(patch.scriptStart !== undefined ? { scriptStart: patch.scriptStart } : {}),
         ...(patch.scriptStop !== undefined ? { scriptStop: patch.scriptStop } : {}),
+        ...(patch.scriptStartArgs !== undefined ? { scriptStartArgs: patch.scriptStartArgs } : {}),
+        ...(patch.scriptStopArgs !== undefined ? { scriptStopArgs: patch.scriptStopArgs } : {}),
+        ...(patch.apiKey !== undefined ? { apiKeyEnc: sealApiKey(patch.apiKey) } : {}),
         ...(patch.env !== undefined ? { env: patch.env } : {}),
         ...(patch.captureProxy !== undefined ? { captureProxy: patch.captureProxy } : {}),
         ...(patch.bodyRetention !== undefined ? { bodyRetention: patch.bodyRetention } : {}),
@@ -671,9 +754,17 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
         const oldIds = toNodes(row.nodes).map((n) => n.nodeId);
         await applyDerivedRoles([row.headNodeId, ...oldIds, ...patch.nodes.map((n) => n.nodeId)]);
       }
+      let pushed = false;
       if (patch.port !== undefined && patch.port !== row.port) {
-        await ensurePortAssigned(row.headNodeId, patch.port);
+        pushed = await ensurePortAssigned(row.headNodeId, patch.port);
       }
+      // IRI-185: a changed token, or a live setup moving between ports, takes
+      // effect on the next probe — no agent restart. Unconditional on purpose:
+      // which token a port presents depends on its siblings too, and a spare
+      // config-update costs nothing.
+      const tokenTouched = patch.apiKey !== undefined && (patch.apiKey !== null || row.apiKeyEnc !== null);
+      const portMoved = patch.port !== undefined && patch.port !== row.port;
+      if ((tokenTouched || portMoved) && !pushed) await deps.refreshNodeConfig(row.headNodeId);
       const [updated] = await deps.db.select().from(setups).where(eq(setups.id, id)).limit(1);
       return toInfoWithRun(updated!);
     },
@@ -686,6 +777,8 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
       }
       await deps.db.delete(setups).where(eq(setups.id, id));
       headBySetup.delete(id);
+      // (IRI-185: only a stopped setup can be removed, and a stopped setup's
+      // token is not being presented — nothing to withdraw.)
       // IRI-050: freed members re-derive over the surviving setups — a node
       // still claimed elsewhere keeps its role (head-over-worker precedence).
       await applyDerivedRoles([row.headNodeId, ...toNodes(row.nodes).map((n) => n.nodeId)]);
@@ -706,6 +799,24 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
         const head = await deps.getNode(row.headNodeId);
         throw new SetupStartError(
           `port ${row.port} on ${head?.name ?? "the head node"} is already served by setup "${rival.name}" — stop it first, or pick another port`,
+        );
+      }
+
+      // IRI-184: an agent that predates script arguments would drop them and
+      // run the bare script (`service.sh` with no subcommand). Refuse instead.
+      // Reads tolerate a malformed stored list; a start must not, because
+      // dropping the list is the same silent bare-script run.
+      const storedStart = scriptArgsSchema.safeParse(row.scriptStartArgs);
+      const storedStop = scriptArgsSchema.safeParse(row.scriptStopArgs);
+      if (!storedStart.success || !storedStop.success) {
+        throw new SetupStartError("the stored start/stop command arguments are not valid — edit the setup and save it again");
+      }
+      const startArgs = storedStart.data;
+      const stopArgs = storedStop.data;
+      if ((startArgs.length > 0 || stopArgs.length > 0) && deps.supportsScriptArgs?.(row.headNodeId) !== true) {
+        const head = await deps.getNode(row.headNodeId);
+        throw new SetupStartError(
+          `the agent on ${head?.name ?? "the head node"} predates start/stop command arguments — update the agent, then start`,
         );
       }
 
@@ -741,6 +852,8 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
         runId,
         scriptStart: row.scriptStart,
         scriptStop: row.scriptStop,
+        scriptStartArgs: startArgs,
+        scriptStopArgs: stopArgs,
         env,
         modelPathName: envCfg.modelPath ? row.model : null,
         capture:
@@ -1247,6 +1360,49 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
       if (liveTransfers.get(ref.transferId) === live && stage.status === "running") {
         await persistStages(ref.transferId, live.stages, "running", false);
       }
+    },
+
+    async engineApiKeys(nodeId) {
+      const keys = new Map<number, string>();
+      if (typeof deps.encryptionKey !== "string" || deps.encryptionKey.length === 0) return keys;
+      const rows = (
+        await deps.db
+          .select({
+            id: setups.id,
+            port: setups.port,
+            status: setups.status,
+            apiKeyEnc: setups.apiKeyEnc,
+            lastStartedAt: setups.lastStartedAt,
+            createdAt: setups.createdAt,
+          })
+          .from(setups)
+          .where(eq(setups.headNodeId, nodeId))
+      ).filter((row) => presentsToken(row.status));
+      // One live setup per head port is the rule (IR-155). Rows that predate
+      // it can still share one: the most recent start wins, then the newest row.
+      const owners = new Map<number, (typeof rows)[number]>();
+      const rank = (r: (typeof rows)[number]): [number, number] => [r.lastStartedAt?.getTime() ?? -1, r.createdAt.getTime()];
+      for (const row of rows) {
+        const current = owners.get(row.port);
+        if (current === undefined) {
+          owners.set(row.port, row);
+          continue;
+        }
+        const [a, b] = [rank(row), rank(current)];
+        if (a[0] > b[0] || (a[0] === b[0] && a[1] > b[1])) owners.set(row.port, row);
+      }
+      for (const [port, owner] of owners) {
+        if (owner.apiKeyEnc === null) continue;
+        try {
+          keys.set(port, decryptSecret(deps.encryptionKey, owner.apiKeyEnc));
+        } catch {
+          // A rotated ENCRYPTION_KEY or a damaged envelope: the probe goes
+          // without a token (the setup reads as it would with none) and the
+          // operator re-enters it. The reason is logged without the envelope.
+          deps.log?.(`setup ${owner.id}: stored bearer token cannot be decrypted — re-enter it in the setup`);
+        }
+      }
+      return keys;
     },
 
     async recover() {

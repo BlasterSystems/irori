@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { engineApiKeySchema } from "./llm.js";
 
 /**
  * Serving setups (M5, SPEC §7): one script pair on the head owns ports and
@@ -38,6 +39,26 @@ export type SetupNode = z.infer<typeof setupNodeSchema>;
 
 export const MAX_SETUP_NODES = 8;
 
+export const MAX_SCRIPT_ARGS = 16;
+export const MAX_SCRIPT_ARG_LENGTH = 256;
+
+/**
+ * IRI-184: ordered arguments for a start/stop script (`service.sh start`).
+ * They reach the script as argv entries, never through a shell, so nothing in
+ * them is expanded. Control characters are refused (C0, C1 and the Unicode
+ * line separators): a NUL cannot ride an argv at all, and anything a viewer
+ * breaks lines on would split the driver's one-line log markers.
+ */
+export const scriptArgsSchema = z
+  .array(
+    z
+      .string()
+      .min(1)
+      .max(MAX_SCRIPT_ARG_LENGTH)
+      .refine((arg) => !/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(arg), "arguments cannot contain control characters"),
+  )
+  .max(MAX_SCRIPT_ARGS);
+
 /** Setup record as served by the API. */
 export const setupInfoSchema = z.object({
   id: z.string().uuid(),
@@ -52,7 +73,13 @@ export const setupInfoSchema = z.object({
   nodes: z.array(setupNodeSchema).max(MAX_SETUP_NODES - 1).default([]),
   scriptStart: z.string().min(1),
   scriptStop: z.string().min(1),
+  /** IRI-184: argv entries passed after each script path. */
+  scriptStartArgs: scriptArgsSchema.default([]),
+  scriptStopArgs: scriptArgsSchema.default([]),
   env: envExportsSchema.default({ modelName: false, port: false, extraArgs: "", modelPath: false }),
+  /** IRI-185: whether a bearer token is stored for this setup. The token
+   *  itself is write-only and never part of any read. */
+  apiKeySet: z.boolean().default(false),
   /** M8: engine traffic is served through the agent's capture proxy. */
   captureProxy: z.boolean().default(false),
   /** IR-52: store (deduped) request/response bodies for captured requests. */
@@ -80,7 +107,12 @@ export const setupCreateSchema = z.object({
   nodes: z.array(setupNodeSchema).max(MAX_SETUP_NODES - 1).default([]),
   scriptStart: z.string().min(1).max(1024),
   scriptStop: z.string().min(1).max(1024),
+  scriptStartArgs: scriptArgsSchema.default([]),
+  scriptStopArgs: scriptArgsSchema.default([]),
   env: envExportsSchema.default({ modelName: false, port: false, extraArgs: "", modelPath: false }),
+  /** IRI-185: bearer token Irori presents to this setup's engine (probe,
+   *  benchmarks). Write-only; null or absent = none. */
+  apiKey: engineApiKeySchema.nullable().optional(),
   /** M8: route the declared port through the agent capture proxy (ADR-0008). */
   captureProxy: z.boolean().default(false),
   /** IR-52: store deduped request/response bodies (requires captureProxy). */
@@ -94,6 +126,10 @@ export const setupPatchSchema = z.object({
   nodes: z.array(setupNodeSchema).max(MAX_SETUP_NODES - 1).optional(),
   scriptStart: z.string().min(1).max(1024).optional(),
   scriptStop: z.string().min(1).max(1024).optional(),
+  scriptStartArgs: scriptArgsSchema.optional(),
+  scriptStopArgs: scriptArgsSchema.optional(),
+  /** IRI-185: a string replaces the token, null clears it, absent keeps it. */
+  apiKey: engineApiKeySchema.nullable().optional(),
   env: envExportsSchema.optional(),
   captureProxy: z.boolean().optional(),
   bodyRetention: z.boolean().optional(),

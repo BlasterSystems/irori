@@ -71,6 +71,70 @@ it("carries the hub modelctl pin in the hello config-update (IR-105)", async () 
   ws.close();
 });
 
+it("learns the scriptArgs capability from each hello, and forgets it when a later hello omits it (IRI-184)", async () => {
+  const { url, created, hub } = await setup();
+  const connect = async (extra: Record<string, unknown>): Promise<WebSocket> => {
+    const ws = new WebSocket(url);
+    await opened(ws);
+    const reply = nextMessage(ws);
+    ws.send(JSON.stringify({ ...(JSON.parse(hello(created.token)) as Record<string, unknown>), ...extra }));
+    expect(await reply).toMatchObject({ type: "hello-ok" });
+    return ws;
+  };
+  expect(hub.supportsScriptArgs(created.id)).toBe(false);
+  const capable = await connect({ scriptArgs: true });
+  expect(hub.supportsScriptArgs(created.id)).toBe(true);
+  capable.close();
+  // The same node reconnects on a bundle that predates script arguments.
+  const older = await connect({});
+  expect(hub.supportsScriptArgs(created.id)).toBe(false);
+  older.close();
+});
+
+it("puts each port's bearer token in the config-update, and only there (IRI-185)", async () => {
+  const { url, created, fake } = await setup({
+    getEngineApiKeys: async (nodeId) => (nodeId === created.id ? new Map([[8080, "sk-pico"], [8082, "sk-elsewhere"]]) : new Map()),
+  });
+  // The row holds assignments as the real store writes them.
+  (await fake.store.get(created.id))!.llmPorts = [
+    { port: 8080, host: "127.0.0.1" },
+    { port: 8081, host: "127.0.0.1" },
+    // A port pointed at another machine never carries a token.
+    { port: 8082, host: "10.0.0.9" },
+  ];
+  const ws = new WebSocket(url);
+  await opened(ws);
+  ws.send(hello(created.token));
+  const reply = nextMessage(ws);
+  const config = nextMessage(ws);
+  expect(await reply).toMatchObject({ type: "hello-ok" });
+  const msg = (await config) as { type: string; llmPorts: Array<{ port: number; host: string; apiKey?: string }> };
+  expect(msg.type).toBe("config-update");
+  expect(msg.llmPorts).toEqual([
+    { port: 8080, host: "127.0.0.1", apiKey: "sk-pico" },
+    { port: 8081, host: "127.0.0.1" },
+    { port: 8082, host: "10.0.0.9" },
+  ]);
+  ws.close();
+});
+
+it("still sends the probe ports when the token read fails (IRI-185)", async () => {
+  const { url, created, fake } = await setup({
+    getEngineApiKeys: async () => {
+      throw new Error("db down");
+    },
+  });
+  (await fake.store.get(created.id))!.llmPorts = [{ port: 8080, host: "127.0.0.1" }];
+  const ws = new WebSocket(url);
+  await opened(ws);
+  ws.send(hello(created.token));
+  const reply = nextMessage(ws);
+  const config = nextMessage(ws);
+  await reply;
+  expect(await config).toMatchObject({ type: "config-update", llmPorts: [{ port: 8080, host: "127.0.0.1" }] });
+  ws.close();
+});
+
 it("IR-272: onNodeOnline fires only after the hello config-update is on the wire", async () => {
   // The provisioner dispatches its inventory from onNodeOnline: a job frame
   // ahead of the config-update would run before the agent knows its cache user.
