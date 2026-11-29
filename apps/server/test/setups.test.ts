@@ -604,7 +604,15 @@ d("setups service", () => {
         rings.pushLlm(ids.head, { serverTimeMs: later, ports: [makeLlmPort({ port: 9057, host: "127.0.0.1", detected: true, model: "someone-else-7b" })] });
         await ctx.service.tick();
         expect((await keys()).has(9057)).toBe(false);
-        // Unreadable again → lent again.
+        // Without the token it reads unreadable again — but this engine was
+        // shown not to be the lender's: no new loan, tick after tick.
+        rings.pushLlm(ids.head, { serverTimeMs: later, ports: [makeLlmPort({ port: 9057, host: "127.0.0.1", detected: true, model: null })] });
+        await ctx.service.tick();
+        await ctx.service.tick();
+        expect((await keys()).has(9057)).toBe(false);
+        // Once that engine goes away, the next unreadable engine may be lent to.
+        rings.pushLlm(ids.head, { serverTimeMs: later, ports: [makeLlmPort({ port: 9057, host: "127.0.0.1", detected: false, model: null })] });
+        await ctx.service.tick();
         rings.pushLlm(ids.head, { serverTimeMs: later, ports: [makeLlmPort({ port: 9057, host: "127.0.0.1", detected: true, model: null })] });
         await ctx.service.tick();
         expect((await keys()).get(9057)).toBe("sk-lend");
@@ -959,6 +967,33 @@ d("setups service", () => {
     await poll(glm.id);
     expect((await ctx.service.get(glm.id))!.status).toBe("stopped");
     await h.db.delete(setups).where(inArray(setups.id, [glm.id, ds.id]));
+  });
+
+  it("a setup whose process is gone does not keep an engine its parked sibling declares exactly (review N1)", async () => {
+    const base = {
+      kind: "single" as const,
+      headNodeId: ids.head,
+      nodes: [],
+      scriptStart: "/s/start.sh",
+      scriptStop: "/s/stop.sh",
+      env: { modelName: false, port: false, extraArgs: "", modelPath: false },
+    };
+    const loose = await ctx.service.create({ ...base, name: "qwen-loose", model: "Qwen3", port: 9188 });
+    const exact = await ctx.service.create({ ...base, name: "qwen-exact", model: "Qwen3-32B", port: 9188 });
+    const starting = ctx.service.start(loose.id);
+    await waitFor(() => ctx.sent.some((s) => (s.msg as { type?: string }).type === "setup-start" && (s.msg as { setupId?: string }).setupId === loose.id));
+    ctx.service.onDriverAck({ type: "setup-ack", setupId: loose.id, ok: true, error: null }, ids.head);
+    await starting;
+    // Killed by hand; qwen3-32b started by hand on the port.
+    rings.pushLlm(ids.head, { serverTimeMs: Date.now(), ports: [makeLlmPort({ port: 9188, host: "127.0.0.1", detected: true, model: "qwen3-32b" })] });
+    const poll = (id: string) =>
+      ctx.service.onDriverEvent({ type: "setup-event", setupId: id, runId: null, state: "stopped", exitCode: null, pid: null, pgid: null, error: null }, ids.head);
+    await poll(loose.id);
+    expect((await ctx.service.get(loose.id))!.status).toBe("stopped");
+    await poll(exact.id);
+    expect((await ctx.service.get(exact.id))!.status).toBe("running");
+    expect((await ctx.service.get(exact.id))!.health).toBe("healthy");
+    await h.db.delete(setups).where(inArray(setups.id, [loose.id, exact.id]));
   });
 
   it("start adopts an engine already serving the setup's model and refuses an unmanaged one (IRI-186/187)", async () => {

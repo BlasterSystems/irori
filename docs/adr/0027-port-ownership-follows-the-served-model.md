@@ -2,7 +2,7 @@
 
 - **Status:** Proposed
 - **Date:** 2026-11-29
-- **Decision owners:** Not assigned
+- **Decision owners:** Owner (implementation gate pending, IR-303)
 - **Scope:** Serving setups: status from probe truth, port ownership (hub and web), save/start port rules, bearer-token delivery to the probe
 - **Tags:** serving, setups, probe, security, secrets, agent
 - **Supersedes:** None
@@ -80,13 +80,13 @@ This brings back adoption that ignores which engine is answering, the fault this
 
 ### Neutral
 
-- No schema or agent change. The loan state is in hub memory and is rebuilt on the first tick after a restart.
+- No schema change. The agent changes only in that its probe clears a stale model id (shipped as a normal agent bundle update). The loan state, including refused loans, is in hub memory and is rebuilt on the first tick after a restart.
 
 ### Risks and mitigations
 
 - **Stale model from the agent.** The probe kept a model id across engines, so a new engine was reported under the old one's name. The agent now clears the model at every detection and when an engine goes away. This is covered by an agent test, and the dev deploy ships it.
 - **Probe lag after a model swap.** A just-stopped engine can show in up to three passes. The health watcher never stops a row; lending and Start's engine check skip stopping and settling ports.
-- **Rollback.** Reverting is safe: there is no schema change, and the loan state is in hub memory. An older agent still reports a stale model, which only weakens attribution.
+- **Rollback.** Reverting is safe: there is no schema change, and the loan state is in hub memory. A node still on an older agent keeps reporting a stale model. That restores the original fault for that node: the previous setup can read running on a new token-protected engine. Update the agent bundle on every head along with the hub.
 
 ## Implementation and validation
 

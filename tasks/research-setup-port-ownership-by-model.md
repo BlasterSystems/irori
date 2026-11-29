@@ -107,7 +107,7 @@ Options:
 - The GLM token stops going to port 8081 once GLM reads stopped. Covered by a `probeTokens` test.
 - Rewrite the tests at `setups.test.ts:625-637` and `:708-714`, which today assert the old poll-truth foreign→running behaviour.
 
-**Deploy:** hub and web only. No agent change, no migration. Rollback is a plain revert.
+**Deploy:** hub, web and agent bundle (probe fix). No migration. Rollback is a plain revert.
 
 ## Risks and open questions
 1. **Substring model matching** (`modelIdMatches`) could make two similar names both "match" (for example `GLM-5.3-Flash` vs `GLM-5.3-Flash-EXL3`). Proposed default: prefer an exact normalized match, then substring, then most-recent-start.

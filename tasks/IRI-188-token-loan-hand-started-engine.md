@@ -15,7 +15,7 @@ Ticket: [IR-306](https://blastersystems.atlassian.net/browse/IR-306). ADR-0027 a
 
 ## Deployment
 
-Hub and web only. No agent change, no migration. The loan state lives in hub memory and is rebuilt on the first tick after a restart.
+Hub, web and agent (probe clears a stale model). No migration. The loan state lives in hub memory and is rebuilt on the first tick after a restart; update the agent on every head.
 
 ## Review
 

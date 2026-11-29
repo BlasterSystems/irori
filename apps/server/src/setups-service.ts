@@ -548,6 +548,9 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
     headNodeId: string,
     port: number,
     probeModel: string | null,
+    /** A row whose driver just reported its process gone: not live, whatever
+     *  its stored status (it must not keep an engine by being "running"). */
+    processGoneId: string | null = null,
   ): Promise<typeof setups.$inferSelect | null> => {
     const rows = await deps.db
       .select()
@@ -556,7 +559,7 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
     return pickPortEngineOwner(probeModel, rows, (r) => ({
       model: r.model,
       lastStartedAtMs: r.lastStartedAt?.getTime() ?? null,
-      live: isLiveStatus(r.status),
+      live: r.id !== processGoneId && isLiveStatus(r.status),
     }));
   };
 
@@ -581,11 +584,18 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
    * name. Recomputed each tick; a change re-sends the head's config.
    */
   const lentPorts = new Map<string, Map<number, string>>();
+  /** head → port → `lenderId:envelope` refused because the engine's model read
+   *  as one the lender does not declare. Not lent again until the engine goes
+   *  away or the lender's token changes (ends the lend → read → withdraw loop). */
+  const refusedLoans = new Map<string, Map<number, string>>();
 
   const recomputeLending = async (headNodeId: string, rows: Array<typeof setups.$inferSelect>): Promise<void> => {
     const onHead = rows.filter((r) => r.headNodeId === headNodeId);
     const previous = lentPorts.get(headNodeId) ?? new Map<number, string>();
     const next = new Map<number, string>();
+    const refused = refusedLoans.get(headNodeId) ?? new Map<number, string>();
+    refusedLoans.set(headNodeId, refused);
+    const refusalKey = (r: { id: string; apiKeyEnc: string | null }): string => `${r.id}:${r.apiKeyEnc ?? ""}`;
     for (const port of new Set(onHead.filter((r) => r.apiKeyEnc !== null).map((r) => r.port))) {
       const onPort = onHead.filter((r) => r.port === port);
       // Never while a stop is under way or settling: the engine answering is
@@ -595,9 +605,17 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
       // A live setup with its own token presents it; no loan.
       if (live.some((r) => r.apiKeyEnc !== null)) continue;
       const snap = latestPortSnap(headNodeId, port);
-      if (snap?.detected !== true) continue;
-      const eligible = onPort.filter((r) => r.apiKeyEnc !== null && (r.status === "stopped" || r.status === "failed"));
+      if (snap?.detected !== true) {
+        refused.delete(port); // the engine went away: a new one may be lent to
+        continue;
+      }
+      const eligible = onPort.filter(
+        (r) => r.apiKeyEnc !== null && (r.status === "stopped" || r.status === "failed") && refused.get(port) !== refusalKey(r),
+      );
       const kept = eligible.find((r) => r.id === previous.get(port));
+      if (kept !== undefined && modelKnown(snap.model) && !modelIdMatches(snap.model, kept.model)) {
+        refused.set(port, refusalKey(kept));
+      }
       // A standing loan holds while the engine answers — the model reads
       // BECAUSE of it — unless the model now reads as one the lender does not
       // declare: the token was opening someone else's engine.
@@ -1102,7 +1120,9 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
           status = "starting";
           break;
         case "running":
-          status = health === "healthy" ? "running" : "starting";
+          // A running row stays running on a health flag (a stale snapshot
+          // after a model swap must not read as a fresh start).
+          status = health === "healthy" || row.status === "running" ? "running" : "starting";
           break;
         case "stopped": {
           // The start script completed on its own or a poll reported: only a
@@ -1136,7 +1156,7 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
             // never "running" on a foreign engine. A row that was already
             // running keeps an engine whose model cannot be read (an engine
             // behind a token it does not hold reads as detected, model unread).
-            const owner = snap?.detected === true ? await portOwner(row.headNodeId, row.port, snap.model) : null;
+            const owner = snap?.detected === true ? await portOwner(row.headNodeId, row.port, snap.model, row.id) : null;
             const mine = !inStopGrace && snap !== null && snap.detected && owner?.id === row.id;
             if (mine && modelIdMatches(snap.model, row.model)) {
               status = "running";

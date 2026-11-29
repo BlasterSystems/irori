@@ -101,7 +101,7 @@ token, and no stop is under way on that port, the hub lends the token of the
 most recently created stopped setup on that port to the probe, and to
 benchmarks against that port. Once the model reads, the setup that declares it
 adopts the engine and presents its own token. If the model reads as one the
-lender does not declare, the loan ends. Put a token only on a setup whose port
+lender does not declare, the loan ends and is not offered to that engine again. Put a token only on a setup whose port
 you control on that node.
 
 It is stored encrypted under `ENCRYPTION_KEY`, is never returned by the API
