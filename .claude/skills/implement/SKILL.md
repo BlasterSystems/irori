@@ -26,6 +26,7 @@ Resolve the ticket key and tracker the same way as the `research` skill: explici
 11. **Security check**: apply the `security-check` skill to the diff. Fix every CRITICAL finding before committing.
     Then get an independent adversarial review of the diff with the `quality-review` skill, run in a fresh read-only context. Resolve every `BLOCK` finding.
 12. **Review section** in the task file: summary, decisions, limitations, deploy notes, validation evidence.
+    **Version:** when the change ships behaviour, bump the lockstep SemVer version and add the `CHANGELOG.md` entry, per the versioning rule in `docs/RELEASING.md` (fix → PATCH, feature → MINOR, incompatible → MAJOR). Bump once per pull request, above the version on `main`. Docs-, test- and process-only changes do not bump.
 13. **Commit** with the `commit` skill on the feature branch. For an epic run, commit once per finished ticket on one branch; never batch several tickets into one commit.
 14. **Pull request**: push and open a pull request whose title references the ticket and whose body links the ticket and the task file. Record the adversarial review verdict in the pull request, and never merge with an unresolved `BLOCK` finding.
 15. **Never deploy from this skill.** Deployments use the `deploy-dev` and `deploy-prd` skills when the user asks.

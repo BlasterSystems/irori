@@ -98,7 +98,8 @@ Deployments follow `docs/DEPLOYMENT.md`. Deploy-affecting changes name an artifa
 - Confirm generated configuration still validates.
 - Provide a concise summary of changes, validation, and remaining risks.
 - Before tagging a release that touches security-relevant surfaces, run the scoped release-gate audit described in `docs/SECURITY_AUDIT.md`.
-- For a version bump or release, follow `docs/RELEASING.md` with the `semantic-versioning` skill; obtain explicit confirmation before creating the release commit or tag.
+- Every pull request that changes shipped behaviour bumps the SemVer version (fix → PATCH, feature → MINOR, incompatible → MAJOR; lockstep `package.json` files plus a `CHANGELOG.md` entry). See the versioning rule in `docs/RELEASING.md`. The hub and agent versions of every deployed build must identify its features and fixes.
+- For a release, follow `docs/RELEASING.md` with the `semantic-versioning` skill; obtain explicit confirmation before creating the release commit or tag.
 
 ## 9. Ticket lifecycle
 
