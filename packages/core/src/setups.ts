@@ -232,6 +232,74 @@ export function modelIdMatches(probeModel: string | null | undefined, setupModel
   return a.length > 0 && b.length > 0 && (a.includes(b) || b.includes(a));
 }
 
+/** The last path segment of a model id, lower-cased (`org/Name` → `name`). */
+function modelTail(id: string): string {
+  const t = id.trim().toLowerCase();
+  const tail = t.split("/").pop() ?? t;
+  return tail.length > 0 ? tail : t;
+}
+
+/** True when the probe-reported model id names exactly the setup's model
+ *  (case-insensitive; an `org/` prefix on either side is ignored). */
+export function modelIdExact(probeModel: string | null | undefined, setupModel: string): boolean {
+  if (!probeModel || probeModel.trim().length === 0 || setupModel.trim().length === 0) return false;
+  return modelTail(probeModel) === modelTail(setupModel);
+}
+
+/** What the port-owner rule reads from a setup row. */
+export interface PortOwnerView {
+  /** The setup's declared model; absent when the caller does not know it. */
+  model?: string | null;
+  /** Epoch ms of the row's last start; null when it never started. */
+  lastStartedAtMs: number | null;
+}
+
+/**
+ * IRI-187: which of the setups declaring one head port owns the engine that
+ * answers it. The probe names the engine's model, so ownership follows it:
+ *
+ *  - a known probe model goes to the setup that declares it — an exact match
+ *    before a substring one; among equals the most recent start wins and a
+ *    never-started row is still eligible (a hand-started engine is adopted by
+ *    the setup that describes it). A known model that no setup declares is
+ *    owned by none: it is an unmanaged engine, never "a wrong engine" of
+ *    whichever setup ran last.
+ *  - with no readable model (an auth-protected engine without its token, a
+ *    backend that does not name its model) or no candidate model to compare,
+ *    the IR-155 rule stands: the most recent start owns it, a row that never
+ *    started owns nothing.
+ */
+export function pickPortEngineOwner<T>(
+  probeModel: string | null | undefined,
+  candidates: readonly T[],
+  view: (candidate: T) => PortOwnerView,
+): T | null {
+  const newest = (rows: readonly T[]): T | null => {
+    let best: T | null = null;
+    let bestMs = Number.NEGATIVE_INFINITY;
+    for (const row of rows) {
+      const ms = view(row).lastStartedAtMs ?? Number.NEGATIVE_INFINITY;
+      if (best === null || ms > bestMs) {
+        best = row;
+        bestMs = ms;
+      }
+    }
+    return best;
+  };
+  const known = typeof probeModel === "string" && probeModel.trim().length > 0;
+  const comparable = candidates.filter((c) => {
+    const m = view(c).model;
+    return typeof m === "string" && m.trim().length > 0;
+  });
+  if (known && comparable.length > 0) {
+    const exact = comparable.filter((c) => modelIdExact(probeModel, view(c).model!));
+    if (exact.length > 0) return newest(exact);
+    const loose = comparable.filter((c) => modelIdMatches(probeModel, view(c).model!));
+    return loose.length > 0 ? newest(loose) : null;
+  }
+  return newest(candidates.filter((c) => view(c).lastStartedAtMs !== null));
+}
+
 /**
  * Chip state shown on cards: the driver axis crossed with health. `failed`
  * covers both a dead driver and a startup timeout; `foreign` means another

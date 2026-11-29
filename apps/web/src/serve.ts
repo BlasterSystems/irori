@@ -4,6 +4,7 @@ import {
   MAX_SCRIPT_ARG_LENGTH,
   MAX_ENGINE_API_KEY_LENGTH,
   modelIdMatches,
+  pickPortEngineOwner,
   setupInfoSchema,
   setupTransferSchema,
   type SetupInfo,
@@ -361,7 +362,7 @@ export function runningEnginesFromProbes(
   // IR-155: status/lastStartedAt are optional so callers that only know the
   // identity fields keep compiling; without them attribution falls back to the
   // first match, as before.
-  setups: Array<{ id: string; name: string; headNodeId: string; port: number; status?: string; lastStartedAt?: string | null }>,
+  setups: Array<{ id: string; name: string; headNodeId: string; port: number; status?: string; lastStartedAt?: string | null; model?: string }>,
 ): RunningEngineRow[] {
   const rows: RunningEngineRow[] = [];
   const seen = new Set<string>();
@@ -377,7 +378,9 @@ export function runningEnginesFromProbes(
       // the same rule the hub applies (a row that never started owns nothing;
       // among live rows, the most recent start) instead of the first row listed.
       const candidates = setups.filter((s) => s.headNodeId === probe.nodeId && s.port === p.port);
-      const managed = pickPortOwner(candidates);
+      // IRI-187: and the engine's model names its setup first — a hand-started
+      // engine is never labelled with whichever setup ran on the port last.
+      const managed = pickPortOwner(candidates, p.model);
       rows.push({
         key,
         nodeId: probe.nodeId,
@@ -560,24 +563,26 @@ export function setupSubline(setup: SetupInfo): string {
 }
 
 /** A candidate row declaring an engine on a head port (subset of SetupInfo). */
-type PortCandidate = { id: string; name: string; headNodeId: string; port: number; status?: string; lastStartedAt?: string | null };
+type PortCandidate = { id: string; name: string; headNodeId: string; port: number; status?: string; lastStartedAt?: string | null; model?: string };
 
 /**
- * IR-155: which row a probe-detected engine on a head port belongs to. A live
- * row that has started wins (most recent start), then any row that has ever
- * started; a row that never started never wins. With no evidence at all — legacy
- * callers that pass identity fields only — the first candidate is named, as
- * before.
+ * IRI-187: which row a probe-detected engine on a head port belongs to — the
+ * hub's rule (`pickPortEngineOwner`): the row declaring the engine's model,
+ * else (model unreadable) the most recent start. A known model that no row
+ * declares belongs to none: the engine is listed as unmanaged. Legacy callers
+ * that pass identity fields only (no start evidence) name the first candidate,
+ * as before.
  */
-function pickPortOwner(candidates: readonly PortCandidate[]): PortCandidate | null {
+function pickPortOwner(candidates: readonly PortCandidate[], probeModel: string | null): PortCandidate | null {
   if (candidates.length === 0) return null;
-  if (candidates.length === 1) return candidates[0]!;
-  const newest = (rows: PortCandidate[]): PortCandidate =>
-    rows.reduce((best, r) => (Date.parse(r.lastStartedAt!) > Date.parse(best.lastStartedAt!) ? r : best), rows[0]!);
-  const started = candidates.filter((c) => c.lastStartedAt != null);
-  if (started.length === 0) return candidates[0]!;
-  const live = started.filter((c) => c.status === undefined || isLiveSetup(c));
-  return newest(live.length > 0 ? live : started);
+  const evidence = candidates.some((c) => c.lastStartedAt !== undefined || c.model !== undefined);
+  if (!evidence) return candidates[0]!;
+  // IR-155 tie-break kept: among equals, a live row outranks a stopped one.
+  const ranked = [...candidates].sort((a, b) => Number(isLiveSetup(b) && b.status !== undefined) - Number(isLiveSetup(a) && a.status !== undefined));
+  return pickPortEngineOwner(probeModel, ranked, (c) => ({
+    model: c.model,
+    lastStartedAtMs: c.lastStartedAt == null ? null : Date.parse(c.lastStartedAt),
+  }));
 }
 
 /**
@@ -703,18 +708,32 @@ export function portRival(setup: PortRow, setups: readonly PortRow[]): PortRow |
   return others.find((o) => o.lastStartedAt !== null && Date.parse(o.lastStartedAt) > mine) ?? null;
 }
 
-/** True when this row may claim the engine answering its head port. */
-export function ownsProbePort(setup: PortRow, setups: readonly PortRow[]): boolean {
-  return portRival(setup, setups) === null;
+/**
+ * True when this row may claim the engine answering its head port. IRI-187:
+ * given the probe's model, ownership follows it (the hub's rule); without it
+ * the IR-155 start-order rule applies.
+ */
+export function ownsProbePort(
+  setup: PortRow & { model?: string },
+  setups: readonly (PortRow & { model?: string })[],
+  probeModel?: string | null,
+): boolean {
+  if (probeModel === undefined) return portRival(setup, setups) === null;
+  const onPort = setups.filter((s) => s.headNodeId === setup.headNodeId && s.port === setup.port);
+  if (!onPort.some((s) => s.id === setup.id)) onPort.push(setup);
+  const owner = pickPortEngineOwner(probeModel, onPort, (s) => ({
+    model: s.model,
+    lastStartedAtMs: s.lastStartedAt === null ? null : Date.parse(s.lastStartedAt),
+  }));
+  return owner?.id === setup.id;
 }
 
 /**
- * IR-155: one head port hosts exactly one engine, so a second LIVE setup on the
- * same (head, port) is a configuration the platform cannot honour — probe truth
- * cannot attribute the engine between siblings, and the phantom row's Stop runs
- * the shared script pair, killing the real engine. The wizard warns at the port
- * field; the server refuses the save. An engine that answers the port with no
- * setup owning it is NOT a clash: adopting an unmanaged engine is intended.
+ * IR-155 / IRI-186: one head port hosts one engine at a time, but several
+ * setups may describe it (alternative configs). Saving is never blocked; the
+ * wizard notes that the port is in use, and the hub refuses only the START
+ * while a sibling serves it. An engine that answers the port with no setup
+ * owning it is NOT a clash: adopting an unmanaged engine is intended.
  */
 export function portClashMessage(
   setups: readonly PortRow[],
@@ -726,7 +745,7 @@ export function portClashMessage(
     (s) => s.id !== draft.editId && s.headNodeId === draft.headNodeId && s.port === draft.port && isLiveSetup(s),
   );
   if (rival === undefined) return null;
-  return `port ${draft.port} on ${nodeName(rival.headNodeId)} is already served by “${rival.name}” — stop it first, or pick another port`;
+  return `port ${draft.port} on ${nodeName(rival.headNodeId)} is in use by “${rival.name}” — you can save; starting this setup needs that one stopped first`;
 }
 
 /**
