@@ -19,7 +19,7 @@ commits after v0.6.0) is a process violation.
 
 - **Bump in the same PR.** Every pull request that changes shipped behaviour
   (hub, web, agent, or a shared package they ship) bumps the lockstep version
-  in the seven `package.json` files listed below. It also adds its
+  in the six lockstep `package.json` files listed below. It also adds its
   `CHANGELOG.md` entry under that version's heading.
   - A bug fix bumps PATCH.
   - A feature bumps MINOR and resets PATCH.
@@ -47,20 +47,30 @@ commits after v0.6.0) is a process violation.
   that differs in shipped code from the last deployed one must carry a higher
   version, or the deploy is refused (see `deploy-dev`).
 - **Enforced in CI.** The `version` job of the CI workflow (`ci.yml`) runs
-  `scripts/check-version-bump.py` on every PR. It fails when shipped code
-  changed but the root version is not above the base. Shipped code means
-  `apps/{server,web,agent}` sources, scripts and installers,
-  `packages/{core,db}` sources and migrations, `docker/` and `deploy/`, but
-  not tests or Markdown. It also fails when the lockstep files disagree, when
-  `CHANGELOG.md` has no section for the new version, or when
-  `packages/proxy` changed without its own bump.
+  `scripts/check-version-bump.py` on every PR, against the PR base, and on
+  every push to `main`, against the previous `main`. It fails when shipped
+  code changed but the root version is not above the base.
+  - Shipped code means: `apps/{server,web,agent}` sources, `public/`, build
+    and TypeScript configuration and the agent installer;
+    `packages/{core,db,proxy}` sources and migrations; dependency changes in
+    any `package.json` or `pnpm-lock.yaml`; `docker/`; and `deploy/` except
+    `*.example`.
+  - Tests, developer scripts (`apps/*/scripts/`) and Markdown outside shipped
+    sources are not shipped code.
+  - A dependency update (for example a Dependabot PR) therefore needs a PATCH
+    bump commit before merge.
+
+  It also fails when the lockstep files disagree, when `CHANGELOG.md` has no
+  section for the new version, or when `packages/proxy` changed without its
+  own bump. A proxy change bumps both, because the agent bundles the proxy
+  and the hub imports it.
 - **Releases cut what is already versioned.** A `vX.Y.Z` tag marks a version
   already on `main` with its changelog. Moving `## [Unreleased]` entries under
   a version heading is part of each PR, not a separate release step.
 
 ## Repository configuration
 
-1. **Authoritative version files:** seven `package.json` `version` fields — root,
+1. **Authoritative version files:** six lockstep `package.json` `version` fields — root,
    `apps/{server,web,agent}`, and `packages/{core,db}` are bumped together;
    `packages/proxy` is versioned independently (currently `0.3.0`). The server
    reports its own version at `/healthz`.

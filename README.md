@@ -81,7 +81,7 @@ What you can expect from the project:
   ([non-goals](docs/SPEC.md#1-goals)).
 
 Status and milestones: **[docs/PLAN.md](docs/PLAN.md)** — M0–M8 shipped;
-v0.7.0 in development (latest release: [v0.6.0](releases/tag/v0.6.0)). Screen
+v0.8.0 on dev (latest release tag: [v0.6.0](releases/tag/v0.6.0)). Screen
 mockups live in [`mockups/`](mockups/index.html) and are the approved UI
 reference.
 

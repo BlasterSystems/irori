@@ -12,8 +12,10 @@ concurrency:
 jobs:
   # Versioning rule (docs/RELEASING.md): a PR that changes shipped code must
   # bump the lockstep SemVer version with a CHANGELOG section for it.
+  # Runs on PRs (against the PR base) and on every push to main (against the
+  # previous main), so a stale green PR or a direct push cannot land two
+  # different builds under one version unnoticed.
   version:
-    if: github.event_name == 'pull_request'
     runs-on: iroiri-dev-vm
     steps:
       - uses: actions/checkout@v4
@@ -22,7 +24,13 @@ jobs:
       - name: Check the version moved with shipped code
         env:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: python3 scripts/check-version-bump.py --base "$PR_BASE_SHA"
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          BASE="${PR_BASE_SHA:-$PUSH_BEFORE}"
+          if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
+            echo "no base to compare against — skipped"; exit 0
+          fi
+          python3 scripts/check-version-bump.py --base "$BASE"
 
   verify:
     # Self-hosted runner (LXC 110): GitHub-hosted build minutes are exhausted.
