@@ -244,28 +244,36 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
   };
 
   /**
-   * Review N4: claim the one agent-request slot of a setup SYNCHRONOUSLY,
+   * Review N4/D3: claim the one agent-request slot of a setup SYNCHRONOUSLY,
    * before any await — two concurrent requests cannot both pass a check and
-   * overwrite each other's slot (acks carry no kind). null = taken. The
-   * timeout runs from the claim. `release` frees the slot if still ours.
+   * overwrite each other's slot (acks carry no kind). null = taken. The ack
+   * timeout is armed by `sent()` once the frame actually goes out, so slow
+   * pre-send work never times a request out after the agent got it.
+   * `release` frees the slot if still ours.
    */
   const claimAck = (
     setupId: string,
     timeoutMs: number,
     timeoutError: string,
-  ): { promise: Promise<{ ok: boolean; error: string | null }>; release: () => void } | null => {
+  ): { promise: Promise<{ ok: boolean; error: string | null }>; sent: () => void; release: () => void } | null => {
     if (pending.has(setupId)) return null;
     const { promise, resolve } = Promise.withResolvers<{ ok: boolean; error: string | null }>();
-    const timer = setTimeout(() => {
-      if (pending.get(setupId)?.timer === timer) pending.delete(setupId);
-      resolve({ ok: false, error: timeoutError });
-    }, timeoutMs);
-    pending.set(setupId, { resolve, timer });
+    // Unarmed until sent(): a placeholder handle the slot can be matched by.
+    const slot: { resolve: typeof resolve; timer: ReturnType<typeof setTimeout> } = { resolve, timer: setTimeout(() => {}, 0) };
+    clearTimeout(slot.timer);
+    pending.set(setupId, slot);
     return {
       promise,
+      sent: () => {
+        if (pending.get(setupId) !== slot) return; // already acked
+        slot.timer = setTimeout(() => {
+          if (pending.get(setupId) === slot) pending.delete(setupId);
+          resolve({ ok: false, error: timeoutError });
+        }, timeoutMs);
+      },
       release: () => {
-        clearTimeout(timer);
-        if (pending.get(setupId)?.timer === timer) pending.delete(setupId);
+        clearTimeout(slot.timer);
+        if (pending.get(setupId) === slot) pending.delete(setupId);
       },
     };
   };
@@ -806,7 +814,7 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
     const claim = claimAck(row.id, ACK_TIMEOUT_MS, "head agent did not acknowledge the adoption");
     if (claim === null) throw new SetupBusyError(BUSY_MESSAGE);
     try {
-      await adoptClaimed(row, opts, claim.promise);
+      await adoptClaimed(row, opts, claim.promise, claim.sent);
     } finally {
       claim.release();
     }
@@ -816,6 +824,7 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
     row: typeof setups.$inferSelect,
     opts: { auto: boolean },
     ackPromise: Promise<{ ok: boolean; error: string | null }>,
+    markSent: () => void,
   ): Promise<void> => {
     const head = await deps.getNode(row.headNodeId);
     const where = head?.name ?? "the head node";
@@ -872,6 +881,7 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
       await deps.db.update(setupRuns).set({ status: "failed", endedAt: new Date() }).where(eq(setupRuns.id, runId));
       throw new SetupOfflineError("head agent is not connected");
     }
+    markSent(); // the ack timeout runs from here (review D3)
     const ack = await ackPromise;
     if (!ack.ok) {
       await deps.db.update(setupRuns).set({ status: "failed", endedAt: new Date() }).where(eq(setupRuns.id, runId));
@@ -890,6 +900,7 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
   const startClaimed = async (
     row: typeof setups.$inferSelect,
     ackPromise: Promise<{ ok: boolean; error: string | null }>,
+    markSent: () => void,
   ): Promise<SetupInfo> => {
     // IR-155 / IRI-186: several setups may describe one head port, but only
     // one may serve it. A second start would fight the live engine for the
@@ -998,6 +1009,7 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
       await updateRow(row.id, { status: "failed", lastError: "head agent is not connected" });
       throw new SetupOfflineError("head agent is not connected");
     }
+    markSent(); // the ack timeout runs from here (review D3)
 
     const ack = await ackPromise;
 
@@ -1208,7 +1220,7 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
       const claim = claimAck(row.id, ACK_TIMEOUT_MS, "head agent did not acknowledge the start");
       if (claim === null) throw new SetupBusyError(BUSY_MESSAGE);
       try {
-        return await startClaimed(row, claim.promise);
+        return await startClaimed(row, claim.promise, claim.sent);
       } finally {
         claim.release();
       }

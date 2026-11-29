@@ -185,6 +185,13 @@ describe("decideOrigin (IRI-189)", () => {
     expect(decideOrigin(8081, at(STARTED + 50), [record({ setupId: "s1", startedTicks: null })], 1).origin).toBe("external");
   });
 
+  it("`docker exec -d` into a long-running container: the listener's own start counts (review D2)", () => {
+    const execd = { ...listener, container: "abcdef123456" };
+    // Container started long before; the exec'd server started during the start.
+    const v = decideOrigin(8081, { listener: { ...execd, startTime: STARTED + 50 }, originTicks: 10 }, [record({ setupId: "s1", startedTicks: STARTED })], 1);
+    expect(v).toEqual({ origin: "irori", setupId: "s1", recordFor: "s1" });
+  });
+
   it("a hand restart — even of the same model — is external; the same container restarting is not", () => {
     const restarted = { ...listener, pid: 950, startTime: 120 };
     expect(decideOrigin(8081, at(STARTED + 9_900, restarted), [record({ setupId: "s1", listener })], 1).origin).toBe("external");
@@ -287,6 +294,19 @@ describe("withProvenance (IRI-189/190)", () => {
     const { resolver, driver } = setup(["vllm", "serve", "/models/x"]);
     expect(withProvenance(snap(8081), resolver, driver, 1, 100).listener).toMatchObject({ predatesAgent: true });
     expect(withProvenance(snap(8081), resolver, driver, 1, 50).listener).toMatchObject({ predatesAgent: false });
+  });
+
+  it("a hand start inside an old container is younger than the agent (review D1)", () => {
+    const fs = fakeProc();
+    fs.files.set("/proc/net/tcp", TCP_HEADER + tcpRow(8081, 111));
+    const cg = "0::/system.slice/docker-feedfacecafe0000.scope\n";
+    addProcess(fs, 10, { startTime: 5, inode: 0, cgroup: cg }); // container's first process, days old
+    addProcess(fs, 900, { startTime: 5_000, inode: 111, cgroup: cg, argv: ["vllm", "serve", "/m/x"] }); // started by hand just now
+    const resolver = new ListenerResolver(fs);
+    resolver.refresh();
+    const driver = { provenanceRecords: () => [], recordListener: () => {} };
+    // The agent started at tick 1000: the container is older, the server is not.
+    expect(withProvenance(snap(8081), resolver, driver, 1, 1_000).listener).toMatchObject({ predatesAgent: false, container: "feedfacecafe0000" });
   });
 
   it("a remote probe target gets no procfs verdict", () => {

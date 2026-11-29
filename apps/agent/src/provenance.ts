@@ -315,8 +315,12 @@ export function decideOrigin(
     (r) =>
       r.listener === null &&
       r.startedTicks !== null &&
-      originTicks >= r.startedTicks - START_SLACK_TICKS &&
-      (r.scriptExitedTicks === null || originTicks <= r.scriptExitedTicks + EXIT_SLACK_TICKS),
+      // The listening process OR (in a container) the container's first
+      // process started during the start: `docker run -d` with a slow
+      // entrypoint, and `docker exec -d` into a running container, both count.
+      [listener.startTime, originTicks].some(
+        (t) => t >= r.startedTicks! - START_SLACK_TICKS && (r.scriptExitedTicks === null || t <= r.scriptExitedTicks + EXIT_SLACK_TICKS),
+      ),
   );
   if (fresh !== undefined) return { origin: "irori", setupId: fresh.setupId, recordFor: fresh.setupId };
   return { origin: "external", setupId: null, recordFor: null };
@@ -451,7 +455,9 @@ export function withProvenance(
   const listener =
     resolved === null
       ? null
-      : { ...resolved.listener, predatesAgent: agentStartTicks !== null && resolved.originTicks < agentStartTicks };
+      : // The listening process itself, never its container: a hand start
+        // inside a long-lived container is younger than the agent (review D1).
+        { ...resolved.listener, predatesAgent: agentStartTicks !== null && resolved.listener.startTime < agentStartTicks };
   return {
     ...snap,
     model,
