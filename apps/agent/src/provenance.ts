@@ -43,12 +43,25 @@ export const realProcFs: ProcFs = {
 
 const TCP_LISTEN = "0A";
 
+/** True for a /proc/net/tcp{,6} local address the probe (127.0.0.1) reaches:
+ *  loopback or the wildcard, IPv4, IPv6 or IPv4-mapped. */
+function reachesLoopback(hex: string): boolean {
+  if (hex.length === 8) return hex === "00000000" || hex.endsWith("7F");
+  if (hex.length === 32) {
+    if (/^0+$/.test(hex) || hex === "00000000000000000000000001000000") return true;
+    return hex.startsWith("0000000000000000FFFF0000") && (hex.slice(24) === "00000000" || hex.endsWith("7F"));
+  }
+  return false;
+}
+
 /**
- * Port → LISTEN socket inode, from /proc/net/tcp and /proc/net/tcp6. A port
- * bound on both stacks by one process reports the first inode seen (IPv4).
+ * Port → LISTEN socket inode, from /proc/net/tcp and /proc/net/tcp6. A socket
+ * bound to loopback or the wildcard (what the probe on 127.0.0.1 reaches) wins
+ * over one bound to another address; otherwise the first seen (IPv4) wins.
  */
 export function listenInodes(fs: ProcFs, root = "/proc"): Map<number, number> {
   const out = new Map<number, number>();
+  const reach = new Map<number, boolean>();
   for (const file of ["net/tcp", "net/tcp6"]) {
     const text = fs.readFile(`${root}/${file}`);
     if (text === null) continue;
@@ -57,10 +70,15 @@ export function listenInodes(fs: ProcFs, root = "/proc"): Map<number, number> {
       // sl local_address rem_address st tx:rx tr:tm retrnsmt uid timeout inode
       if (cols.length < 10 || cols[3] !== TCP_LISTEN) continue;
       const local = cols[1]!;
-      const port = Number.parseInt(local.slice(local.lastIndexOf(":") + 1), 16);
+      const colon = local.lastIndexOf(":");
+      const port = Number.parseInt(local.slice(colon + 1), 16);
       const inode = Number.parseInt(cols[9]!, 10);
       if (!Number.isInteger(port) || port <= 0 || !Number.isInteger(inode) || inode <= 0) continue;
-      if (!out.has(port)) out.set(port, inode);
+      const reaches = reachesLoopback(local.slice(0, colon).toUpperCase());
+      if (!out.has(port) || (reaches && reach.get(port) === false)) {
+        out.set(port, inode);
+        reach.set(port, reaches);
+      }
     }
   }
   return out;
@@ -115,22 +133,36 @@ export function processArgv(fs: ProcFs, pid: number, root = "/proc"): string[] {
   return raw.split("\0").filter((a) => a.length > 0);
 }
 
-/** A resolved listener plus when this agent first saw that socket. */
+/** A resolved listener plus when its process started (wall clock). */
 export interface ResolvedListener {
   listener: EngineListener;
-  /** Epoch ms when this inode was first observed on the port. */
-  firstSeenMs: number;
+  /** Epoch ms the listening process started (boot time + field 22). */
+  processStartMs: number;
+}
+
+/** Kernel USER_HZ: the unit of /proc/<pid>/stat start times. 100 on every
+ *  Linux architecture the fleet runs (x86_64, aarch64). */
+const CLK_TCK = 100;
+/** An inode whose owner could not be resolved is retried after this long. */
+const UNRESOLVED_RETRY_MS = 30_000;
+
+/** Boot time (epoch seconds) from /proc/stat `btime`. */
+export function bootTimeSec(fs: ProcFs, root = "/proc"): number | null {
+  const m = /^btime\s+(\d+)$/m.exec(fs.readFile(`${root}/stat`) ?? "");
+  return m ? Number(m[1]) : null;
 }
 
 /**
  * Port → listener, cached per socket inode: /proc/net/tcp is read once per
  * pass (cheap), and the costly /proc/<pid>/fd scan runs only when a port's
- * inode changes — i.e. when a new listener binds it.
+ * inode changes — i.e. when a new listener binds it. An inode whose owner the
+ * scan cannot find is retried only every 30 s.
  */
 export class ListenerResolver {
   private inodes = new Map<number, number>();
-  private readonly cache = new Map<number, ResolvedListener>();
-  private readonly seenInode = new Map<number, { inode: number; firstSeenMs: number }>();
+  private readonly cache = new Map<number, { inode: number; resolved: ResolvedListener }>();
+  private readonly unresolved = new Map<number, { inode: number; at: number }>();
+  private btime: number | null = null;
 
   constructor(
     private readonly fs: ProcFs = realProcFs,
@@ -141,29 +173,33 @@ export class ListenerResolver {
   /** Re-reads the LISTEN table; call once per probe pass. */
   refresh(): void {
     this.inodes = listenInodes(this.fs, this.root);
+    if (this.btime === null) this.btime = bootTimeSec(this.fs, this.root);
   }
 
   resolve(port: number): ResolvedListener | null {
     const inode = this.inodes.get(port);
     if (inode === undefined) {
       this.cache.delete(port);
-      this.seenInode.delete(port);
+      this.unresolved.delete(port);
       return null;
     }
-    let seen = this.seenInode.get(port);
-    if (seen === undefined || seen.inode !== inode) {
-      seen = { inode, firstSeenMs: this.now() };
-      this.seenInode.set(port, seen);
-      this.cache.delete(port);
-    }
     const hit = this.cache.get(port);
-    if (hit !== undefined) return hit;
-    // Not resolved yet for this inode (or the fd scan found nobody last pass).
+    if (hit !== undefined && hit.inode === inode) return hit.resolved;
+    const miss = this.unresolved.get(port);
+    if (miss !== undefined && miss.inode === inode && this.now() - miss.at < UNRESOLVED_RETRY_MS) return null;
     const pid = pidForInode(this.fs, inode, this.root);
     const startTime = pid === null ? null : processStartTime(this.fs, pid, this.root);
-    if (pid === null || startTime === null) return null;
-    const resolved = { listener: { pid, startTime, inode, ...processCgroup(this.fs, pid, this.root) }, firstSeenMs: seen.firstSeenMs };
-    this.cache.set(port, resolved);
+    if (pid === null || startTime === null || this.btime === null) {
+      this.cache.delete(port);
+      this.unresolved.set(port, { inode, at: this.now() });
+      return null;
+    }
+    this.unresolved.delete(port);
+    const resolved: ResolvedListener = {
+      listener: { pid, startTime, inode, ...processCgroup(this.fs, pid, this.root) },
+      processStartMs: this.btime * 1000 + Math.round((startTime * 1000) / CLK_TCK),
+    };
+    this.cache.set(port, { inode, resolved });
     return resolved;
   }
 
@@ -184,15 +220,18 @@ export interface ProvenanceRecord {
   enginePort: number | null;
   scopeUnit: string | null;
   startedAt: number;
+  /** When the start script exited 0 (a daemonizing recipe); null while it
+   *  runs, or for records written before IRI-189. */
+  scriptExitedAt: number | null;
   /** The listener recorded when this start came up; null until then. */
   listener: EngineListener | null;
 }
 
-/** A start "comes up" within this window; a listener first seen later is not
- *  taken as this start's engine (e.g. a failed start, then a hand start). */
-export const RECORD_WINDOW_MS = 30 * 60_000;
-/** Clock slack between the start record and the first sighting. */
-const FIRST_SEEN_SLACK_MS = 5_000;
+/** Clock slack around a start for the process that start launched. */
+const START_SLACK_MS = 2_000;
+/** A daemonizing script launches its engine before it exits; allow this much
+ *  after the exit for the engine process to appear. */
+const EXIT_SLACK_MS = 10_000;
 
 export interface OriginVerdict {
   origin: EngineOrigin;
@@ -208,9 +247,13 @@ const sameProcess = (a: EngineListener, b: EngineListener): boolean => a.pid ===
  *  1. In a setup's scope unit → that setup (proof).
  *  2. The agent's own process on a setup's capture-proxy port → that setup.
  *  3. The exact process recorded when a setup's start came up → that setup
- *     (daemonized and Docker recipes run outside the scope).
- *  4. A record for this port with nothing recorded yet, whose start is recent
- *     and predates the listener's first sighting → that setup; record it.
+ *     (daemonized and Docker recipes run outside the scope) — or the same
+ *     Docker container, restarted inside it (re-recorded).
+ *  4. A record for this port with nothing recorded yet, whose listening
+ *     process STARTED during that start (after it began, and — for a
+ *     daemonizing script — before it exited) → that setup; record it. A
+ *     process started later is someone else's, however long the engine takes
+ *     to load before answering.
  *  Anything else is external. Without a resolved listener: unknown.
  */
 export function decideOrigin(
@@ -218,10 +261,9 @@ export function decideOrigin(
   resolved: ResolvedListener | null,
   records: readonly ProvenanceRecord[],
   ownPid: number,
-  now: number,
 ): OriginVerdict {
   if (resolved === null) return { origin: "unknown", setupId: null, recordFor: null };
-  const { listener, firstSeenMs } = resolved;
+  const { listener, processStartMs } = resolved;
   const newestFirst = [...records].sort((a, b) => b.startedAt - a.startedAt);
 
   if (listener.scope !== null) {
@@ -237,11 +279,15 @@ export function decideOrigin(
   const forPort = newestFirst.filter((r) => r.servePort === port || r.enginePort === port);
   const recorded = forPort.find((r) => r.listener !== null && sameProcess(r.listener, listener));
   if (recorded !== undefined) return { origin: "irori", setupId: recorded.setupId, recordFor: null };
+  const sameContainer = forPort.find(
+    (r) => r.listener !== null && r.listener.container !== null && r.listener.container === listener.container,
+  );
+  if (sameContainer !== undefined) return { origin: "irori", setupId: sameContainer.setupId, recordFor: sameContainer.setupId };
   const fresh = forPort.find(
     (r) =>
       r.listener === null &&
-      now - r.startedAt <= RECORD_WINDOW_MS &&
-      firstSeenMs >= r.startedAt - FIRST_SEEN_SLACK_MS,
+      processStartMs >= r.startedAt - START_SLACK_MS &&
+      (r.scriptExitedAt === null || processStartMs <= r.scriptExitedAt + EXIT_SLACK_MS),
   );
   if (fresh !== undefined) return { origin: "irori", setupId: fresh.setupId, recordFor: fresh.setupId };
   return { origin: "external", setupId: null, recordFor: null };
@@ -252,8 +298,18 @@ const MODEL_FLAGS = ["--served-model-name", "--alias", "--model-path", "--model"
 
 /** The value of `flag` in argv (`--flag value` or `--flag=value`). */
 function flagValue(argv: readonly string[], flag: string): string | null {
-  // `python -m vllm.entrypoints…`: the interpreter's own -m names a module.
-  const pythonModuleAt = /(^|\/)python[\d.]*$/.test(argv[0] ?? "") && argv[1] === "-m" ? 1 : -1;
+  // `python [-u …] -m vllm.entrypoints…`: the interpreter's own -m (before any
+  // script path) names a module, not a model.
+  let pythonModuleAt = -1;
+  if (/(^|\/)python[\d.]*$/.test(argv[0] ?? "")) {
+    for (let i = 1; i < argv.length; i++) {
+      if (argv[i] === "-m") {
+        pythonModuleAt = i;
+        break;
+      }
+      if (!argv[i]!.startsWith("-")) break; // a script path: later -m is the script's
+    }
+  }
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
     if (i === pythonModuleAt) continue;
@@ -297,6 +353,8 @@ function cleanModelValue(raw: string): string | null {
 }
 
 function cleanModelPath(trimmed: string): string | null {
+  // A URL can carry credentials (`https://user:token@…`): never shipped.
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) return null;
   const marker = trimmed.lastIndexOf("models--");
   if (marker >= 0) {
     const seg = trimmed.slice(marker + "models--".length);
@@ -328,12 +386,11 @@ export function withProvenance(
   resolver: ListenerResolver,
   driver: ProvenanceDriver,
   ownPid: number,
-  now: number,
 ): LlmPortSnapshot {
   if (!isLoopbackHost(snap.host)) return { ...snap, listener: null, origin: "unknown", originSetupId: null };
   const resolved = resolver.resolve(snap.port);
   const records = driver.provenanceRecords();
-  const verdict = decideOrigin(snap.port, resolved, records, ownPid, now);
+  const verdict = decideOrigin(snap.port, resolved, records, ownPid);
   // A start "comes up" when its engine answers the probe, not merely binds.
   if (verdict.recordFor !== null && resolved !== null && snap.detected) {
     driver.recordListener(verdict.recordFor, resolved.listener);
@@ -356,4 +413,22 @@ export function withProvenance(
     origin: verdict.origin,
     originSetupId: verdict.setupId,
   };
+}
+
+/**
+ * IRI-191: the listener to adopt on `servePort` — only if it is still exactly
+ * the process the hub saw (pid AND start time).
+ */
+export function adoptTarget(
+  resolver: ListenerResolver,
+  servePort: number,
+  expect: { pid: number; startTime: number },
+): { ok: true; listener: EngineListener } | { ok: false; error: string } {
+  resolver.refresh();
+  const now = resolver.resolve(servePort);
+  if (now === null) return { ok: false, error: `nothing listens on :${servePort} any more` };
+  if (now.listener.pid !== expect.pid || now.listener.startTime !== expect.startTime) {
+    return { ok: false, error: `a different process now holds :${servePort} — refresh and try again` };
+  }
+  return { ok: true, listener: now.listener };
 }

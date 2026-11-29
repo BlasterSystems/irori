@@ -1097,6 +1097,78 @@ d("setups service", () => {
       }
     });
 
+    it("review fixes: rollout auto-adopt, adoption grace, one request at a time, capture refused, no loan to external, unknown launcher", async () => {
+      ctx.provenance.add(ids.head);
+      try {
+        // F2: a row serving its model by IRI-187 rules when its agent starts
+        // reporting provenance is adopted once, not demoted.
+        const rolled = await ctx.service.create({ ...base, headNodeId: ids.head, name: "rollout", model: "Roll-Model", port: 9194 });
+        await startAndAck(rolled.id);
+        rings.pushLlm(ids.head, { serverTimeMs: Date.now(), ports: [makeLlmPort({ port: 9194, host: "127.0.0.1", detected: true, model: "roll-model" })] });
+        await ctx.service.tick();
+        expect((await ctx.service.get(rolled.id))!.health).toBe("healthy");
+        const before = ctx.sent.length;
+        rings.pushLlm(ids.head, { serverTimeMs: Date.now(), ports: [makeLlmPort({ port: 9194, host: "127.0.0.1", detected: true, model: "roll-model", origin: "external", listener })] });
+        await ctx.service.tick();
+        await waitFor(() => ctx.sent.slice(before).some((s) => s.msg.type === "setup-adopt" && s.msg.setupId === rolled.id));
+        // F7: while that adoption waits for the agent, no second request.
+        await expect(ctx.service.adopt(rolled.id)).rejects.toThrowError(SetupBusyError);
+        // Meanwhile neither the watcher nor a poll demotes the row.
+        await ctx.service.tick();
+        await poll(rolled.id);
+        expect((await ctx.service.get(rolled.id))).toMatchObject({ status: "running", health: "healthy" });
+        ctx.service.onDriverAck({ type: "setup-ack", setupId: rolled.id, ok: true, error: null }, ids.head);
+        await waitFor(async () => {
+          // F8: the pass from before the adoption still says external — ignored.
+          await ctx.service.tick();
+          await poll(rolled.id);
+          return true;
+        });
+        expect((await ctx.service.get(rolled.id))).toMatchObject({ status: "running", health: "healthy" });
+
+        // F9: a capture setup cannot adopt.
+        const cap = await ctx.service.create({ ...base, headNodeId: ids.head, name: "capture", model: "Cap-Model", port: 9195, captureProxy: true });
+        rings.pushLlm(ids.head, { serverTimeMs: Date.now(), ports: [makeLlmPort({ port: 9195, host: "127.0.0.1", detected: true, model: "cap-model", origin: "external", listener })] });
+        await expect(ctx.service.adopt(cap.id)).rejects.toThrowError(/usage capture cannot adopt/);
+
+        // F6: an external engine is never lent a stopped setup's token.
+        const lender = await ctx.service.create({ ...base, headNodeId: ids.head, name: "no-loan", model: "Loan-Model", port: 9196, apiKey: "sk-no-loan" });
+        rings.pushLlm(ids.head, { serverTimeMs: Date.now(), ports: [makeLlmPort({ port: 9196, host: "127.0.0.1", detected: true, model: null, origin: "external", listener })] });
+        await ctx.service.tick();
+        expect((await ctx.service.engineApiKeys(ids.head)).has(9196)).toBe(false);
+
+        // F10: an engine Irori launched for a setup not on this port is nobody's.
+        const parked = await ctx.service.create({ ...base, headNodeId: ids.head, name: "ghost-port", model: "Ghost-Model", port: 9197 });
+        rings.pushLlm(ids.head, {
+          serverTimeMs: Date.now(),
+          ports: [makeLlmPort({ port: 9197, host: "127.0.0.1", detected: true, model: "ghost-model", origin: "irori", originSetupId: randomUUID(), listener })],
+        });
+        await poll(parked.id);
+        expect((await ctx.service.get(parked.id))!.status).toBe("stopped");
+        await h.db.delete(setups).where(inArray(setups.id, [rolled.id, cap.id, lender.id, parked.id]));
+      } finally {
+        ctx.provenance.delete(ids.head);
+      }
+    });
+
+    it("one agent request per setup at a time: a second adopt or start while one waits is refused (review F7)", async () => {
+      ctx.provenance.add(ids.head);
+      const row = await ctx.service.create({ ...base, headNodeId: ids.head, name: "one-at-a-time", model: "Once-Model", port: 9198 });
+      try {
+        rings.pushLlm(ids.head, { serverTimeMs: Date.now(), ports: [makeLlmPort({ port: 9198, host: "127.0.0.1", detected: true, model: "once-model", origin: "external", listener })] });
+        const before = ctx.sent.length;
+        const first = ctx.service.adopt(row.id);
+        await waitFor(() => ctx.sent.slice(before).some((s) => s.msg.type === "setup-adopt"));
+        await expect(ctx.service.adopt(row.id)).rejects.toThrowError(/already waiting for the agent/);
+        await expect(ctx.service.start(row.id)).rejects.toThrowError(/already waiting for the agent/);
+        ctx.service.onDriverAck({ type: "setup-ack", setupId: row.id, ok: true, error: null }, ids.head);
+        expect((await first).status).toBe("running");
+      } finally {
+        ctx.provenance.delete(ids.head);
+        await h.db.delete(setups).where(eq(setups.id, row.id));
+      }
+    });
+
     it("Adopt refuses an old agent, a stale pass, an Irori engine, and an agent nack", async () => {
       const row = await ctx.service.create({ ...base, headNodeId: ids.head, name: "adopt-refusals", model: "Adopt-R", port: 9193 });
       const push = (o: Record<string, unknown>, at = Date.now()) =>

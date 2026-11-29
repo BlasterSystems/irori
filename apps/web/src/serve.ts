@@ -623,10 +623,9 @@ function pickPortOwner(
 ): PortCandidate | null {
   if (candidates.length === 0) return null;
   // IRI-191: the agent's word on who launched it comes first.
-  if (provenance.origin === "irori") {
-    const launched = candidates.find((c) => c.id === provenance.originSetupId);
-    if (launched !== undefined) return launched;
-  }
+  // An engine Irori launched for a setup no longer on this port is still not
+  // anyone else's to claim by model id (matches the hub).
+  if (provenance.origin === "irori") return candidates.find((c) => c.id === provenance.originSetupId) ?? null;
   if (provenance.origin === "external") return null;
   const evidence = candidates.some((c) => c.lastStartedAt !== undefined || c.model !== undefined);
   if (!evidence) return candidates[0]!;
@@ -772,7 +771,7 @@ export function ownsProbePort(
   provenance: ProbePortProvenance = {},
 ): boolean {
   // IRI-191: the agent's word on who launched it comes first.
-  if (provenance.origin === "irori" && provenance.originSetupId != null) return provenance.originSetupId === setup.id;
+  if (provenance.origin === "irori") return provenance.originSetupId === setup.id;
   if (provenance.origin === "external") return false;
   if (probeModel === undefined) return portRival(setup, setups) === null;
   const onPort = setups.filter((s) => s.headNodeId === setup.headNodeId && s.port === setup.port);

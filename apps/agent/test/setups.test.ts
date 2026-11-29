@@ -426,6 +426,52 @@ describe("SetupDriver", () => {
     expect(driver.provenanceRecords()).toEqual([]);
   });
 
+  it("restores a dead-group record whose recorded listener still runs after an agent restart (review F1)", async () => {
+    const dir = makeDir();
+    const stopped = join(dir, "stopped");
+    const stop = script(dir, "stop.sh", `touch "${stopped}"`);
+    const start = script(dir, "start.sh", `exit 0`);
+    const listener = { pid: 999_998, startTime: 4242, inode: 5, scope: null, container: null };
+    const statFor = (startTime: number) => `999998 (vllm) S ${Array.from({ length: 18 }, () => "0").join(" ")} ${startTime} 0 0`;
+    const procFiles = new Map<string, string>([["/proc/999998/stat", statFor(4242)]]);
+    const procFs = { readFile: (p: string) => procFiles.get(p) ?? null, readdir: () => [], readlink: () => null };
+    const events: string[] = [];
+    const mk = (): SetupDriver => {
+      const driver = new SetupDriver({
+        scope: noScope,
+        stateDir: dir,
+        modelctlPath: "/nonexistent-modelctl",
+        events: { onEvent: (id, e) => events.push(`${id}:${e.state}`), onLog: () => {} },
+        procFs,
+        log: () => {},
+      });
+      return driver;
+    };
+    const first = mk();
+    await first.init();
+    expect(first.adopt(ID, RUN, start, stop, {}, { start: [], stop: [] }, 8081, listener).ok).toBe(true);
+
+    // Agent restart: no live group, no scope — the recorded listener lives.
+    const second = mk();
+    await second.init();
+    expect(second.provenanceRecords()).toEqual([expect.objectContaining({ setupId: ID, servePort: 8081, listener })]);
+    // No false "running" driver claim on restore.
+    expect(events.filter((e) => e.endsWith(":running"))).toEqual([]);
+    // Stop still runs the setup's stop script.
+    expect((await second.stop(ID, 5000)).ok).toBe(true);
+    expect(existsSync(stopped)).toBe(true);
+
+    // A recycled pid (different start time) is not the recorded process.
+    const third = mk();
+    await third.init();
+    expect(third.adopt(ID, RUN, start, stop, {}, { start: [], stop: [] }, 8081, listener).ok).toBe(true);
+    procFiles.set("/proc/999998/stat", statFor(9999));
+    const fourth = mk();
+    await fourth.init();
+    expect(fourth.provenanceRecords()).toEqual([]);
+    expect(events).toContain(`${ID}:stopped`);
+  });
+
   it("keeps the serving port and the recorded listener across an agent restart (IRI-189)", async () => {
     const dir = makeDir();
     const service = script(dir, "service.sh", `if [ "$1" = start ]; then sleep 60; fi`);

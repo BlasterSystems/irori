@@ -5,7 +5,7 @@ import { accessSync, appendFileSync, constants, mkdirSync, readFileSync, readdir
 import { join } from "node:path";
 import { homedir } from "node:os";
 import type { BodyRetention, EngineListener, LogSource } from "@irori/core";
-import { processStartTime, realProcFs, type ProvenanceRecord } from "./provenance.js";
+import { processStartTime, realProcFs, type ProcFs, type ProvenanceRecord } from "./provenance.js";
 import { asCacheUser, CommandBuildError, type CacheUserCtx } from "./modelctl.js";
 import { runuserWrap } from "./cache-user.js";
 
@@ -76,6 +76,8 @@ export interface SetupDriverDeps {
    *  inject a recording fake so scope wrapping is asserted hermetically —
    *  the fake surface builds the argv but must not really systemd-run it. */
   startSpawn?: typeof spawn;
+  /** IRI-189: procfs, injected in tests (is a recorded listener still alive). */
+  procFs?: ProcFs;
   log?: (message: string) => void;
 }
 
@@ -183,6 +185,9 @@ interface DriverRecord {
    *  how a daemonized or Docker engine (outside the scope) is still known to
    *  be Irori's. Persisted so it survives agent restarts. */
   listener?: EngineListener | null;
+  /** IRI-189: when a daemonizing start script exited 0 — the engine process
+   *  it launched started before then. */
+  scriptExitedAt?: number | null;
 }
 
 interface RingEntry {
@@ -193,8 +198,8 @@ interface RingEntry {
 
 /** IRI-189: the recorded listener process still runs (same pid AND start
  *  time — a recycled pid is a different process). */
-function listenerAlive(listener: EngineListener): boolean {
-  return processStartTime(realProcFs, listener.pid) === listener.startTime;
+function listenerAlive(fs: ProcFs, listener: EngineListener): boolean {
+  return processStartTime(fs, listener.pid) === listener.startTime;
 }
 
 /** Best-effort "is this process group alive" probe. */
@@ -380,6 +385,27 @@ export class SetupDriver {
     }
     const kept: DriverRecord[] = [];
     const scopeCandidates: DriverRecord[] = [];
+    const procFs = this.deps.procFs ?? realProcFs;
+    const reportStopped = (record: DriverRecord): void =>
+      this.deps.events.onEvent(record.setupId, {
+        runId: record.runId,
+        state: "stopped",
+        exitCode: null,
+        pid: record.pid,
+        pgid: record.pgid,
+        error: null,
+      });
+    // IRI-189: a daemonized / Docker / adopted engine lives outside the
+    // recorded group and scope. Its recorded listener still running is what
+    // makes it Irori's: restore the record (provenance, stop script, capture
+    // re-attach) without claiming a live driver — driver truth stays
+    // "stopped" and the hub's probe truth keeps the row running.
+    const restoreIfListenerAlive = (record: DriverRecord): boolean => {
+      if (record.listener == null || !listenerAlive(procFs, record.listener)) return false;
+      this.reattach(record, { announce: false });
+      kept.push(record);
+      return true;
+    };
     for (const record of records) {
       if (record.pgid !== null && groupAlive(record.pgid)) {
         // Re-attached: the engine survived the agent restart. Its stdout/stderr
@@ -388,24 +414,10 @@ export class SetupDriver {
         // tailing it from EOF and seed the seq counter monotonically.
         this.reattach(record);
         kept.push(record);
-      } else if (record.listener != null && listenerAlive(record.listener)) {
-        // IRI-189: a daemonized / Docker / adopted engine lives outside the
-        // recorded group. Its recorded listener still running is what makes it
-        // Irori's: keep the record (and so the provenance and the stop script)
-        // across the agent restart. Driver truth reports it stopped; the hub's
-        // probe truth keeps it running.
-        kept.push(record);
-      } else {
-        if (record.scopeUnit != null) scopeCandidates.push(record);
-        else
-          this.deps.events.onEvent(record.setupId, {
-            runId: record.runId,
-            state: "stopped",
-            exitCode: null,
-            pid: record.pid,
-            pgid: record.pgid,
-            error: null,
-          });
+      } else if (record.scopeUnit != null) {
+        scopeCandidates.push(record);
+      } else if (!restoreIfListenerAlive(record)) {
+        reportStopped(record);
       }
     }
     for (const record of scopeCandidates) {
@@ -413,15 +425,8 @@ export class SetupDriver {
       if (active) {
         this.reattach(record);
         kept.push(record);
-      } else {
-        this.deps.events.onEvent(record.setupId, {
-          runId: record.runId,
-          state: "stopped",
-          exitCode: null,
-          pid: record.pid,
-          pgid: record.pgid,
-          error: null,
-        });
+      } else if (!restoreIfListenerAlive(record)) {
+        reportStopped(record);
       }
     }
     this.persist(kept);
@@ -430,7 +435,7 @@ export class SetupDriver {
 
   /** Marks a persisted record live again: ring seq, EOF tailer, capture
    *  re-attach, and the running event (the init() live-group branch body). */
-  private reattach(record: DriverRecord): void {
+  private reattach(record: DriverRecord, opts: { announce: boolean } = { announce: true }): void {
     this.records.set(record.setupId, record);
     this.runIds.set(record.setupId, record.runId);
     this.seqs.set(record.setupId, this.seedSeq(record));
@@ -448,6 +453,7 @@ export class SetupDriver {
           ),
         );
     }
+    if (!opts.announce) return;
     this.deps.events.onEvent(record.setupId, {
       runId: record.runId,
       state: "running",
@@ -729,6 +735,7 @@ export class SetupDriver {
       });
       this.children.delete(setupId);
       if (code === 0) {
+        record.scriptExitedAt = Date.now();
         // Daemonizing pattern (docker start …, setsid …): the engine outlives
         // the script. Retain the record so stop() can reach the engine and
         // the start guard refuses a double start — polls still report driver
@@ -1197,6 +1204,7 @@ export class SetupDriver {
       enginePort: r.enginePort,
       scopeUnit: r.scopeUnit,
       startedAt: r.startedAt,
+      scriptExitedAt: r.scriptExitedAt ?? null,
       listener: r.listener ?? null,
     }));
   }

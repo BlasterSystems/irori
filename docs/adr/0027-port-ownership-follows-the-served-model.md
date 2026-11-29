@@ -6,7 +6,7 @@
 - **Scope:** Serving setups: status from probe truth, port ownership (hub and web), save/start port rules, bearer-token delivery to the probe
 - **Tags:** serving, setups, probe, security, secrets, agent
 - **Supersedes:** None
-- **Related:** [ADR-0026](0026-per-setup-engine-bearer-token.md) §5 is revised in place for the token loan. ADR-0026 is still Proposed, so it is edited, not amended.
+- **Related:** [ADR-0026](0026-per-setup-engine-bearer-token.md) §5 is revised in place for the token loan. ADR-0026 is still Proposed, so it is edited, not amended. Decisions 1, 3 and 4 are revised in place by [ADR-0028](0028-engine-provenance-from-the-agent.md).
 - **Superseded by:** None
 
 ## Context
@@ -25,7 +25,7 @@ ADR-0026 §5 says a token goes out only while its setup is starting or running, 
 ## Decision drivers
 
 - A setup must never read as running on an engine that is not its own.
-- A hand-started engine is credited to the setup that describes it.
+- A hand-started engine is credited to the setup that describes it. *(Revised by ADR-0028: when the agent reports provenance, credited only by an explicit Adopt.)*
 - Saving a configuration is not serving it.
 - A token goes only to a port its own setup declares, and only when it is needed.
 
@@ -56,19 +56,27 @@ This brings back adoption that ignores which engine is answering, the fault this
    - a setup that never started is still eligible.
 
    If the model is known and no setup declares it, the engine belongs to none and is listed as unmanaged. If the model cannot be read, the IR-155 rule stands. Hub and web share `pickPortEngineOwner` in `@irori/core`. Adopting an engine (by poll or at Start) records `lastStartedAt`, so the adopted row also wins ties later.
+
+   *Revised 2026-11-29 ([ADR-0028](0028-engine-provenance-from-the-agent.md)):* when the agent reports provenance it decides first. An engine Irori launched belongs to that setup, or to no one if that setup is gone from the port. An engine started outside Irori belongs to no setup until one adopts it explicitly. The model rule below applies only to agents that report `unknown`, so "a setup that never started is still eligible" now covers only those agents.
+
 2. **Status.** Only driver truth stops a setup.
    - The health watcher never writes `stopped`. When a sibling owns the engine, or an undeclared engine answers, it sets `foreign` ("wrong engine") with a note.
    - When the driver-truth poll finds the setup's process gone, the setup is `running` only if its own model answers. If another model answers, it is `stopped`, with a note naming that model.
    - A setup that was already running keeps an engine whose model cannot be read (for example a daemonized recipe whose engine answers 401 for a moment), as `running` with health `foreign`. So `foreign` means: this setup's driver may be live but its model is not seen, or its engine cannot be identified.
 3. **Saving and starting.** Create and patch never check the port. Start refuses a port that a live sibling serves, or that an engine no setup accounts for answers. If the answering engine already serves this setup's model, Start adopts it instead of launching a second process. Start uses the probe's engine check only when the last pass arrived within 15 s, and never while a stop on that port is under way or settling; otherwise it launches as before.
+
+   *Revised 2026-11-29 (ADR-0028):* with provenance, Start adopts only an engine the agent says Irori launched for this setup. An engine started outside Irori is refused, with a pointer to **Adopt**.
+
 4. **Token loan.** ADR-0026 §5 is revised in place; that section is the authoritative text. In short: a stopped or failed setup's token may be lent to an engine on that setup's own port while the engine's model cannot be read. The loan ends as soon as the model reads as one the lender does not declare. It never happens while a stop is under way or settling on that port. A lent token also reaches benchmarks against that port, since the agent keeps one token per port.
+
+   *Revised 2026-11-29 (ADR-0028):* no token is lent to an engine the agent reports as started outside Irori. The loan remains for agents that report `unknown`.
 
 ## Consequences
 
 ### Positive
 
 - Status and labels say which engine actually serves.
-- A hand-started engine is adopted by its setup, with or without a token.
+- A hand-started engine is adopted by its setup, with or without a token. *(Revised by ADR-0028: on provenance-capable agents, only by an explicit Adopt.)*
 - Alternative configurations of one port can be saved freely.
 - A setup's token no longer goes to someone else's engine because that setup "owned" the port.
 

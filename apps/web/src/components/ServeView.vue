@@ -237,8 +237,8 @@ async function onStart(setup: SetupInfo): Promise<void> {
 
 /**
  * IRI-191: Adopt an engine started outside Irori into an existing setup. Armed
- * like Stop: the confirm click says what adoption means — the setup's stop
- * script is what Stop will run on that engine.
+ * like Stop: the confirm click says what adoption means — the setup's bearer
+ * token is then sent to that engine, and Stop runs the setup's stop script.
  */
 const armedAdopt = ref<string | null>(null);
 const adoptingId = ref<string | null>(null);
@@ -1049,7 +1049,7 @@ function fmtGiB(bytes: number | null): string {
                 :disabled="adoptingId !== null"
                 @click="onArmAdopt(row.adoptSetupId)"
               >
-                {{ adoptingId === row.adoptSetupId ? "Adopting…" : armedAdopt === row.adoptSetupId ? `Confirm — Stop will run ${row.adoptName}'s stop script` : `Adopt into ${row.adoptName}…` }}
+                {{ adoptingId === row.adoptSetupId ? "Adopting…" : armedAdopt === row.adoptSetupId ? `Confirm — ${row.adoptName}'s token and stop script will apply` : `Adopt into ${row.adoptName}…` }}
               </button>
             </template>
             <template v-else>
@@ -1093,7 +1093,7 @@ function fmtGiB(bytes: number | null): string {
               :disabled="adoptingId !== null"
               @click="onArmAdopt(setup.id)"
             >
-              {{ adoptingId === setup.id ? "Adopting…" : armedAdopt === setup.id ? "Confirm — Stop will run this setup's stop script" : "Adopt…" }}
+              {{ adoptingId === setup.id ? "Adopting…" : armedAdopt === setup.id ? "Confirm — this setup's token and stop script will apply" : "Adopt…" }}
             </button>
             <button
               v-if="setup.status === 'starting' || setup.status === 'running' || canStop(setup)"

@@ -579,8 +579,9 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
     // a known launcher is the owner whatever the model ids say, and an engine
     // started outside Irori belongs to no setup until one adopts it.
     if (provenance?.origin === "irori") {
-      const launched = rows.find((r) => r.id === provenance.originSetupId);
-      if (launched !== undefined) return launched;
+      // A setup Irori launched that is no longer on this port (deleted, moved)
+      // is still not anyone else's to claim by model id.
+      return rows.find((r) => r.id === provenance.originSetupId) ?? null;
     }
     if (provenance?.origin === "external") return null;
     return pickPortEngineOwner(probeModel, rows, (r) => ({
@@ -636,6 +637,9 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
         refused.delete(port); // the engine went away: a new one may be lent to
         continue;
       }
+      // IRI-191 (review F6): an engine the agent reports as started outside
+      // Irori is nobody's until adopted — no setup's token is lent to it.
+      if (snap.origin === "external") continue;
       const eligible = onPort.filter(
         (r) => r.apiKeyEnc !== null && (r.status === "stopped" || r.status === "failed") && refused.get(port) !== refusalKey(r),
       );
@@ -751,8 +755,130 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
     }
   };
 
+  /** IRI-191: when each setup last adopted an engine. A probe pass received
+   *  before then still says `external` (it predates the agent's record) and
+   *  must not undo the adoption (review F8). */
+  const adoptedAtMs = new Map<string, number>();
+  /** Rows with an automatic adoption in flight (review F2). */
+  const autoAdopting = new Set<string>();
+
+  /**
+   * IRI-191: take over the engine started outside Irori on the row's port —
+   * the agent records that exact listener with the setup's scripts (nothing
+   * spawned). `auto` = the row was already serving it by model before the
+   * agent reported provenance (rollout of IRI-189, review F2).
+   */
+  const adoptEngine = async (row: typeof setups.$inferSelect, opts: { auto: boolean }): Promise<void> => {
+    if (!deps.online().has(row.headNodeId)) throw new SetupOfflineError("head node agent is offline");
+    if (pending.has(row.id)) throw new SetupBusyError("a start or adoption is already waiting for the agent");
+    const head = await deps.getNode(row.headNodeId);
+    const where = head?.name ?? "the head node";
+    if (deps.supportsProvenance?.(row.headNodeId) !== true) {
+      throw new SetupStartError(`the agent on ${where} predates engine provenance — update the agent, then adopt`);
+    }
+    if (row.captureProxy === true) {
+      // Review F9: the capture proxy must bind the port before the engine.
+      throw new SetupStartError("a setup with usage capture cannot adopt an engine — its proxy must start before the engine; stop the engine and Start the setup");
+    }
+    const rival = await liveRivalOnPort(row.headNodeId, row.port, row.id);
+    if (rival !== null) {
+      throw new SetupStartError(`port ${row.port} on ${where} is in use by setup "${rival.name}" — nothing to adopt`);
+    }
+    // Only what the agent saw within the last pass: an engine started
+    // outside Irori, serving this setup's model, with a resolved listener.
+    const snap = latestPortSnap(row.headNodeId, row.port);
+    if (snap === null || Date.now() - snap.receivedMs >= SNAP_FRESH_MS || !snap.detected) {
+      throw new SetupStartError(`nothing answers port ${row.port} on ${where} — nothing to adopt`);
+    }
+    if (snap.origin !== "external" || snap.listener === null) {
+      throw new SetupStartError(`the engine on port ${row.port} on ${where} was not started outside Irori — nothing to adopt`);
+    }
+    if (!modelIdMatches(snap.model, row.model)) {
+      const what = modelKnown(snap.model) ? snap.model : "an engine whose model cannot be read";
+      throw new SetupStartError(`port ${row.port} on ${where} serves ${what}, not ${shortName(row.model)} — adopt refused`);
+    }
+    const storedStart = scriptArgsSchema.safeParse(row.scriptStartArgs);
+    const storedStop = scriptArgsSchema.safeParse(row.scriptStopArgs);
+    if (!storedStart.success || !storedStop.success) {
+      throw new SetupStartError("the stored start/stop command arguments are not valid — edit the setup and save it again");
+    }
+    const envCfg = envExportsSchema.parse(row.env);
+    const env: Record<string, string> = {};
+    if (envCfg.modelName) env.MODEL_NAME = row.model;
+    if (envCfg.port) env.PORT = String(row.port);
+    if (envCfg.extraArgs.length > 0) env.EXTRA_ARGS = envCfg.extraArgs;
+
+    const runId = randomUUID();
+    await deps.db.insert(setupRuns).values({ id: runId, setupId: row.id, status: "running", pid: snap.listener.pid });
+    const { promise, resolve } = Promise.withResolvers<{ ok: boolean; error: string | null }>();
+    const timer = setTimeout(() => {
+      if (pending.get(row.id)?.timer === timer) pending.delete(row.id);
+      resolve({ ok: false, error: "head agent did not acknowledge the adoption" });
+    }, ACK_TIMEOUT_MS);
+    pending.set(row.id, { resolve, timer });
+    const sent = deps.sendToNode(row.headNodeId, {
+      type: "setup-adopt",
+      setupId: row.id,
+      runId,
+      scriptStart: row.scriptStart,
+      scriptStop: row.scriptStop,
+      scriptStartArgs: storedStart.data,
+      scriptStopArgs: storedStop.data,
+      env,
+      servePort: row.port,
+      expect: snap.listener,
+    });
+    if (!sent) {
+      clearTimeout(timer);
+      if (pending.get(row.id)?.timer === timer) pending.delete(row.id);
+      await deps.db.update(setupRuns).set({ status: "failed", endedAt: new Date() }).where(eq(setupRuns.id, runId));
+      throw new SetupOfflineError("head agent is not connected");
+    }
+    const ack = await promise;
+    if (!ack.ok) {
+      await deps.db.update(setupRuns).set({ status: "failed", endedAt: new Date() }).where(eq(setupRuns.id, runId));
+      throw new SetupStartError(ack.error ?? "adoption refused");
+    }
+    adoptedAtMs.set(row.id, Date.now());
+    if (opts.auto) {
+      deps.log?.(`setup ${row.name}: adopted the engine it was already serving on :${row.port} (engine provenance now reported by the agent)`);
+      return;
+    }
+    await updateRow(row.id, { status: "running", health: "healthy", lastError: null, lastStartedAt: new Date() });
+    announce(row.id, "running", "healthy", null);
+  };
+
+  /** True while the latest probe pass predates this row's adoption. */
+  const predatesAdoption = (rowId: string, snap: { receivedMs: number } | null): boolean =>
+    snap !== null && snap.receivedMs <= (adoptedAtMs.get(rowId) ?? Number.NEGATIVE_INFINITY);
+
   const evaluateHealth = async (row: typeof setups.$inferSelect): Promise<void> => {
     const snap = latestPortSnap(row.headNodeId, row.port);
+    if (predatesAdoption(row.id, snap)) return;
+    // Review F2: a row already serving its model, healthy, when its agent
+    // starts reporting provenance (the IRI-189 rollout: engines launched by
+    // an older agent read `external`) is adopted once, not demoted. A hand
+    // restart cannot qualify: the engine goes away first, so the row is no
+    // longer healthy when the new one answers.
+    if (
+      snap?.detected === true &&
+      snap.origin === "external" &&
+      row.status === "running" &&
+      row.health === "healthy" &&
+      modelIdMatches(snap.model, row.model) &&
+      deps.supportsProvenance?.(row.headNodeId) === true &&
+      row.captureProxy !== true &&
+      !autoAdopting.has(row.id)
+    ) {
+      autoAdopting.add(row.id);
+      void adoptEngine(row, { auto: true })
+        .catch((err: unknown) =>
+          deps.log?.(`setup ${row.name}: automatic adoption failed (${err instanceof Error ? err.message : String(err)})`),
+        )
+        .finally(() => autoAdopting.delete(row.id));
+      return;
+    }
+    if (autoAdopting.has(row.id)) return;
     // IRI-187: the engine answering the port belongs to the row that declares
     // its model (IR-155 when the model cannot be read).
     const owner = snap?.detected === true ? await portOwner(row.headNodeId, row.port, snap.model, null, snap) : null;
@@ -908,6 +1034,8 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
         throw new SetupBusyError(`setup is ${row.status}`);
       }
       if (!deps.online().has(row.headNodeId)) throw new SetupOfflineError("head node agent is offline");
+      // Review F7: one agent request per setup at a time — acks carry no kind.
+      if (pending.has(row.id)) throw new SetupBusyError("a start or adoption is already waiting for the agent");
       // IR-155 / IRI-186: several setups may describe one head port, but only
       // one may serve it. A second start would fight the live engine for the
       // port (and the capture proxy for its port). Refuse instead.
@@ -1018,7 +1146,7 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
 
       const { promise, resolve } = Promise.withResolvers<{ ok: boolean; error: string | null }>();
       const timer = setTimeout(() => {
-        pending.delete(row.id);
+        if (pending.get(row.id)?.timer === timer) pending.delete(row.id);
         resolve({ ok: false, error: "head agent did not acknowledge the start" });
       }, ACK_TIMEOUT_MS);
       pending.set(row.id, { resolve, timer });
@@ -1041,71 +1169,7 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
       if (row.status === "starting" || row.status === "running" || row.status === "stopping") {
         throw new SetupBusyError(`setup is ${row.status}`);
       }
-      if (!deps.online().has(row.headNodeId)) throw new SetupOfflineError("head node agent is offline");
-      const head = await deps.getNode(row.headNodeId);
-      const where = head?.name ?? "the head node";
-      if (deps.supportsProvenance?.(row.headNodeId) !== true) {
-        throw new SetupStartError(`the agent on ${where} predates engine provenance — update the agent, then adopt`);
-      }
-      const rival = await liveRivalOnPort(row.headNodeId, row.port, row.id);
-      if (rival !== null) {
-        throw new SetupStartError(`port ${row.port} on ${where} is in use by setup "${rival.name}" — nothing to adopt`);
-      }
-      // Only what the agent saw within the last pass: an engine started
-      // outside Irori, serving this setup's model, with a resolved listener.
-      const snap = latestPortSnap(row.headNodeId, row.port);
-      if (snap === null || Date.now() - snap.receivedMs >= SNAP_FRESH_MS || !snap.detected) {
-        throw new SetupStartError(`nothing answers port ${row.port} on ${where} — nothing to adopt`);
-      }
-      if (snap.origin !== "external" || snap.listener === null) {
-        throw new SetupStartError(`the engine on port ${row.port} on ${where} was not started outside Irori — nothing to adopt`);
-      }
-      if (!modelIdMatches(snap.model, row.model)) {
-        const what = modelKnown(snap.model) ? snap.model : "an engine whose model cannot be read";
-        throw new SetupStartError(`port ${row.port} on ${where} serves ${what}, not ${shortName(row.model)} — adopt refused`);
-      }
-      const storedStart = scriptArgsSchema.safeParse(row.scriptStartArgs);
-      const storedStop = scriptArgsSchema.safeParse(row.scriptStopArgs);
-      if (!storedStart.success || !storedStop.success) {
-        throw new SetupStartError("the stored start/stop command arguments are not valid — edit the setup and save it again");
-      }
-      const envCfg = envExportsSchema.parse(row.env);
-      const env: Record<string, string> = {};
-      if (envCfg.modelName) env.MODEL_NAME = row.model;
-      if (envCfg.port) env.PORT = String(row.port);
-      if (envCfg.extraArgs.length > 0) env.EXTRA_ARGS = envCfg.extraArgs;
-
-      const runId = randomUUID();
-      await deps.db.insert(setupRuns).values({ id: runId, setupId: row.id, status: "running", pid: snap.listener.pid });
-      const sent = deps.sendToNode(row.headNodeId, {
-        type: "setup-adopt",
-        setupId: row.id,
-        runId,
-        scriptStart: row.scriptStart,
-        scriptStop: row.scriptStop,
-        scriptStartArgs: storedStart.data,
-        scriptStopArgs: storedStop.data,
-        env,
-        servePort: row.port,
-        expect: snap.listener,
-      });
-      if (!sent) {
-        await deps.db.update(setupRuns).set({ status: "failed", endedAt: new Date() }).where(eq(setupRuns.id, runId));
-        throw new SetupOfflineError("head agent is not connected");
-      }
-      const { promise, resolve } = Promise.withResolvers<{ ok: boolean; error: string | null }>();
-      const timer = setTimeout(() => {
-        pending.delete(row.id);
-        resolve({ ok: false, error: "head agent did not acknowledge the adoption" });
-      }, ACK_TIMEOUT_MS);
-      pending.set(row.id, { resolve, timer });
-      const ack = await promise;
-      if (!ack.ok) {
-        await deps.db.update(setupRuns).set({ status: "failed", endedAt: new Date() }).where(eq(setupRuns.id, runId));
-        throw new SetupStartError(ack.error ?? "adoption refused");
-      }
-      await updateRow(row.id, { status: "running", health: "healthy", lastError: null, lastStartedAt: new Date() });
-      announce(row.id, "running", "healthy", null);
+      await adoptEngine(row, { auto: false });
       const [updated] = await deps.db.select().from(setups).where(eq(setups.id, id)).limit(1);
       return toInfoWithRun(updated!);
     },
@@ -1266,6 +1330,9 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
             // probe may still hold the pre-kill snapshot.
             const inStopGrace = Date.now() - (stopSettledMs.get(row.id) ?? 0) < STOP_TRUTH_GRACE_MS;
             const snap = latestPortSnap(row.headNodeId, row.port);
+            // IRI-191 (review F2/F8): a pass older than this row's adoption, or
+            // an automatic adoption still in flight, leaves the row as it is.
+            if ((predatesAdoption(row.id, snap) || autoAdopting.has(row.id)) && row.status === "running") return;
             // IRI-187: this row's own process is gone, so it may only claim an
             // engine that serves ITS model — a daemonized recipe (IR-151) or an
             // engine started by hand, even for a row that never started. Another

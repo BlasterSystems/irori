@@ -797,7 +797,11 @@ guarantees callers rely on, kept current when behavior changes. Last updated
   the reason; `404` for an unknown setup. On success → `200 {setup}`, running
   and healthy. Nothing is spawned; Stop then runs the setup's stop script.
   Start refuses a port held by an external engine (`… started outside Irori —
-  adopt it from this setup, or stop it first`).
+  adopt it from this setup, or stop it first`). Adopt is refused for
+  usage-capture setups, and while a start or adoption of the same setup
+  waits for the agent. When a node first reports provenance, a row that is
+  running and healthy on an engine now read as `external` is adopted
+  automatically, once (rollout). No token is lent to an `external` engine.
 - **Script arguments** (IRI-184): `POST /api/v1/setups` and
   `PATCH /api/v1/setups/:id` accept `scriptStartArgs` and `scriptStopArgs`,
   ordered string arrays passed to the script as separate arguments (default

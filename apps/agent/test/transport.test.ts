@@ -211,6 +211,38 @@ it("reports scriptArgs in the hello and hands a start frame's arguments to the d
   expect(starts[1]![7]).toEqual({ start: [], stop: [] });
 });
 
+it("reports the provenance capability and routes setup-adopt to its handler with an ack (IRI-191)", async () => {
+  const server = await startFakeServer(30);
+  teardown.push(server.close);
+  const adopts: unknown[] = [];
+  const transport = makeTransport({
+    onSetupStart: async () => ({ ok: true, error: null }),
+    onSetupAdopt: async (msg) => {
+      adopts.push(msg);
+      return { ok: false, error: "a different process now holds :8081" };
+    },
+  });
+  transport.connect(server.url);
+  teardown.push(() => transport.stop());
+  await vi.waitFor(() => expect(server.hellos).toHaveLength(1));
+  expect(server.hellos[0]!.provenance).toBe(true);
+  const setupId = randomUUID();
+  server.broadcast({
+    type: "setup-adopt",
+    setupId,
+    runId: randomUUID(),
+    scriptStart: "/r/s.sh",
+    scriptStop: "/r/s.sh",
+    servePort: 8081,
+    expect: { pid: 10, startTime: 5 },
+  });
+  await vi.waitFor(() => expect(adopts).toHaveLength(1));
+  expect(adopts[0]).toMatchObject({ servePort: 8081, expect: { pid: 10, startTime: 5 }, scriptStopArgs: [] });
+  await vi.waitFor(() =>
+    expect(server.frames).toContainEqual(expect.objectContaining({ type: "setup-ack", setupId, ok: false, error: "a different process now holds :8081" })),
+  );
+});
+
 it("reports the running bundle hash in the hello (IR-260)", async () => {
   const server = await startFakeServer(30);
   teardown.push(server.close);

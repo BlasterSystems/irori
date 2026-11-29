@@ -6,7 +6,7 @@
 - **Scope:** Agent LLM probe snapshots, setup driver records, hub port ownership and Start/Adopt, Serve UI
 - **Tags:** serving, setups, probe, agent, provenance, security
 - **Supersedes:** None
-- **Related:** Refines [ADR-0027](0027-port-ownership-follows-the-served-model.md) decision 1 (still Proposed): provenance is consulted before model ids when the agent reports it.
+- **Related:** Revises, in place, [ADR-0027](0027-port-ownership-follows-the-served-model.md) decisions 1 (ownership), 3 (Start adopts by model) and 4 (token loan), and [ADR-0026](0026-per-setup-engine-bearer-token.md) §5 (no loan to external engines). Both are still Proposed, so they are edited with dated notes rather than amended.
 - **Superseded by:** None
 
 ## Context
@@ -44,21 +44,22 @@ It misses daemonized and Docker engines (IR-151). Rejected.
 
 ## Decision
 
-1. **Listener identity.** For each probed loopback port the agent finds the LISTEN socket inode in `/proc/net/tcp{,6}`. When that inode changes, it resolves the owning pid, the pid's start time, and its cgroup (scope unit, Docker container id). The result goes on the snapshot as `listener`.
+1. **Listener identity.** For each probed loopback port the agent finds the LISTEN socket inode in `/proc/net/tcp{,6}`. A socket bound to loopback or the wildcard (what the probe reaches) wins over another bind address. When that inode changes, it resolves the owning pid, the pid's start time, and its cgroup (scope unit, Docker container id). The result goes on the snapshot as `listener`. An inode whose owner cannot be found is retried only every 30 s.
 2. **Origin.** The agent reports `origin` and `originSetupId`:
-   - `irori` when the listener is in a setup's scope unit, is the agent's own capture proxy for a setup, or is the exact process (pid and start time) recorded when that setup's start first answered on its port;
+   - `irori` when the listener is in a setup's scope unit, is the agent's own capture proxy for a setup, is the exact process (pid and start time) recorded for the setup, or runs in the same Docker container as that recorded process. A record is made when the setup's port first answers, and only for a process that **started** during that start: after it began and, for a daemonizing script, no later than 10 s after the script exited. The time the engine takes to load does not matter;
    - `external` otherwise;
    - `unknown` when the listener cannot be resolved, and from older agents.
 
-   The hub now sends the setup's port on `setup-start` (`servePort`). Recorded listeners persist in the driver state and survive agent restarts while the process lives.
+   The hub now sends the setup's port on `setup-start` (`servePort`). Recorded listeners persist in the driver state. A record whose process group is gone but whose recorded process (same pid and start time) still runs is restored at agent start, with its stop script.
 3. **Model from the command line.** When the engine's API gives no model, the agent reads the listener's argv locally and keeps only the model value (`--served-model-name`, `--alias`, `--model-path`, `--model`, `-m`, or `vllm serve <model>`).
-4. **Ownership.** The hub and web consult provenance first. `irori` names the owner, whatever the model ids say. An `external` engine belongs to no setup. `unknown` falls back to ADR-0027.
+4. **Ownership.** The hub and web consult provenance first. `irori` names the owner whatever the model ids say, and names no one when that setup is no longer on the port. An `external` engine belongs to no setup and is never lent a stopped setup's token. `unknown` falls back to ADR-0027.
 5. **Adopt.** A setup whose model an external engine serves offers **Adopt** (`POST /api/v1/setups/:id/adopt`):
    - the hub sends `setup-adopt` with the listener it saw;
    - the agent re-checks that exact process holds the port, then writes a driver record with the setup's scripts and that listener (nothing is spawned);
    - from then on the engine reads `irori` for that setup, and Stop runs the setup's stop script. The confirmation says so.
 
-   Start refuses a port held by an external engine and points at Adopt. Adopt needs the agent's `provenance` hello capability.
+   Start refuses a port held by an external engine and points at Adopt. Adopt needs the agent's `provenance` hello capability and is refused for usage-capture setups, whose proxy must bind before the engine. One agent request per setup at a time: Start and Adopt refuse while either waits for an ack. A probe pass received before the adoption cannot undo it.
+6. **Rollout.** Engines launched by an older agent outside a scope (daemonized, Docker) read `external` once their node runs the new agent. A row that is running and healthy on its own model when that happens is adopted automatically, once, and logged. A hand restart cannot qualify, because the old engine stops answering first and the row is no longer healthy.
 
 ## Consequences
 
@@ -72,14 +73,17 @@ It misses daemonized and Docker engines (IR-151). Rejected.
 
 - Hand-started engines are no longer taken over automatically (IR-151 and IRI-187 did that); the operator presses Adopt once.
 - The cmdline path does not see engines published with Docker `-p` (the listener is `docker-proxy`). Their model still needs the API or a token.
-- When a model is read from the command line, the token loan does not trigger. A 401 engine's metrics then stay unread until it is adopted and its setup's own token goes out.
+- When a model is read from the command line, the token loan does not trigger, and an external engine is never lent a token. A 401 engine's metrics then stay unread until it is adopted and its setup's own token goes out.
+- Adopting sends the setup's bearer token to the adopted process (its model id is self-reported). The Adopt confirmation says so.
+- An Irori engine whose recipe restarts it outside the scope (for example a supervisor or a systemd `Restart=` unit, not a Docker restart) reads `external` after the restart and needs Adopt.
 
 ### Risks and mitigations
 
 - **Pid reuse:** identity is pid plus start time.
 - **fd-scan cost:** the scan runs only when a port's socket inode changes.
 - **Secret leakage:** only a normalized model id leaves the argv reader. Agent tests assert that `--api-key` values never reach the snapshot.
-- **Rollback:** the agent fields are optional on the wire (older hubs drop them, older agents read `unknown`). No migration.
+- **Rollback:** the agent fields are optional on the wire (older hubs drop them, older agents read `unknown`). No migration. Rolling the agent back loses provenance (back to ADR-0027); rolling the hub back leaves `setup-adopt` records, which older hubs never send, harmless on the agent.
+- **Rollout:** see decision 6. A daemonized engine that is unhealthy at that moment needs a manual Adopt.
 
 ## Implementation and validation
 

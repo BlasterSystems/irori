@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { llmPortSnapshotSchema, type LlmPortSnapshot } from "@irori/core";
+import { llmPortSnapshotSchema, type EngineListener, type LlmPortSnapshot } from "@irori/core";
 import {
+  adoptTarget,
   decideOrigin,
   ListenerResolver,
   listenInodes,
@@ -13,7 +14,7 @@ import {
 
 /** A fixture procfs: files, directory listings and fd symlinks. */
 function fakeProc(): ProcFs & { files: Map<string, string>; links: Map<string, string>; scans: number } {
-  const files = new Map<string, string>();
+  const files = new Map<string, string>([["/proc/stat", "cpu 1 2 3\nbtime 1000\nprocesses 5\n"]]);
   const links = new Map<string, string>();
   const fs = {
     files,
@@ -63,6 +64,7 @@ const snap = (port: number, o: Partial<LlmPortSnapshot> = {}): LlmPortSnapshot =
   llmPortSnapshotSchema.parse({ port, host: "127.0.0.1", backend: "vllm", detected: true, model: null, probedAtMs: 1, ...o });
 
 const record = (o: Partial<ProvenanceRecord> & { setupId: string }): ProvenanceRecord => ({
+  scriptExitedAt: null,
   servePort: 8081,
   proxyPort: null,
   enginePort: null,
@@ -92,74 +94,104 @@ describe("procfs readers (IRI-189)", () => {
 });
 
 describe("ListenerResolver (IRI-189)", () => {
-  it("resolves pid, scope and container, and scans fds only when the inode changes", () => {
+  it("resolves pid, start time, scope and container; scans fds only when the inode changes", () => {
     let now = 5_000;
     const fs = fakeProc();
     fs.files.set("/proc/net/tcp", TCP_HEADER + tcpRow(8081, 111));
-    addProcess(fs, 900, { startTime: 77, inode: 111, cgroup: "0::/system.slice/irori-setup-abcd1234-9f0e.scope\n" });
-    addProcess(fs, 901, { startTime: 78, inode: 111 }); // a forked worker sharing the socket
+    addProcess(fs, 900, { startTime: 7700, inode: 111, cgroup: "0::/system.slice/irori-setup-abcd1234-9f0e.scope\n" });
+    addProcess(fs, 901, { startTime: 7800, inode: 111 }); // a forked worker sharing the socket
     const resolver = new ListenerResolver(fs, "/proc", () => now);
     resolver.refresh();
     const first = resolver.resolve(8081)!;
-    expect(first.listener).toEqual({ pid: 900, startTime: 77, inode: 111, scope: "irori-setup-abcd1234-9f0e", container: null });
-    expect(first.firstSeenMs).toBe(5_000);
+    expect(first.listener).toEqual({ pid: 900, startTime: 7700, inode: 111, scope: "irori-setup-abcd1234-9f0e", container: null });
+    // btime 1000 s + 7700 ticks / 100 Hz = 1 077 000 ms.
+    expect(first.processStartMs).toBe(1_077_000);
     const scans = fs.scans;
-    now = 9_000;
     resolver.refresh();
-    expect(resolver.resolve(8081)!.firstSeenMs).toBe(5_000);
+    resolver.resolve(8081);
     expect(fs.scans).toBe(scans); // cached: no fd scan
 
-    // A new listener binds the port: new inode → rescan, new first sighting.
+    // A new listener binds the port: new inode → rescan.
     fs.files.set("/proc/net/tcp", TCP_HEADER + tcpRow(8081, 555));
-    addProcess(fs, 1200, { startTime: 99, inode: 555, cgroup: "0::/system.slice/docker-0123456789abcdef0123.scope\n" });
+    addProcess(fs, 1200, { startTime: 9900, inode: 555, cgroup: "0::/system.slice/docker-0123456789abcdef0123.scope\n" });
     resolver.refresh();
-    const next = resolver.resolve(8081)!;
-    expect(next.listener).toMatchObject({ pid: 1200, container: "0123456789abcdef0123", scope: null });
-    expect(next.firstSeenMs).toBe(9_000);
+    expect(resolver.resolve(8081)!.listener).toMatchObject({ pid: 1200, container: "0123456789abcdef0123", scope: null });
     expect(fs.scans).toBe(scans + 1);
+
+    // An owner the scan cannot find is retried only every 30 s (review F11).
+    fs.files.set("/proc/net/tcp", TCP_HEADER + tcpRow(8081, 777));
+    resolver.refresh();
+    expect(resolver.resolve(8081)).toBeNull();
+    const afterMiss = fs.scans;
+    now += 10_000;
+    expect(resolver.resolve(8081)).toBeNull();
+    expect(fs.scans).toBe(afterMiss);
+    now += 30_000;
+    resolver.resolve(8081);
+    expect(fs.scans).toBe(afterMiss + 1);
 
     // Nothing listens: null.
     fs.files.set("/proc/net/tcp", TCP_HEADER);
     resolver.refresh();
     expect(resolver.resolve(8081)).toBeNull();
   });
+
+  it("prefers the socket the probe reaches (loopback or wildcard) over another bind address", () => {
+    const fs = fakeProc();
+    const row = (addr: string, port: number, inode: number) =>
+      `   0: ${addr}:${port.toString(16).toUpperCase().padStart(4, "0")} 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 ${inode} 1 0 100 0 0 10 0\n`;
+    fs.files.set("/proc/net/tcp", TCP_HEADER + row("050A000A", 8081, 1) + row("0100007F", 8081, 2));
+    expect(listenInodes(fs).get(8081)).toBe(2);
+  });
 });
 
 describe("decideOrigin (IRI-189)", () => {
-  const listener = { pid: 900, startTime: 77, inode: 111, scope: null, container: null };
-  const NOW = 1_000_000 + 60_000;
+  const listener: EngineListener = { pid: 900, startTime: 77, inode: 111, scope: null, container: null };
+  const at = (processStartMs: number, l: EngineListener = listener) => ({ listener: l, processStartMs });
+  const STARTED = 1_000_000;
 
   it("a listener in a setup's scope unit is that setup's (proof)", () => {
-    const v = decideOrigin(8081, { listener: { ...listener, scope: "irori-setup-aa-bb" }, firstSeenMs: 0 }, [record({ setupId: "s1", scopeUnit: "irori-setup-aa-bb" })], 1, NOW);
+    const v = decideOrigin(8081, at(0, { ...listener, scope: "irori-setup-aa-bb" }), [record({ setupId: "s1", scopeUnit: "irori-setup-aa-bb" })], 1);
     expect(v).toEqual({ origin: "irori", setupId: "s1", recordFor: null });
   });
 
   it("the agent's own capture proxy is the proxied setup's", () => {
-    const v = decideOrigin(8081, { listener: { ...listener, pid: 1 }, firstSeenMs: 0 }, [record({ setupId: "s1", proxyPort: 8081 })], 1, NOW);
+    const v = decideOrigin(8081, at(0, { ...listener, pid: 1 }), [record({ setupId: "s1", proxyPort: 8081 })], 1);
     expect(v).toMatchObject({ origin: "irori", setupId: "s1" });
   });
 
-  it("records the first listener after a start, then recognises exactly that process", () => {
-    const fresh = decideOrigin(8081, { listener, firstSeenMs: 1_000_500 }, [record({ setupId: "s1" })], 1, NOW);
+  it("records a process that started during the start, then recognises exactly that process", () => {
+    const fresh = decideOrigin(8081, at(STARTED + 500), [record({ setupId: "s1", startedAt: STARTED })], 1);
     expect(fresh).toEqual({ origin: "irori", setupId: "s1", recordFor: "s1" });
-    const known = decideOrigin(8081, { listener, firstSeenMs: 1_000_500 }, [record({ setupId: "s1", listener })], 1, NOW);
+    // However long it then takes to load and answer (review F4).
+    const slow = decideOrigin(8081, at(STARTED + 500), [record({ setupId: "s1", startedAt: STARTED, scriptExitedAt: STARTED + 1_000 })], 1);
+    expect(slow.origin).toBe("irori");
+    const known = decideOrigin(8081, at(STARTED + 500), [record({ setupId: "s1", startedAt: STARTED, listener })], 1);
     expect(known).toEqual({ origin: "irori", setupId: "s1", recordFor: null });
   });
 
-  it("a hand restart — even of the same model — is external", () => {
-    const restarted = { ...listener, pid: 950, startTime: 120 };
-    const v = decideOrigin(8081, { listener: restarted, firstSeenMs: 1_050_000 }, [record({ setupId: "s1", listener })], 1, NOW);
-    expect(v.origin).toBe("external");
+  it("a process started before the start, or after a daemonizing script exited, is external (review F4)", () => {
+    expect(decideOrigin(8081, at(STARTED - 60_000), [record({ setupId: "s1", startedAt: STARTED })], 1).origin).toBe("external");
+    // The container died at once; a hand start minutes later is not the setup's.
+    const r = record({ setupId: "s1", startedAt: STARTED, scriptExitedAt: STARTED + 3_000 });
+    expect(decideOrigin(8081, at(STARTED + 5 * 60_000), [r], 1).origin).toBe("external");
   });
 
-  it("a listener that predates the start, or appears long after it, is external", () => {
-    expect(decideOrigin(8081, { listener, firstSeenMs: 900_000 }, [record({ setupId: "s1" })], 1, NOW).origin).toBe("external");
-    expect(decideOrigin(8081, { listener, firstSeenMs: 1_000_500 }, [record({ setupId: "s1" })], 1, 1_000_000 + 31 * 60_000).origin).toBe("external");
+  it("a hand restart — even of the same model — is external; the same container restarting is not (review F3)", () => {
+    const restarted = { ...listener, pid: 950, startTime: 120 };
+    expect(decideOrigin(8081, at(STARTED + 99_000, restarted), [record({ setupId: "s1", listener })], 1).origin).toBe("external");
+    const inContainer = { ...listener, container: "abcdef123456" };
+    const again = { ...restarted, container: "abcdef123456" };
+    expect(decideOrigin(8081, at(STARTED + 99_000, again), [record({ setupId: "s1", listener: inContainer })], 1)).toEqual({
+      origin: "irori",
+      setupId: "s1",
+      recordFor: "s1",
+    });
   });
 
   it("no record for the port, or no listener", () => {
-    expect(decideOrigin(8081, { listener, firstSeenMs: 0 }, [], 1, NOW).origin).toBe("external");
-    expect(decideOrigin(8081, null, [], 1, NOW).origin).toBe("unknown");
+    expect(decideOrigin(8081, at(0), [], 1).origin).toBe("external");
+    expect(decideOrigin(8081, null, [], 1).origin).toBe("unknown");
   });
 });
 
@@ -175,6 +207,11 @@ describe("modelFromArgv (IRI-190)", () => {
 
   it("never mistakes the interpreter's -m module for a model, and returns null when unsure", () => {
     expect(modelFromArgv(["python3", "-m", "vllm.entrypoints.openai.api_server", "--port", "1"])).toBeNull();
+    expect(modelFromArgv(["/usr/bin/python3.12", "-u", "-m", "vllm.entrypoints.openai.api_server"])).toBeNull();
+    // A script's own -m after the script path is a model flag.
+    expect(modelFromArgv(["python3", "serve.py", "-m", "/m/x.gguf"])).toBe("x.gguf");
+    // URLs can carry credentials: never shipped.
+    expect(modelFromArgv(["engine", "--model", "https://user:tok@host/models/x"])).toBeNull();
     expect(modelFromArgv(["engine", "--api-key", "sk-secret"])).toBeNull();
     expect(modelFromArgv([])).toBeNull();
     // Process-controlled values are bounded: no huge or control-char ids.
@@ -201,7 +238,7 @@ describe("withProvenance (IRI-189/190)", () => {
 
   it("a hand-started token-protected engine: external, model from argv, secrets never shipped", () => {
     const { resolver, driver } = setup(["vllm", "serve", "/models/DeepSeek-V4.1-Flash-1017", "--api-key", "sk-very-secret"]);
-    const out = withProvenance(snap(8081), resolver, driver, 1, 2_000_000);
+    const out = withProvenance(snap(8081), resolver, driver, 1);
     expect(out).toMatchObject({ origin: "external", originSetupId: null, model: "DeepSeek-V4.1-Flash-1017" });
     expect(JSON.stringify(out)).not.toContain("sk-very-secret");
     expect(JSON.stringify(out)).not.toContain("--api-key");
@@ -211,18 +248,31 @@ describe("withProvenance (IRI-189/190)", () => {
 
   it("an API-read model wins over argv; an Irori start is recorded when it answers", () => {
     const { resolver, driver, records, recorded } = setup(["vllm", "serve", "/models/other"]);
-    records.push(record({ setupId: "s1", startedAt: 1_999_000 }));
-    const out = withProvenance(snap(8081, { model: "glm-5.3" }), resolver, driver, 1, 2_000_000);
+    // The listener's process started at btime 1000 s + 77 ticks = 1 000 770 ms.
+    records.push(record({ setupId: "s1", startedAt: 1_000_000 }));
+    const out = withProvenance(snap(8081, { model: "glm-5.3" }), resolver, driver, 1);
     expect(out).toMatchObject({ origin: "irori", originSetupId: "s1", model: "glm-5.3" });
     expect(recorded).toEqual([["s1", 900]]);
     // Not answering yet: not recorded.
     recorded.length = 0;
-    withProvenance(snap(8081, { detected: false }), resolver, driver, 1, 2_000_000);
+    withProvenance(snap(8081, { detected: false }), resolver, driver, 1);
     expect(recorded).toEqual([]);
   });
 
   it("a remote probe target gets no procfs verdict", () => {
     const { resolver, driver } = setup(["vllm"]);
-    expect(withProvenance(snap(8081, { host: "10.0.0.5" }), resolver, driver, 1, 2_000_000).origin).toBe("unknown");
+    expect(withProvenance(snap(8081, { host: "10.0.0.5" }), resolver, driver, 1).origin).toBe("unknown");
+  });
+});
+
+describe("adoptTarget (IRI-191)", () => {
+  it("adopts only the exact process the hub saw", () => {
+    const fs = fakeProc();
+    fs.files.set("/proc/net/tcp", TCP_HEADER + tcpRow(8081, 111));
+    addProcess(fs, 900, { startTime: 77, inode: 111 });
+    const resolver = new ListenerResolver(fs);
+    expect(adoptTarget(resolver, 8081, { pid: 900, startTime: 77 })).toMatchObject({ ok: true, listener: { pid: 900 } });
+    expect(adoptTarget(resolver, 8081, { pid: 900, startTime: 78 })).toMatchObject({ ok: false, error: expect.stringContaining("different process") });
+    expect(adoptTarget(resolver, 9999, { pid: 900, startTime: 77 })).toMatchObject({ ok: false, error: expect.stringContaining("nothing listens") });
   });
 });

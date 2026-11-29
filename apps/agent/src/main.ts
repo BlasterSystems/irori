@@ -24,7 +24,7 @@ import { CaptureProxy } from "@irori/proxy";
 import { emitUsageSpan, initOtel, shutdownOtel } from "./otel.js";
 import { DEFAULT_LLM_CADENCE_MS, loadConfig } from "./config.js";
 import { benchApiKey, LlmProbeSet, mergeProbeTargets } from "./llm-probe-set.js";
-import { ListenerResolver, withProvenance } from "./provenance.js";
+import { adoptTarget, ListenerResolver, withProvenance } from "./provenance.js";
 import { AgentTransport, type LlmRuntimeConfig } from "./transport.js";
 import { selfBundleSha256Sync } from "./bundle.js";
 import { AGENT_VERSION } from "./version.js";
@@ -399,7 +399,7 @@ async function run(): Promise<void> {
       (async () => {
         const raw = await Promise.all(probes.all().map((probe) => probe.probe(detectOnly)));
         listeners.refresh();
-        return raw.map((snap) => withProvenance(snap, listeners, driver, process.pid, Date.now()));
+        return raw.map((snap) => withProvenance(snap, listeners, driver, process.pid));
       })(),
     onLlmConfig: mergeLlmConfig,
     onJobRequest: (jobId, kind, params) => {
@@ -433,12 +433,8 @@ async function run(): Promise<void> {
     // IRI-191: adopt the engine the hub saw on the serving port — refused when
     // a different process holds the port by now.
     onSetupAdopt: async (msg) => {
-      listeners.refresh();
-      const now = listeners.resolve(msg.servePort);
-      if (now === null) return { ok: false, error: `nothing listens on :${msg.servePort} any more` };
-      if (now.listener.pid !== msg.expect.pid || now.listener.startTime !== msg.expect.startTime) {
-        return { ok: false, error: `a different process now holds :${msg.servePort} — refresh and try again` };
-      }
+      const target = adoptTarget(listeners, msg.servePort, msg.expect);
+      if (!target.ok) return { ok: false, error: target.error };
       return driver.adopt(
         msg.setupId,
         msg.runId,
@@ -447,7 +443,7 @@ async function run(): Promise<void> {
         msg.env,
         { start: msg.scriptStartArgs, stop: msg.scriptStopArgs },
         msg.servePort,
-        now.listener,
+        target.listener,
       );
     },
     onSetupStatus: (setupId) => driver.reportStatus(setupId),
