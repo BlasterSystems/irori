@@ -5,8 +5,10 @@ import {
   filterModels,
   inventorySummary,
   leftoverLabel,
+  orphanActionsFor,
   orphanHint,
   orphanRowsFor,
+  orphanStoreNote,
   registerCopy,
   registerRequestFor,
   resumeCopy,
@@ -63,16 +65,89 @@ describe("orphanRowsFor (IR-133)", () => {
         ],
       }),
     ).toEqual([
-      { repo: "a/one", state: "adoptable" },
-      { repo: "b/two", state: "resumable" },
-      { repo: "c/three", state: "unknown" },
+      { repo: "a/one", state: "adoptable", storeNames: null },
+      { repo: "b/two", state: "resumable", storeNames: null },
+      { repo: "c/three", state: "unknown", storeNames: null },
     ]);
   });
 
   it("keeps pre-classification reports rendering as unknown (Register-only)", () => {
-    expect(orphanRowsFor({ orphans: ["x/y"], orphanStates: [] })).toEqual([{ repo: "x/y", state: "unknown" }]);
+    expect(orphanRowsFor({ orphans: ["x/y"], orphanStates: [] })).toEqual([{ repo: "x/y", state: "unknown", storeNames: null }]);
     expect(orphanHint("unknown")).toBeNull();
     expect(orphanHint("resumable")).toContain("completed files are not re-copied");
+  });
+});
+
+describe("orphan store names (IRI-183)", () => {
+  const model = (name: string, repository: string) => ({ name, repository, runtime: "vllm", bytes: null });
+  const store = {
+    models: [
+      model("glm-5.3-flash-dflash2", "incoai/GLM-5.3-Flash-DFlash2"),
+      model("Muse-Glimmer-30B-GGUF-kquant", "meta-models/Muse-Glimmer-30B-GGUF"),
+      model("Muse-Glimmer-30B-GGUF-draft", "meta-models/Muse-Glimmer-30B-GGUF"),
+    ],
+  };
+  const rows = (orphans: string[], state: "adoptable" | "resumable" = "adoptable") =>
+    orphanRowsFor({ orphans, orphanStates: orphans.map((repo) => ({ repo, state })) }, store);
+
+  it("dispatches the store name when one store model has the repository", () => {
+    // The cache dir name gives the id in the publisher's case; the store may differ.
+    const [row] = rows(["incoai/glm-5.3-flash-dflash2"]);
+    expect(row!.storeNames).toEqual(["glm-5.3-flash-dflash2"]);
+    expect(orphanActionsFor(row!)).toEqual([{ target: "glm-5.3-flash-dflash2", label: "Register" }]);
+    expect(orphanStoreNote(row!)).toBe("store model glm-5.3-flash-dflash2");
+    expect(registerRequestFor(orphanActionsFor(row!)[0]!.target, "operator")).toEqual({
+      kind: "register-local",
+      params: { name: "glm-5.3-flash-dflash2", user: "operator" },
+    });
+  });
+
+  it("resumes by store name too", () => {
+    const [row] = rows(["incoai/GLM-5.3-Flash-DFlash2"], "resumable");
+    const actions = orphanActionsFor(row!);
+    expect(actions).toEqual([{ target: "glm-5.3-flash-dflash2", label: "Resume transfer" }]);
+    expect(resumeRequestFor(actions[0]!.target, "operator")).toEqual({
+      kind: "sync-local",
+      params: { name: "glm-5.3-flash-dflash2", user: "operator" },
+    });
+  });
+
+  it("offers one action per store name when several share the repository", () => {
+    const [row] = rows(["meta-models/Muse-Glimmer-30B-GGUF"]);
+    expect(orphanActionsFor(row!)).toEqual([
+      { target: "Muse-Glimmer-30B-GGUF-draft", label: "Register as Muse-Glimmer-30B-GGUF-draft" },
+      { target: "Muse-Glimmer-30B-GGUF-kquant", label: "Register as Muse-Glimmer-30B-GGUF-kquant" },
+    ]);
+    expect(orphanStoreNote(row!)).toContain("2 store models");
+    const [resumable] = rows(["meta-models/Muse-Glimmer-30B-GGUF"], "resumable");
+    expect(orphanActionsFor(resumable!).map((a) => a.label)).toEqual([
+      "Resume as Muse-Glimmer-30B-GGUF-draft",
+      "Resume as Muse-Glimmer-30B-GGUF-kquant",
+    ]);
+  });
+
+  it("offers nothing when the repository is not in a known store view", () => {
+    const [row] = rows(["someone/hand-downloaded"]);
+    expect(row!.storeNames).toEqual([]);
+    expect(orphanActionsFor(row!)).toEqual([]);
+    expect(orphanStoreNote(row!)).toContain("not found in this node's view of the store");
+  });
+
+  it("keeps sending the repository id when the store view is unknown", () => {
+    // No store on the node, a caller without one, and a view that lists nothing.
+    const cache = { orphans: ["incoai/GLM-5.3-Flash-DFlash2"], orphanStates: [] };
+    for (const row of [orphanRowsFor(cache, null)[0], orphanRowsFor(cache)[0], orphanRowsFor(cache, { models: [] })[0]]) {
+      expect(row!.storeNames).toBeNull();
+      expect(orphanActionsFor(row!)).toEqual([{ target: "incoai/GLM-5.3-Flash-DFlash2", label: "Register" }]);
+      expect(orphanStoreNote(row!)).toBeNull();
+    }
+  });
+
+  it("names the store model in the confirm title only when it differs from the repository", () => {
+    expect(registerCopy("o/r", "r-q4").title).toBe("Register o/r from the local cache as r-q4?");
+    expect(registerCopy("o/r", "o/r").title).toBe("Register o/r from the local cache?");
+    expect(resumeCopy("o/r", "r-q4").title).toBe("Resume transferring o/r as r-q4?");
+    expect(resumeCopy("o/r").title).toBe("Resume transferring o/r?");
   });
 });
 

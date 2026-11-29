@@ -48,8 +48,10 @@ import {
   refreshNodeInventory,
   registerCopy,
   registerRequestFor,
+  orphanActionsFor,
   orphanHint,
   orphanRowsFor,
+  orphanStoreNote,
   resumeCopy,
   resumeRequestFor,
   storeMountLabel,
@@ -778,15 +780,17 @@ function askDelete(target: DeleteTarget): void {
 
 // IR-104: register an unregistered cache dir in place (modelctl register-local,
 // verify-then-register, no transfer). Same machine, secondary button + hint.
-function askRegister(repo: string, user: string): void {
-  const copy = registerCopy(repo);
+// IRI-183: `target` is the store name the row resolved (the repository id
+// only when the node's store view is unknown).
+function askRegister(repo: string, target: string, user: string): void {
+  const copy = registerCopy(repo, target);
   confirmAction({
     title: copy.title,
     body: copy.body,
     danger: copy.danger,
     hint: "verification is read-only — nothing is transferred",
     secondary: true,
-    run: () => runModelJob(registerRequestFor(repo, user)),
+    run: () => runModelJob(registerRequestFor(target, user)),
   });
 }
 
@@ -818,15 +822,15 @@ async function installModelctl(user: string): Promise<void> {
   }
 }
 
-function askResume(repo: string, user: string): void {
-  const copy = resumeCopy(repo);
+function askResume(repo: string, target: string, user: string): void {
+  const copy = resumeCopy(repo, target);
   confirmAction({
     title: copy.title,
     body: copy.body,
     danger: copy.danger,
     hint: "staged files are reused — only the missing bytes transfer",
     secondary: true,
-    run: () => runModelJob(resumeRequestFor(repo, user)),
+    run: () => runModelJob(resumeRequestFor(target, user)),
   });
 }
 
@@ -1301,26 +1305,25 @@ onUnmounted(() => {
                 <!-- IR-133: the adoption state decides the CTA. A partial
                      (resumable) transfer's only working recovery is re-running
                      sync-local; register-local structurally refuses it. -->
-                <tr v-for="row in orphanRowsFor(cache)" :key="row.repo">
+                <!-- IRI-183: the action dispatches the store name the row
+                     resolved; one button per name when several share the
+                     repository, none when the repository is not in the store. -->
+                <tr v-for="row in orphanRowsFor(cache, inventory.store)" :key="row.repo">
                   <td class="model-repo" :title="row.repo">
                     {{ row.repo }}
+                    <span v-if="orphanStoreNote(row)" class="stat__sub faint" style="display: block;">{{ orphanStoreNote(row) }}</span>
                     <span v-if="orphanHint(row.state)" class="stat__sub faint" style="display: block;">{{ orphanHint(row.state) }}</span>
                   </td>
-                  <td style="text-align: right; white-space: nowrap;">
+                  <td style="text-align: right;">
                     <button
-                      v-if="row.state === 'resumable'"
+                      v-for="action in orphanActionsFor(row)"
+                      :key="action.target"
                       class="btn btn--ghost btn--sm"
+                      style="margin-left: 6px;"
                       :disabled="opBusy || nodeBusyJob !== null"
                       :title="nodeBusyLabel || undefined"
-                      @click="askResume(row.repo, cache.user)"
-                    >Resume transfer</button>
-                    <button
-                      v-else
-                      class="btn btn--ghost btn--sm"
-                      :disabled="opBusy || nodeBusyJob !== null"
-                      :title="nodeBusyLabel || undefined"
-                      @click="askRegister(row.repo, cache.user)"
-                    >Register</button>
+                      @click="row.state === 'resumable' ? askResume(row.repo, action.target, cache.user) : askRegister(row.repo, action.target, cache.user)"
+                    >{{ action.label }}</button>
                   </td>
                 </tr>
               </tbody>

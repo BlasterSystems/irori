@@ -74,6 +74,18 @@ All notable changes to Irori are recorded here. Format follows
 
 ### Fixed
 
+- **Register and Resume transfer work on a mount that hides the store's
+  links** (IR-299 / IRI-183). Both sent modelctl the Hugging Face repository
+  id of the unregistered cache entry. modelctl finds an id by listing the
+  store's symlinks, which an SMB mount shows as directories, so every
+  Register on a Spark failed with "has no active NAS model" for models that
+  are in the store. The node page now sends the store name, which modelctl
+  0.25.1 and newer resolve without the link. The row shows that name. When
+  several store models share the repository there is one action per name,
+  and when the repository isn't in the store there is no action and the row
+  says so. The hub no longer records a repository id as a model on the node
+  after such a job succeeds.
+
 - **Sync from the NAS no longer fails with "no active NAS reference" without
   explanation** (IR-289 / IRI-173). An SMB mount shows the store's `active/`
   symlinks as directories, and modelctl `sync-local` only accepts a symlink.

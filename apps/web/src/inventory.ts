@@ -7,6 +7,7 @@ import {
   type InventoryLeftover,
   type InventoryLocalCache,
   type InventoryModel,
+  type InventoryStore,
   type NodeInventory,
 } from "@irori/core";
 import type { JobView } from "./models";
@@ -121,20 +122,27 @@ export function deleteConfirmCopy(target: DeleteTarget): { title: string; body: 
   }
 }
 
-/** IR-104: a register-local request for an unregistered cache dir. */
+/** IR-104: a register-local request for an unregistered cache dir. `target`
+ *  is the store name the row resolved (IRI-183), or the repository id when
+ *  the node's store view is unknown. */
 export interface RegisterRequest {
   kind: "register-local";
   params: { name: string; user: string };
 }
 
-export function registerRequestFor(repo: string, user: string): RegisterRequest {
-  return { kind: "register-local", params: { name: repo, user } };
+export function registerRequestFor(target: string, user: string): RegisterRequest {
+  return { kind: "register-local", params: { name: target, user } };
+}
+
+/** " as NAME" when the action names a store model other than the repo id. */
+function asStoreName(repo: string, target: string | undefined): string {
+  return target === undefined || target === repo ? "" : ` as ${target}`;
 }
 
 /** Human title/body for the register confirm card. */
-export function registerCopy(repo: string): { title: string; body: string; danger: string } {
+export function registerCopy(repo: string, target?: string): { title: string; body: string; danger: string } {
   return {
-    title: `Register ${repo} from the local cache?`,
+    title: `Register ${repo} from the local cache${asStoreName(repo, target)}?`,
     body: "Verifies this cache entry against the NAS object by hash (blob identity plus small-file hashes) and writes the registration. Nothing is transferred; any mismatch refuses the registration.",
     danger: "Register",
   };
@@ -149,14 +157,14 @@ export interface ResumeRequest {
   params: { name: string; user: string };
 }
 
-export function resumeRequestFor(repo: string, user: string): ResumeRequest {
-  return { kind: "sync-local", params: { name: repo, user } };
+export function resumeRequestFor(target: string, user: string): ResumeRequest {
+  return { kind: "sync-local", params: { name: target, user } };
 }
 
 /** Human title/body for the resume confirm card. */
-export function resumeCopy(repo: string): { title: string; body: string; danger: string } {
+export function resumeCopy(repo: string, target?: string): { title: string; body: string; danger: string } {
   return {
-    title: `Resume transferring ${repo}?`,
+    title: `Resume transferring ${repo}${asStoreName(repo, target)}?`,
     body: "Continues the interrupted transfer from the staging area into this cache. Files already copied are not re-transferred.",
     danger: "Resume transfer",
   };
@@ -168,12 +176,71 @@ export function orphanHint(state: "adoptable" | "resumable" | "unknown"): string
   return state === "resumable" ? "partial transfer — Resume continues from staging; completed files are not re-copied" : null;
 }
 
+export interface OrphanRow {
+  repo: string;
+  state: "adoptable" | "resumable" | "unknown";
+  /**
+   * IRI-183: the store names whose repository is this cache entry's, as the
+   * node's own store view lists them. `[]` = the repository is not in the
+   * store; `null` = the store view is unknown (no store on the node, or a
+   * view that lists no model, which is what a failed read looks like).
+   */
+  storeNames: string[] | null;
+}
+
 /** Orphan rows with their adoption state (IR-133). Reports from
  *  pre-classification agents carry no states, so every row falls back to
- *  `unknown` — the Register-only behavior they shipped with. */
-export function orphanRowsFor(cache: Pick<InventoryLocalCache, "orphans" | "orphanStates">): Array<{ repo: string; state: "adoptable" | "resumable" | "unknown" }> {
+ *  `unknown` — the Register-only behavior they shipped with.
+ *
+ *  IRI-183: each row also carries the store names for its repository.
+ *  modelctl takes a store name or a repository id, but it resolves an id by
+ *  listing the store's symlinks, which an SMB mount hides; a name always
+ *  works. Repositories compare without case, as the agent's orphan scan does. */
+export function orphanRowsFor(
+  cache: Pick<InventoryLocalCache, "orphans" | "orphanStates">,
+  store?: Pick<InventoryStore, "models"> | null,
+): OrphanRow[] {
   const states = new Map(cache.orphanStates.map((s) => [s.repo, s.state]));
-  return cache.orphans.map((repo) => ({ repo, state: states.get(repo) ?? "unknown" }));
+  const known = store !== null && store !== undefined && store.models.length > 0;
+  return cache.orphans.map((repo) => {
+    const wanted = repo.toLowerCase();
+    const storeNames = known
+      ? store.models.filter((m) => m.repository.toLowerCase() === wanted).map((m) => m.name).sort((a, b) => a.localeCompare(b))
+      : null;
+    return { repo, state: states.get(repo) ?? "unknown", storeNames };
+  });
+}
+
+/** One button of an orphan row: the modelctl selector it dispatches. */
+export interface OrphanAction {
+  target: string;
+  label: string;
+}
+
+/**
+ * IRI-183: the actions an orphan row offers. One store name = the usual
+ * button, dispatching that name. Several = one button per name, since only
+ * the operator knows which model the cache entry is. Not in the store = no
+ * button (modelctl has nothing to verify against). Unknown store view = the
+ * repository id, as before.
+ */
+export function orphanActionsFor(row: OrphanRow): OrphanAction[] {
+  const verb = row.state === "resumable" ? "Resume" : "Register";
+  const plain = row.state === "resumable" ? "Resume transfer" : "Register";
+  if (row.storeNames === null) return [{ target: row.repo, label: plain }];
+  if (row.storeNames.length === 1) return [{ target: row.storeNames[0]!, label: plain }];
+  return row.storeNames.map((name) => ({ target: name, label: `${verb} as ${name}` }));
+}
+
+/** IRI-183: what the row says about the store, under the repository. */
+export function orphanStoreNote(row: OrphanRow): string | null {
+  if (row.storeNames === null) return null;
+  // The node's view can miss a model the store holds (a scan drops an entry
+  // whose manifest it cannot read; a catalog can be stale), so this names
+  // the view, and the refresh that corrects it, before the download.
+  if (row.storeNames.length === 0) return "not found in this node's view of the store — refresh the inventory, or download it to the store first";
+  if (row.storeNames.length === 1) return `store model ${row.storeNames[0]}`;
+  return `${row.storeNames.length} store models share this repository — pick the one this entry holds`;
 }
 
 /** The snapshot storage entry backing a store root (mount prefix, longest wins). */
