@@ -387,6 +387,10 @@ export class LlmPortProbe {
       engineMeta: metrics.engineMeta ?? null,
       tokens: metrics.tokens ?? null,
       probedAtMs: this.now(),
+      // IRI-189: provenance is added by the caller, which sees every port.
+      listener: null,
+      origin: "unknown",
+      originSetupId: null,
     };
   }
 

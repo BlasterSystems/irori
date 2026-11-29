@@ -2223,6 +2223,26 @@ export function createApp(deps: AppDeps): Express {
   });
 
   app.post(
+    "/api/v1/setups/:id/adopt",
+    audit({ action: "setup.adopt", targetType: "setup", summary: (req) => `setup adopted an engine started outside Irori (${req.params.id ?? "?"})` }, getAudit),
+    async (req, res) => {
+    const id = parseUuidParam(req);
+    if (id === null) return res.status(400).json({ error: "invalid setup id" });
+    const setups = requireSetups(res);
+    if (!setups) return;
+    try {
+      const setup = await setups.adopt(id);
+      res.status(200).json({ setup });
+    } catch (err) {
+      if (err instanceof SetupNotFoundError) return res.status(404).json({ error: err.message });
+      if (err instanceof SetupBusyError) return res.status(409).json({ error: err.message });
+      if (err instanceof SetupOfflineError) return res.status(409).json({ error: err.message });
+      if (err instanceof SetupStartError) return res.status(409).json({ error: err.message });
+      throw err;
+    }
+  });
+
+  app.post(
     "/api/v1/setups/:id/stop",
     audit({ action: "setup.stop", targetType: "setup", summary: (req) => `setup stopped (${req.params.id ?? "?"})` }, getAudit),
     async (req, res) => {

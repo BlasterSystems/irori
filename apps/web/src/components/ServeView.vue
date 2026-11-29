@@ -35,6 +35,8 @@ import {
   stageVal,
   startSetup,
   stopSetup,
+  adoptSetup,
+  externalEngineFor,
   validateScripts,
   workerCapHint,
   composeScriptPath,
@@ -95,9 +97,10 @@ const summaryLine = computed(() => (setups.value.length === 0 ? "" : setupSummar
  */
 function probeSees(setup: SetupInfo): boolean {
   if (!probeSeesEngine(setup, probes.value)) return false;
-  // IRI-187: the engine's model decides which row owns it.
-  const model = probes.value.get(setup.headNodeId)?.ports.find((p) => p.port === setup.port)?.model ?? null;
-  return ownsProbePort(setup, setups.value, model);
+  // IRI-187: the engine's model decides which row owns it — after IRI-191's
+  // provenance (who launched it), when the node's agent reports it.
+  const port = probes.value.get(setup.headNodeId)?.ports.find((p) => p.port === setup.port);
+  return ownsProbePort(setup, setups.value, port?.model ?? null, { origin: port?.origin, originSetupId: port?.originSetupId ?? null });
 }
 
 /**
@@ -230,6 +233,40 @@ async function onStart(setup: SetupInfo): Promise<void> {
   } finally {
     startingId.value = null;
   }
+}
+
+/**
+ * IRI-191: Adopt an engine started outside Irori into an existing setup. Armed
+ * like Stop: the confirm click says what adoption means — the setup's bearer
+ * token is then sent to that engine, and Stop runs the setup's stop script.
+ */
+const armedAdopt = ref<string | null>(null);
+const adoptingId = ref<string | null>(null);
+let armedAdoptTimer: ReturnType<typeof setTimeout> | undefined;
+
+async function onArmAdopt(setupId: string): Promise<void> {
+  if (armedAdopt.value !== setupId) {
+    armedAdopt.value = setupId;
+    clearTimeout(armedAdoptTimer);
+    armedAdoptTimer = setTimeout(() => (armedAdopt.value = null), 6000);
+    return;
+  }
+  armedAdopt.value = null;
+  if (adoptingId.value !== null) return;
+  adoptingId.value = setupId;
+  actionError.value = null;
+  try {
+    await adoptSetup(setupId);
+    await load();
+  } catch (err) {
+    actionError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    adoptingId.value = null;
+  }
+}
+
+function externalEngine(setup: SetupInfo): { model: string } | null {
+  return externalEngineFor(setup, probes.value);
 }
 
 /** Armed stop: first click arms, second within 4 s confirms. */
@@ -999,10 +1036,21 @@ function fmtGiB(bytes: number | null): string {
           <span class="chip">{{ row.backend }}</span>
           <span class="chip">{{ row.nodeName }}</span>
           <span v-if="row.decodeTps !== null" class="chip chip--ok">{{ row.decodeTps.toFixed(1) }} tok/s</span>
+          <!-- IRI-191: the node's agent says who launched it. -->
+          <span v-if="row.origin === 'external'" class="chip chip--warn" title="The process on this port was not launched by Irori">started outside Irori</span>
           <span class="grow"></span>
           <div class="row">
             <template v-if="row.managedSetupId !== null">
               <button class="bs-link" @click="openManaged(row)">managed · {{ row.managedName }}</button>
+            </template>
+            <template v-else-if="row.adoptSetupId !== null">
+              <button
+                class="btn btn--secondary btn--sm"
+                :disabled="adoptingId !== null"
+                @click="onArmAdopt(row.adoptSetupId)"
+              >
+                {{ adoptingId === row.adoptSetupId ? "Adopting…" : armedAdopt === row.adoptSetupId ? `Confirm — ${row.adoptName}'s token and stop script will apply` : `Adopt into ${row.adoptName}…` }}
+              </button>
             </template>
             <template v-else>
               <span class="chip chip--muted">unmanaged</span>
@@ -1038,6 +1086,14 @@ function fmtGiB(bytes: number | null): string {
               @click="onStart(setup)"
             >
               {{ startingId === setup.id ? "Starting…" : "Start" }}
+            </button>
+            <button
+              v-if="externalEngine(setup) !== null"
+              class="btn btn--secondary btn--sm"
+              :disabled="adoptingId !== null"
+              @click="onArmAdopt(setup.id)"
+            >
+              {{ adoptingId === setup.id ? "Adopting…" : armedAdopt === setup.id ? "Confirm — this setup's token and stop script will apply" : "Adopt…" }}
             </button>
             <button
               v-if="setup.status === 'starting' || setup.status === 'running' || canStop(setup)"
@@ -1082,6 +1138,11 @@ function fmtGiB(bytes: number | null): string {
           <div v-if="setup.health === 'foreign'" class="banner banner--warn setup__alert">
             <span class="dot dot--warn" aria-hidden="true"></span>
             <span>{{ setupSubline(setup) }}</span>
+          </div>
+          <!-- IRI-191: its model is being served, but not by an engine Irori started. -->
+          <div v-if="externalEngine(setup) !== null" class="banner banner--warn setup__alert">
+            <span class="dot dot--warn" aria-hidden="true"></span>
+            <span>external engine serving {{ externalEngine(setup)!.model }} on :{{ setup.port }} — started outside Irori. Adopt it to manage it here.</span>
           </div>
           <p v-if="setupSubline(setup) !== '' && setup.status !== 'failed' && setup.health !== 'foreign'" class="stat__sub" style="margin-top: 8px">{{ setupSubline(setup) }}</p>
         </div>

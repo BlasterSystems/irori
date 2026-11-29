@@ -162,6 +162,8 @@ export interface AgentHub {
   isScopeCapable(nodeId: string): boolean;
   /** IRI-184: the node's live agent passes script arguments to setup scripts. */
   supportsScriptArgs(nodeId: string): boolean;
+  /** IRI-189/191: the node's live agent reports engine provenance and adopts. */
+  supportsProvenance(nodeId: string): boolean;
   /** Sends a raw frame to a connected node's agent; false when offline. */
   sendToNode(nodeId: string, msg: unknown): boolean;
   /** Resends the node's config-update (probe ports, cadence, nasRoot, HF token) live. */
@@ -203,6 +205,7 @@ export function createAgentHub(deps: AgentHubDeps): AgentHub {
   // seconds, and an offline agent cannot be updated anyway.
   const scopeCapableNodes = new Set<string>();
   const scriptArgsNodes = new Set<string>();
+  const provenanceNodes = new Set<string>();
   const nodeSockets = new Map<string, WebSocket>();
   const lastMarkedAt = new Map<string, number>();
   const pending: Array<{ nodeId: string; kind: "snapshot" | "llm" | "job-done" | "bench-done"; payload: unknown }> = [];
@@ -376,6 +379,8 @@ export function createAgentHub(deps: AgentHubDeps): AgentHub {
         else scopeCapableNodes.delete(id);
         if (msg.scriptArgs === true) scriptArgsNodes.add(id);
         else scriptArgsNodes.delete(id);
+        if (msg.provenance === true) provenanceNodes.add(id);
+        else provenanceNodes.delete(id);
         // IRI-012: settle any in-flight agent-update from the fresh version.
         // markSeen is throttled, so this hook is the only unthrottled spot.
         if (deps.jobEvents?.onHello) void deps.jobEvents.onHello(id, msg.agentVersion).catch(() => {});
@@ -622,6 +627,7 @@ export function createAgentHub(deps: AgentHubDeps): AgentHub {
     online: () => onlineNodes,
     isScopeCapable: (nodeId) => scopeCapableNodes.has(nodeId),
     supportsScriptArgs: (nodeId) => scriptArgsNodes.has(nodeId),
+    supportsProvenance: (nodeId) => provenanceNodes.has(nodeId),
     sendToNode(nodeId, msg) {
       const ws = nodeSockets.get(nodeId);
       if (ws === undefined || ws.readyState !== WebSocket.OPEN) return false;

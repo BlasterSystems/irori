@@ -53,6 +53,8 @@ interface Harness {
   fabric: { value: "mesh" | Array<[string, string]> | null };
   /** IRI-184: nodes whose agent hello reported `scriptArgs`. */
   scriptArgs: Set<string>;
+  /** IRI-189/191: nodes whose agent hello reported `provenance`. */
+  provenance: Set<string>;
   /** The deps the service was built with, to build variants of it. */
   deps: SetupsServiceDeps;
 }
@@ -70,6 +72,7 @@ function makeHarness(db: DbHandle["db"], rings: Rings, sse: Pick<SseHub, "send">
   const repairing = new Set<string>();
   const canceled: string[] = [];
   const scriptArgs = new Set<string>();
+  const provenance = new Set<string>();
   const fakeTopology = async (): Promise<Pick<Topology, "links" | "switches" | "nodes">> => {
     if (fabric.value === null) throw new Error("no topology");
     const all = await myNodes();
@@ -125,6 +128,7 @@ function makeHarness(db: DbHandle["db"], rings: Rings, sse: Pick<SseHub, "send">
       presentNodesFor: async (name) => [...(holders.get(name) ?? [])],
     },
     supportsScriptArgs: (nodeId) => scriptArgs.has(nodeId),
+    supportsProvenance: (nodeId) => provenance.has(nodeId),
     encryptionKey: TEST_ENCRYPTION_KEY,
     getStoreView: async (nodeId) => storeViews.get(nodeId) ?? null,
     getSyncModelctlVersion: async () => pin.value,
@@ -132,7 +136,7 @@ function makeHarness(db: DbHandle["db"], rings: Rings, sse: Pick<SseHub, "send">
     isPushBeingRepaired: (jobId) => repairing.has(jobId),
     log: () => {},
   };
-  return { service: createSetupsService(deps), sent, refreshed, online, created, holders, catalog, storeViews, pin, fabric, repairing, canceled, scriptArgs, deps };
+  return { service: createSetupsService(deps), sent, refreshed, online, created, holders, catalog, storeViews, pin, fabric, repairing, canceled, scriptArgs, provenance, deps };
 }
 
 interface Ids {
@@ -994,6 +998,271 @@ d("setups service", () => {
     expect((await ctx.service.get(exact.id))!.status).toBe("running");
     expect((await ctx.service.get(exact.id))!.health).toBe("healthy");
     await h.db.delete(setups).where(inArray(setups.id, [loose.id, exact.id]));
+  });
+
+  describe("engine provenance (IRI-189/191)", () => {
+    const base = {
+      kind: "single" as const,
+      nodes: [],
+      scriptStart: "/s/start.sh",
+      scriptStop: "/s/stop.sh",
+      env: { modelName: false, port: false, extraArgs: "", modelPath: false },
+    };
+    const listener = { pid: 4242, startTime: 77, inode: 9, scope: null, container: null };
+    const poll = (id: string) =>
+      ctx.service.onDriverEvent({ type: "setup-event", setupId: id, runId: null, state: "stopped", exitCode: null, pid: null, pgid: null, error: null }, ids.head);
+    const startAndAck = async (id: string): Promise<void> => {
+      const before = ctx.sent.length;
+      const starting = ctx.service.start(id);
+      await waitFor(() => ctx.sent.slice(before).some((s) => s.msg.type === "setup-start" && s.msg.setupId === id));
+      ctx.service.onDriverAck({ type: "setup-ack", setupId: id, ok: true, error: null }, ids.head);
+      await starting;
+    };
+
+    it("sends the serving port with every start", async () => {
+      const row = await ctx.service.create({ ...base, headNodeId: ids.head, name: "serve-port", model: "Serve-Port", port: 9190 });
+      await startAndAck(row.id);
+      const frame = ctx.sent.filter((s) => s.msg.type === "setup-start" && s.msg.setupId === row.id).pop()!;
+      expect(frame.msg.servePort).toBe(9190);
+      await h.db.delete(setups).where(eq(setups.id, row.id));
+    });
+
+    it("the agent's word on who launched the engine beats model ids", async () => {
+      // A runs its own loosely-named model; parked B declares the exact id.
+      const a = await ctx.service.create({ ...base, headNodeId: ids.head, name: "prov-a", model: "Qwen3", port: 9191 });
+      const b = await ctx.service.create({ ...base, headNodeId: ids.head, name: "prov-b", model: "Qwen3-32B", port: 9191 });
+      await startAndAck(a.id);
+      rings.pushLlm(ids.head, {
+        serverTimeMs: Date.now(),
+        ports: [makeLlmPort({ port: 9191, host: "127.0.0.1", detected: true, model: "qwen3-32b", origin: "irori", originSetupId: a.id, listener })],
+      });
+      await ctx.service.tick();
+      await poll(a.id);
+      await poll(b.id);
+      expect((await ctx.service.get(a.id))!.health).toBe("healthy");
+      expect((await ctx.service.get(b.id))!.status).toBe("stopped");
+      await h.db.delete(setups).where(inArray(setups.id, [a.id, b.id]));
+    });
+
+    it("an engine started outside Irori is never adopted silently; Adopt takes it over", async () => {
+      ctx.provenance.add(ids.head);
+      try {
+        const glm = await ctx.service.create({ ...base, headNodeId: ids.head, name: "ext-glm", model: "GLM-5.3-Flash-EXL3", port: 9192 });
+        const ds = await ctx.service.create({ ...base, headNodeId: ids.head, name: "ext-ds", model: "DeepSeek-V4.1-Flash-1017", port: 9192 });
+        await startAndAck(glm.id);
+        // GLM killed by hand; DeepSeek started by hand: the agent says external.
+        const external = () =>
+          rings.pushLlm(ids.head, {
+            serverTimeMs: Date.now(),
+            ports: [makeLlmPort({ port: 9192, host: "127.0.0.1", detected: true, model: "deepseek-v4.1-flash-1017", origin: "external", listener })],
+          });
+        external();
+        await ctx.service.tick();
+        expect((await ctx.service.get(glm.id))!.lastError).toContain("started outside Irori");
+        await poll(glm.id);
+        const glmAfter = (await ctx.service.get(glm.id))!;
+        expect(glmAfter.status).toBe("stopped");
+        expect(glmAfter.lastError).toContain("started outside Irori");
+        // DeepSeek declares the model but did not launch it: not adopted.
+        await poll(ds.id);
+        expect((await ctx.service.get(ds.id))!.status).toBe("stopped");
+        // Start refuses, pointing at Adopt.
+        await expect(ctx.service.start(ds.id)).rejects.toThrowError(/started outside Irori — adopt it from this setup/);
+        await expect(ctx.service.start(glm.id)).rejects.toThrowError(/stop it first, or pick another port/);
+        // A setup whose model it is not cannot adopt it.
+        await expect(ctx.service.adopt(glm.id)).rejects.toThrowError(/adopt refused/);
+
+        // Adopt: the agent is asked to record exactly the listener the hub saw.
+        const before = ctx.sent.length;
+        const adopting = ctx.service.adopt(ds.id);
+        await waitFor(() => ctx.sent.slice(before).some((s) => s.msg.type === "setup-adopt"));
+        const frame = ctx.sent.slice(before).find((s) => s.msg.type === "setup-adopt")!;
+        expect(frame.msg).toMatchObject({ setupId: ds.id, servePort: 9192, expect: { pid: 4242, startTime: 77 } });
+        ctx.service.onDriverAck({ type: "setup-ack", setupId: ds.id, ok: true, error: null }, ids.head);
+        const adopted = await adopting;
+        expect(adopted).toMatchObject({ status: "running", health: "healthy" });
+        // From then on the agent reports it as DeepSeek's.
+        rings.pushLlm(ids.head, {
+          serverTimeMs: Date.now(),
+          ports: [makeLlmPort({ port: 9192, host: "127.0.0.1", detected: true, model: "deepseek-v4.1-flash-1017", origin: "irori", originSetupId: ds.id, listener })],
+        });
+        await ctx.service.tick();
+        await poll(ds.id);
+        expect((await ctx.service.get(ds.id))!.health).toBe("healthy");
+        // Adopting a running setup is refused.
+        await expect(ctx.service.adopt(ds.id)).rejects.toThrowError(SetupBusyError);
+        await h.db.delete(setups).where(inArray(setups.id, [glm.id, ds.id]));
+      } finally {
+        ctx.provenance.delete(ids.head);
+      }
+    });
+
+    it("review fixes: rollout auto-adopt, adoption grace, one request at a time, capture refused, no loan to external, unknown launcher", async () => {
+      ctx.provenance.add(ids.head);
+      try {
+        // F2: a row serving its model by IRI-187 rules when its agent starts
+        // reporting provenance is adopted once, not demoted.
+        const rolled = await ctx.service.create({ ...base, headNodeId: ids.head, name: "rollout", model: "Roll-Model", port: 9194 });
+        await startAndAck(rolled.id);
+        rings.pushLlm(ids.head, { serverTimeMs: Date.now(), ports: [makeLlmPort({ port: 9194, host: "127.0.0.1", detected: true, model: "roll-model" })] });
+        await ctx.service.tick();
+        expect((await ctx.service.get(rolled.id))!.health).toBe("healthy");
+        const before = ctx.sent.length;
+        // The engine predates the running agent (launched by the older one).
+        const legacy = { ...listener, predatesAgent: true };
+        rings.pushLlm(ids.head, { serverTimeMs: Date.now(), ports: [makeLlmPort({ port: 9194, host: "127.0.0.1", detected: true, model: "roll-model", origin: "external", listener: legacy })] });
+        await ctx.service.tick();
+        await waitFor(() => ctx.sent.slice(before).some((s) => s.msg.type === "setup-adopt" && s.msg.setupId === rolled.id));
+        // F7: while that adoption waits for the agent, no second request.
+        await expect(ctx.service.adopt(rolled.id)).rejects.toThrowError(SetupBusyError);
+        // Meanwhile neither the watcher nor a poll demotes the row.
+        await ctx.service.tick();
+        await poll(rolled.id);
+        expect((await ctx.service.get(rolled.id))).toMatchObject({ status: "running", health: "healthy" });
+        ctx.service.onDriverAck({ type: "setup-ack", setupId: rolled.id, ok: true, error: null }, ids.head);
+        await waitFor(async () => {
+          // F8: the pass from before the adoption still says external — ignored.
+          await ctx.service.tick();
+          await poll(rolled.id);
+          return true;
+        });
+        expect((await ctx.service.get(rolled.id))).toMatchObject({ status: "running", health: "healthy" });
+
+        // F9: a capture setup cannot adopt.
+        const cap = await ctx.service.create({ ...base, headNodeId: ids.head, name: "capture", model: "Cap-Model", port: 9195, captureProxy: true });
+        rings.pushLlm(ids.head, { serverTimeMs: Date.now(), ports: [makeLlmPort({ port: 9195, host: "127.0.0.1", detected: true, model: "cap-model", origin: "external", listener })] });
+        await expect(ctx.service.adopt(cap.id)).rejects.toThrowError(/usage capture cannot adopt/);
+
+        // F6: an external engine is never lent a stopped setup's token.
+        const lender = await ctx.service.create({ ...base, headNodeId: ids.head, name: "no-loan", model: "Loan-Model", port: 9196, apiKey: "sk-no-loan" });
+        rings.pushLlm(ids.head, { serverTimeMs: Date.now(), ports: [makeLlmPort({ port: 9196, host: "127.0.0.1", detected: true, model: null, origin: "external", listener })] });
+        await ctx.service.tick();
+        expect((await ctx.service.engineApiKeys(ids.head)).has(9196)).toBe(false);
+
+        // F10: an engine Irori launched for a setup not on this port is nobody's.
+        const parked = await ctx.service.create({ ...base, headNodeId: ids.head, name: "ghost-port", model: "Ghost-Model", port: 9197 });
+        rings.pushLlm(ids.head, {
+          serverTimeMs: Date.now(),
+          ports: [makeLlmPort({ port: 9197, host: "127.0.0.1", detected: true, model: "ghost-model", origin: "irori", originSetupId: randomUUID(), listener })],
+        });
+        await poll(parked.id);
+        expect((await ctx.service.get(parked.id))!.status).toBe("stopped");
+        await h.db.delete(setups).where(inArray(setups.id, [rolled.id, cap.id, lender.id, parked.id]));
+      } finally {
+        ctx.provenance.delete(ids.head);
+      }
+    });
+
+    it("rollout adoption: never a post-upgrade engine, never retried after a failure; exits respect provenance (review N1/N2)", async () => {
+      ctx.provenance.add(ids.head);
+      try {
+        const row = await ctx.service.create({ ...base, headNodeId: ids.head, name: "no-silent", model: "Silent-Model", port: 9199 });
+        await startAndAck(row.id);
+        rings.pushLlm(ids.head, { serverTimeMs: Date.now(), ports: [makeLlmPort({ port: 9199, host: "127.0.0.1", detected: true, model: "silent-model" })] });
+        await ctx.service.tick();
+        expect((await ctx.service.get(row.id))!.health).toBe("healthy");
+        // N2: a fast hand restart after the upgrade (younger than the agent).
+        let before = ctx.sent.length;
+        rings.pushLlm(ids.head, { serverTimeMs: Date.now(), ports: [makeLlmPort({ port: 9199, host: "127.0.0.1", detected: true, model: "silent-model", origin: "external", listener })] });
+        await ctx.service.tick();
+        expect(ctx.sent.slice(before).some((s) => s.msg.type === "setup-adopt")).toBe(false);
+        expect((await ctx.service.get(row.id))!.health).toBe("foreign");
+
+        // N1: an older engine whose automatic adoption the agent refuses is
+        // tried once, then the row follows the normal rules.
+        await h.db.update(setups).set({ health: "healthy", lastError: null }).where(eq(setups.id, row.id));
+        const legacy = { ...listener, pid: 5151, predatesAgent: true };
+        rings.pushLlm(ids.head, { serverTimeMs: Date.now(), ports: [makeLlmPort({ port: 9199, host: "127.0.0.1", detected: true, model: "silent-model", origin: "external", listener: legacy })] });
+        before = ctx.sent.length;
+        await ctx.service.tick();
+        await waitFor(() => ctx.sent.slice(before).some((s) => s.msg.type === "setup-adopt"));
+        ctx.service.onDriverAck({ type: "setup-ack", setupId: row.id, ok: false, error: "stop script is not executable" }, ids.head);
+        await new Promise((r) => setTimeout(r, 50));
+        before = ctx.sent.length;
+        await ctx.service.tick();
+        await ctx.service.tick();
+        expect(ctx.sent.slice(before).filter((s) => s.msg.type === "setup-adopt")).toHaveLength(0);
+        expect((await ctx.service.get(row.id))!.health).toBe("foreign");
+        await poll(row.id);
+        expect((await ctx.service.get(row.id))!.status).toBe("stopped");
+        await h.db.delete(setups).where(eq(setups.id, row.id));
+
+        // N2: a start whose script exits 0 while an external engine answers is not running.
+        const ex = await ctx.service.create({ ...base, headNodeId: ids.head, name: "exit-external", model: "Exit-Model", port: 9200 });
+        rings.pushLlm(ids.head, { serverTimeMs: Date.now() - 60_000, ports: [makeLlmPort({ port: 9200, host: "127.0.0.1", detected: false, model: null })] });
+        await startAndAck(ex.id);
+        rings.pushLlm(ids.head, { serverTimeMs: Date.now(), ports: [makeLlmPort({ port: 9200, host: "127.0.0.1", detected: true, model: "exit-model", origin: "external", listener })] });
+        await ctx.service.onDriverEvent({ type: "setup-event", setupId: ex.id, runId: null, state: "stopped", exitCode: 0, pid: 1, pgid: 1, error: null }, ids.head);
+        expect((await ctx.service.get(ex.id))!.status).toBe("stopped");
+        await h.db.delete(setups).where(eq(setups.id, ex.id));
+      } finally {
+        ctx.provenance.delete(ids.head);
+      }
+    });
+
+    it("two adopts issued together: the second is refused at once (review N4)", async () => {
+      ctx.provenance.add(ids.head);
+      const row = await ctx.service.create({ ...base, headNodeId: ids.head, name: "together", model: "Together-Model", port: 9201 });
+      try {
+        rings.pushLlm(ids.head, { serverTimeMs: Date.now(), ports: [makeLlmPort({ port: 9201, host: "127.0.0.1", detected: true, model: "together-model", origin: "external", listener })] });
+        const both = Promise.allSettled([ctx.service.adopt(row.id), ctx.service.adopt(row.id)]);
+        await waitFor(() => ctx.sent.some((s) => s.msg.type === "setup-adopt" && s.msg.setupId === row.id));
+        ctx.service.onDriverAck({ type: "setup-ack", setupId: row.id, ok: true, error: null }, ids.head);
+        const results = await both;
+        // Exactly one went to the agent and won; the other was refused at once.
+        expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+        const refused = results.find((r) => r.status === "rejected") as PromiseRejectedResult;
+        expect(String(refused.reason)).toMatch(/waiting for the agent/);
+        expect(ctx.sent.filter((s) => s.msg.type === "setup-adopt" && s.msg.setupId === row.id)).toHaveLength(1);
+        expect((await ctx.service.get(row.id))!.status).toBe("running");
+      } finally {
+        ctx.provenance.delete(ids.head);
+        await h.db.delete(setups).where(eq(setups.id, row.id));
+      }
+    });
+
+    it("one agent request per setup at a time: a second adopt or start while one waits is refused (review F7)", async () => {
+      ctx.provenance.add(ids.head);
+      const row = await ctx.service.create({ ...base, headNodeId: ids.head, name: "one-at-a-time", model: "Once-Model", port: 9198 });
+      try {
+        rings.pushLlm(ids.head, { serverTimeMs: Date.now(), ports: [makeLlmPort({ port: 9198, host: "127.0.0.1", detected: true, model: "once-model", origin: "external", listener })] });
+        const before = ctx.sent.length;
+        const first = ctx.service.adopt(row.id);
+        await waitFor(() => ctx.sent.slice(before).some((s) => s.msg.type === "setup-adopt"));
+        await expect(ctx.service.adopt(row.id)).rejects.toThrowError(/waiting for the agent/);
+        await expect(ctx.service.start(row.id)).rejects.toThrowError(/waiting for the agent/);
+        ctx.service.onDriverAck({ type: "setup-ack", setupId: row.id, ok: true, error: null }, ids.head);
+        expect((await first).status).toBe("running");
+      } finally {
+        ctx.provenance.delete(ids.head);
+        await h.db.delete(setups).where(eq(setups.id, row.id));
+      }
+    });
+
+    it("Adopt refuses an old agent, a stale pass, an Irori engine, and an agent nack", async () => {
+      const row = await ctx.service.create({ ...base, headNodeId: ids.head, name: "adopt-refusals", model: "Adopt-R", port: 9193 });
+      const push = (o: Record<string, unknown>, at = Date.now()) =>
+        rings.pushLlm(ids.head, { serverTimeMs: at, ports: [makeLlmPort({ port: 9193, host: "127.0.0.1", detected: true, model: "adopt-r", listener, ...o })] });
+      push({ origin: "external" });
+      await expect(ctx.service.adopt(row.id)).rejects.toThrowError(/predates engine provenance/);
+      ctx.provenance.add(ids.head);
+      try {
+        push({ origin: "external" }, Date.now() - 60_000);
+        await expect(ctx.service.adopt(row.id)).rejects.toThrowError(/nothing to adopt/);
+        push({ origin: "irori", originSetupId: row.id });
+        await expect(ctx.service.adopt(row.id)).rejects.toThrowError(/not started outside Irori/);
+        push({ origin: "external" });
+        const before = ctx.sent.length;
+        const adopting = ctx.service.adopt(row.id);
+        await waitFor(() => ctx.sent.slice(before).some((s) => s.msg.type === "setup-adopt"));
+        ctx.service.onDriverAck({ type: "setup-ack", setupId: row.id, ok: false, error: "a different process now holds :9193" }, ids.head);
+        await expect(adopting).rejects.toThrowError(/different process/);
+        expect((await ctx.service.get(row.id))!.status).toBe("stopped");
+      } finally {
+        ctx.provenance.delete(ids.head);
+        await h.db.delete(setups).where(eq(setups.id, row.id));
+      }
+    });
   });
 
   it("start adopts an engine already serving the setup's model and refuses an unmanaged one (IRI-186/187)", async () => {

@@ -66,6 +66,10 @@ export const setupStartMsgSchema = z.object({
   scriptStopArgs: scriptArgsSchema.default([]),
   /** Env exports for the script (MODEL_NAME/PORT/EXTRA_ARGS). */
   env: z.record(z.string(), z.string()).default({}),
+  /** IRI-189: the setup's serving port (the one the probe watches), so the
+   *  agent can tie the listener that comes up there to this start. Absent
+   *  from older hubs: provenance then rests on the scope unit alone. */
+  servePort: z.number().int().positive().optional(),
   /** When set, the agent resolves MODEL_PATH via `modelctl path --local`. */
   modelPathName: z.string().nullable().default(null),
   /** M8 capture proxy: the agent binds this port and forwards to a loopback
@@ -78,6 +82,26 @@ export const setupStartMsgSchema = z.object({
     })
     .nullable()
     .default(null),
+});
+
+/**
+ * IRI-191: take over an engine started outside Irori. The agent records the
+ * listener on the setup's serving port as this setup's engine — nothing is
+ * spawned — so it reads `origin: irori` from then on and Stop runs the
+ * setup's stop script. `expect` is the listener the hub saw: the agent
+ * refuses if a different process holds the port by now.
+ */
+export const setupAdoptMsgSchema = z.object({
+  type: z.literal("setup-adopt"),
+  setupId: z.string().uuid(),
+  runId: z.string().uuid(),
+  scriptStart: z.string().min(1),
+  scriptStop: z.string().min(1),
+  scriptStartArgs: scriptArgsSchema.default([]),
+  scriptStopArgs: scriptArgsSchema.default([]),
+  env: z.record(z.string(), z.string()).default({}),
+  servePort: z.number().int().positive(),
+  expect: z.object({ pid: z.number().int().positive(), startTime: z.number().int().nonnegative() }),
 });
 
 export const setupStopMsgSchema = z.object({
@@ -270,6 +294,7 @@ export type JobDoneMsg = z.infer<typeof jobDoneMsgSchema>;
 export type CatalogMsg = z.infer<typeof catalogMsgSchema>;
 export type SetupStartMsg = z.infer<typeof setupStartMsgSchema>;
 export type SetupStopMsg = z.infer<typeof setupStopMsgSchema>;
+export type SetupAdoptMsg = z.infer<typeof setupAdoptMsgSchema>;
 export type SetupStatusMsg = z.infer<typeof setupStatusMsgSchema>;
 export type SetupLogAttachMsg = z.infer<typeof setupLogAttachMsgSchema>;
 export type SetupAckMsg = z.infer<typeof setupAckMsgSchema>;

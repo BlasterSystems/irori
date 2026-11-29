@@ -501,6 +501,7 @@ async function boot(): Promise<void> {
     sendToNode: (nodeId, msg) => (hub === null ? false : hub.sendToNode(nodeId, msg)),
     refreshNodeConfig: async (nodeId) => (hub === null ? false : hub.refreshConfig(nodeId)),
     supportsScriptArgs: (nodeId) => hub !== null && hub.supportsScriptArgs(nodeId),
+    supportsProvenance: (nodeId) => hub !== null && hub.supportsProvenance(nodeId),
     encryptionKey: config.encryptionKey,
     jobs: jobsService,
     getStoreView: async (nodeId) =>

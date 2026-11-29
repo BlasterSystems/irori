@@ -316,3 +316,31 @@ describe("pickPortEngineOwner / modelIdExact (IRI-187)", () => {
     expect(pick("anything", [{ id: "ran", started: 1_000 }])).toBe("ran");
   });
 });
+
+describe("engine provenance wire format (IRI-189/191)", () => {
+  it("an older agent's port snapshot parses as unknown provenance", async () => {
+    const { llmPortSnapshotSchema } = await import("@irori/core");
+    const old = llmPortSnapshotSchema.parse({ port: 8081, backend: "vllm", detected: true, probedAtMs: 1 });
+    expect(old).toMatchObject({ listener: null, origin: "unknown", originSetupId: null });
+  });
+
+  it("carries listener identity and origin; setup-adopt requires the expected listener", async () => {
+    const { llmPortSnapshotSchema, setupAdoptMsgSchema, setupStartMsgSchema } = await import("@irori/core");
+    const snap = llmPortSnapshotSchema.parse({
+      port: 8081,
+      backend: "vllm",
+      detected: true,
+      probedAtMs: 1,
+      listener: { pid: 10, startTime: 5, inode: 7 },
+      origin: "external",
+    });
+    expect(snap.listener).toEqual({ pid: 10, startTime: 5, inode: 7, scope: null, container: null, predatesAgent: false });
+    expect(() => llmPortSnapshotSchema.parse({ port: 1, backend: "vllm", detected: true, probedAtMs: 1, origin: "mine" })).toThrow();
+    const id = "11111111-1111-4111-8111-111111111111";
+    const base = { type: "setup-adopt", setupId: id, runId: id, scriptStart: "/s", scriptStop: "/t", servePort: 8081 };
+    expect(() => setupAdoptMsgSchema.parse(base)).toThrow();
+    expect(setupAdoptMsgSchema.parse({ ...base, expect: { pid: 10, startTime: 5 } }).scriptStopArgs).toEqual([]);
+    // servePort is optional on setup-start (older hubs omit it).
+    expect(setupStartMsgSchema.parse({ type: "setup-start", setupId: id, runId: id, scriptStart: "/s", scriptStop: "/t" }).servePort).toBeUndefined();
+  });
+});

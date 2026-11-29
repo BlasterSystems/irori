@@ -12,6 +12,7 @@ import {
   fmtRate,
   probeSeesEngine,
   ownsProbePort,
+  externalEngineFor,
   probeableNodeIds,
   portClashMessage,
   runningEnginesFromProbes,
@@ -467,6 +468,41 @@ describe("engine attribution follows the model (IRI-187)", () => {
     expect(ownsProbePort(all[0]!, all, "deepseek-v4.1-flash-1017")).toBe(false);
     // Without a model the IR-155 start-order rule still applies.
     expect(ownsProbePort(all[0]!, all)).toBe(true);
+  });
+});
+
+describe("engine provenance in the web (IRI-191)", () => {
+  const headId = "0b6c1c26-1f1e-4a2f-9c2a-9d6a2f7b1e02";
+  const rows = [
+    { id: "glm", name: "GLM", headNodeId: headId, port: 8081, status: "stopped", lastStartedAt: "2026-11-28T01:00:00.000Z", model: "GLM-5.3-Flash-EXL3" },
+    { id: "ds", name: "DeepSeek", headNodeId: headId, port: 8081, status: "stopped", lastStartedAt: null, model: "DeepSeek-V4.1-Flash-1017" },
+  ];
+  const engine = (o: Record<string, unknown>) => [
+    { nodeId: headId, ports: [{ port: 8081, detected: true, backend: "vllm", model: "deepseek-v4.1-flash-1017", decodeTps: 30, ...o }] },
+  ];
+
+  it("an engine started outside Irori is unmanaged, tagged, and offers Adopt into the setup that declares it", () => {
+    const [row] = runningEnginesFromProbes(engine({ origin: "external" }), [node(headId, "DGX-1", true)], rows);
+    expect(row).toMatchObject({ managedSetupId: null, origin: "external", adoptSetupId: "ds", adoptName: "DeepSeek" });
+  });
+
+  it("the agent's launcher beats model ids; older agents keep the model rule", () => {
+    const [launched] = runningEnginesFromProbes(engine({ origin: "irori", originSetupId: "glm" }), [node(headId, "DGX-1", true)], rows);
+    expect(launched).toMatchObject({ managedSetupId: "glm", adoptSetupId: null });
+    const [legacy] = runningEnginesFromProbes(engine({}), [node(headId, "DGX-1", true)], rows);
+    expect(legacy).toMatchObject({ managedSetupId: "ds", origin: "unknown" });
+    const all = rows.map((r) => setup({ ...r, status: r.status as SetupInfo["status"] }));
+    expect(ownsProbePort(all[1]!, all, "deepseek-v4.1-flash-1017", { origin: "external" })).toBe(false);
+    expect(ownsProbePort(all[0]!, all, "deepseek-v4.1-flash-1017", { origin: "irori", originSetupId: "glm" })).toBe(true);
+  });
+
+  it("externalEngineFor: only a stopped setup whose model an external engine serves", () => {
+    const ds = setup({ id: "ds", headNodeId: headId, port: 8081, model: "DeepSeek-V4.1-Flash-1017", status: "stopped" });
+    const probes = (o: Record<string, unknown>) => new Map([[headId, { ports: [{ port: 8081, detected: true, model: "deepseek-v4.1-flash-1017", ...o }] }]]);
+    expect(externalEngineFor(ds, probes({ origin: "external" }))).toEqual({ model: "deepseek-v4.1-flash-1017" });
+    expect(externalEngineFor(ds, probes({ origin: "irori", originSetupId: "ds" }))).toBeNull();
+    expect(externalEngineFor(ds, probes({ origin: "external", model: "qwen3-8b" }))).toBeNull();
+    expect(externalEngineFor({ ...ds, status: "running" }, probes({ origin: "external" }))).toBeNull();
   });
 });
 

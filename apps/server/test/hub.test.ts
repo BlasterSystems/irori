@@ -82,12 +82,15 @@ it("learns the scriptArgs capability from each hello, and forgets it when a late
     return ws;
   };
   expect(hub.supportsScriptArgs(created.id)).toBe(false);
-  const capable = await connect({ scriptArgs: true });
+  expect(hub.supportsProvenance(created.id)).toBe(false);
+  const capable = await connect({ scriptArgs: true, provenance: true });
   expect(hub.supportsScriptArgs(created.id)).toBe(true);
+  expect(hub.supportsProvenance(created.id)).toBe(true); // IRI-189/191
   capable.close();
   // The same node reconnects on a bundle that predates script arguments.
   const older = await connect({});
   expect(hub.supportsScriptArgs(created.id)).toBe(false);
+  expect(hub.supportsProvenance(created.id)).toBe(false);
   older.close();
 });
 

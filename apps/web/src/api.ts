@@ -752,7 +752,21 @@ function parseLlmPort(raw: unknown): LlmPortSnapshot {
     engineMeta,
     tokens: shapeTokens(o.tokens),
     probedAtMs: typeof o.probedAtMs === "number" ? o.probedAtMs : 0,
+    // IRI-189: provenance — tolerated absent (older agents/hubs) or malformed.
+    listener: shapeListener(o.listener),
+    origin: o.origin === "irori" || o.origin === "external" ? o.origin : "unknown",
+    originSetupId: o.origin === "irori" ? nullableString(o, "originSetupId") : null,
   };
+}
+
+/** IRI-189: the port's listener identity; anything malformed reads null. */
+function shapeListener(raw: unknown): LlmPortSnapshot["listener"] {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+  const o = raw as Record<string, unknown>;
+  const int = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v >= 0;
+  if (!int(o.pid) || o.pid === 0 || !int(o.startTime) || !int(o.inode)) return null;
+  const str = (v: unknown): string | null => (typeof v === "string" && v.length > 0 ? v : null);
+  return { pid: o.pid, startTime: o.startTime, inode: o.inode, scope: str(o.scope), container: str(o.container), predatesAgent: o.predatesAgent === true };
 }
 
 /** Cumulative token counters (M7): tolerate absent/garbage payloads. */
