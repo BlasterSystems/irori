@@ -422,7 +422,7 @@ async function boot(): Promise<void> {
         routed,
       ),
     );
-  });
+  }, (message) => log.warn(message));
 
   // IR-272: setup script paths for models-inventory params (stale-recipe
   // chip) — shared by the daily sweep and the provisioner.

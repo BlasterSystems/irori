@@ -295,7 +295,14 @@ guarantees callers rely on, kept current when behavior changes. Last updated
   the job's final JSON line into `node_inventory` and deletes the row whenever
   a model-mutating job settles (`download*`, `sync-local`, `push`,
   `nas-delete*`, `delete-local`, `gc-objects`, `cleanup-staging`,
-  `catalog-refresh`, `repair-active-apply`).
+  `catalog-refresh`, `repair-active-apply`). A **succeeded push** (IRI-182) also
+  records the model for its destination node and deletes that node's row,
+  so placement shows the destination as `present` at once and its next
+  inventory read lists the model. The destination is the node the hub
+  resolved at dispatch (kept in the job's `_destNodeIds`; a caller's value
+  is replaced). An inventory read of the destination that started before
+  the push settled cannot erase the record. A failed or cancelled push
+  changes nothing for the destination.
 - Deletes from the node page reuse existing kinds: `nas-delete-apply`
   (store), `delete-local` (local registration, params `{name, user}` — the
   agent resolves the binary/home/cache dir, never the request) and

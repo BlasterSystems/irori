@@ -246,7 +246,7 @@ export interface JobsService {
   findModel(name: string): Promise<{ name: string; repository: string; runtime: string; bytes: number; firstSeenAt: Date; updatedAt: Date } | null>;
   /** IRI-177: node ids that hold the one active job slot right now. */
   activeNodeIds(): Promise<Set<string>>;
-  /** Node ids where a succeeded transfer (sync/download/push source) left the model. */
+  /** Node ids where a succeeded transfer (sync, download, push source or push destination) left the model. */
   presentNodesFor(name: string): Promise<string[]>;
   /** IRI-173: the store view of the node's last report, kept after a
    *  model-mutating settle dropped that report (null = none remembered). */
@@ -282,6 +282,7 @@ export class JobBusyError extends Error {}
 export class JobDispatchError extends Error {}
 
 const ACTIVE = ["queued", "running"] as const;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** IR-131: rsync streams a transfer job runs with. push defaults to
  *  PUSH_STREAMS_DEFAULT (IRI-179 — the hub sets it at dispatch); sync-local defaults to 1.
@@ -374,7 +375,15 @@ export function createJobsService(
   /** IRI-167 / IRI-177 (ADR-0024): rewrite push hosts to fabric addresses; throws
    *  JobDispatchError when the destination has no fabric path from the source. */
   rewritePushParams?: (sourceNodeId: string, params: Record<string, unknown>) => Promise<Record<string, unknown>>,
+  log?: (message: string) => void,
 ): JobsService {
+  /**
+   * IRI-182: models a push put on a node, with the time the push settled.
+   * An inventory read that STARTED before that time scanned the node before
+   * the model was published, so it must not erase the record. In memory:
+   * after a hub restart the next inventory read is simply trusted.
+   */
+  const pushedTo = new Map<string, Map<string, number>>();
   /** IR-272: last auto-dispatched modelctl-install per node and user. */
   const autoInstallAttempts = new Map<string, number>();
   /** IRI-173: each node's store view from the report a job settle dropped;
@@ -392,6 +401,20 @@ export function createJobsService(
     const view = reported !== null && row !== undefined ? { store: reported, updatedAt: row.updatedAt } : (lastStoreViews.get(nodeId) ?? null);
     if (view === null || view.store === null || Date.now() - view.updatedAt.getTime() > STORE_VIEW_MAX_AGE_MS) return false;
     return storeViewSafeForWrites(view.store);
+  };
+  /**
+   * Drops a node's cached inventory report so the next read rebuilds it.
+   * IRI-173: how the node sees the store's links is a property of its mount,
+   * not of what it holds — remember it across the reset so the sync gate
+   * does not forget a hidden link the moment a job settles.
+   */
+  const dropInventory = async (nodeId: string): Promise<void> => {
+    const [prev] = await db.select({ report: nodeInventory.report, updatedAt: nodeInventory.updatedAt }).from(nodeInventory).where(eq(nodeInventory.nodeId, nodeId)).limit(1);
+    const prevReport = prev === undefined ? undefined : nodeInventorySchema.safeParse(prev.report).data;
+    if (prev !== undefined && prevReport !== undefined) {
+      lastStoreViews.set(nodeId, { store: prevReport.store, updatedAt: prev.updatedAt, modelctl: modelctlOf(prevReport) });
+    }
+    await db.delete(nodeInventory).where(eq(nodeInventory.nodeId, nodeId));
   };
   const service: JobsService = {
     lastStoreView: (nodeId) => lastStoreViews.get(nodeId)?.store ?? null,
@@ -673,6 +696,16 @@ export function createJobsService(
             // start staging read node_models, which transfer settles alone
             // never fed for out-of-band models.
             await reconcilePresenceFromInventory(db, nodeId, report);
+            // IRI-182: this read may have scanned before a push landed here.
+            const scannedAt = settled[0]!.startedAt?.getTime() ?? Date.now();
+            const pushed = pushedTo.get(nodeId);
+            const missed = [...(pushed ?? [])].filter(([, at]) => at >= scannedAt).map(([model]) => model);
+            for (const [model, at] of [...(pushed ?? [])]) if (at < scannedAt) pushed!.delete(model);
+            if (missed.length > 0) {
+              await db.insert(nodeModels).values(missed.map((model) => ({ nodeId, model }))).onConflictDoNothing();
+              // The report is older than the push: drop it so the next read rebuilds it.
+              await dropInventory(nodeId);
+            }
             if (getModelctlPin !== undefined) {
               await autoProvisionModelctl((n, k, p) => service.create(n, k, p), getModelctlPin, nodeId, report, autoInstallAttempts);
             }
@@ -739,16 +772,28 @@ export function createJobsService(
       // Any model-ops settle can change what the node holds — even a failed
       // delete leaves leftovers. Drop the cached inventory so the next node
       // detail read (or the UI's post-settle refresh) rebuilds it.
-      if (INVENTORY_MUTATING_KINDS.has(row.kind)) {
-        // IRI-173: how the node sees the store's links is a property of its
-        // mount, not of what it holds. Remember it across the reset so the
-        // sync gate does not forget a hidden link the moment a job settles.
-        const [prev] = await db.select({ report: nodeInventory.report, updatedAt: nodeInventory.updatedAt }).from(nodeInventory).where(eq(nodeInventory.nodeId, nodeId)).limit(1);
-        const prevReport = prev === undefined ? undefined : nodeInventorySchema.safeParse(prev.report).data;
-        if (prev !== undefined && prevReport !== undefined) {
-          lastStoreViews.set(nodeId, { store: prevReport.store, updatedAt: prev.updatedAt, modelctl: modelctlOf(prevReport) });
+      if (INVENTORY_MUTATING_KINDS.has(row.kind)) await dropInventory(nodeId);
+      // IRI-182: a succeeded push changed what its DESTINATION holds. Record
+      // the model there and drop that node's report too, so placement shows
+      // it present and the node page re-reads it. The destinations are the
+      // node ids the hub itself resolved at dispatch (`_destNodeIds`), never
+      // re-derived from a topology that may have changed since. Best-effort:
+      // a failure here is logged and never fails the settle.
+      if (row.kind === "push" && status === "succeeded" && name.length > 0) {
+        const recorded = (row.params as { _destNodeIds?: unknown } | null)?._destNodeIds;
+        const destinations = new Set((Array.isArray(recorded) ? recorded : []).filter((id): id is string => typeof id === "string" && UUID_RE.test(id) && id !== nodeId));
+        for (const destId of destinations) {
+          try {
+            await db.insert(nodeModels).values({ nodeId: destId, model: name }).onConflictDoNothing();
+            const models = pushedTo.get(destId) ?? new Map<string, number>();
+            models.set(name, Date.now());
+            pushedTo.set(destId, models);
+            await dropInventory(destId);
+          } catch (err) {
+            // e.g. the node was removed while the push ran.
+            log?.(`push ${jobId}: could not record ${name} on destination ${destId}: ${err instanceof Error ? err.message : String(err)}`);
+          }
         }
-        await db.delete(nodeInventory).where(eq(nodeInventory.nodeId, nodeId));
       }
       // Store contents may have changed: ask the node to re-report its catalog
       // so the Models page reflects downloads/deletes without manual refresh.

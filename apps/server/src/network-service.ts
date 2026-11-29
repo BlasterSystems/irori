@@ -158,6 +158,8 @@ export async function rewritePushHosts(
   }
   const nameOf = (id: string): string => nodes.find((n) => n.id === id)?.name ?? id;
   const out: string[] = [];
+  /** IRI-182: the nodes this push delivers to, resolved once, here. */
+  const destIds: string[] = [];
   let allDirect = true;
   for (const target of hosts) {
     const at = target.indexOf("@");
@@ -174,6 +176,7 @@ export async function rewritePushHosts(
         `push refused: ${nameOf(sourceId)} has no up fabric link to ${nameOf(destId)}. A push never uses the LAN (ADR-0024) — push from a node cabled to ${nameOf(destId)}.`,
       );
     }
+    if (!destIds.includes(destId)) destIds.push(destId);
     const dialled = ips.includes(host) ? [host] : ips;
     const direct = directFabricHostsFor(topology, sourceId, destId);
     if (!dialled.every((ip) => direct.includes(ip))) allDirect = false;
@@ -184,11 +187,12 @@ export async function rewritePushHosts(
   }
   // Legacy markers from the removed LAN retry must not reach the agent, and
   // the data transport is never the caller's choice.
-  const { _lanHosts: _l, _fabricFallback: _f, transport: _t, ...rest } = params;
+  const { _lanHosts: _l, _fabricFallback: _f, transport: _t, _destNodeIds: _d, ...rest } = params;
   void _l;
   void _f;
   void _t;
-  const routed = { ...rest, hosts: out };
+  void _d;
+  const routed = { ...rest, hosts: out, _destNodeIds: destIds };
   return decideTransport !== undefined && allDirect ? decideTransport(routed) : routed;
 }
 
