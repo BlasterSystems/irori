@@ -134,6 +134,9 @@ const DRIVER_POLL_EVERY = 3; // ticks
 /** Rows that may still own an engine on their head port (IR-155). */
 const LIVE_STATUS: Record<string, true> = { starting: true, running: true, stopping: true };
 const isLiveStatus = (status: string): boolean => LIVE_STATUS[status] === true;
+/** IRI-185 (ADR-0026): the statuses in which a setup's bearer token is handed
+ *  to its head's probe. Not `stopping`: a stop is already under way. */
+const presentsToken = (status: string): boolean => status === "starting" || status === "running";
 
 function iso(d: Date | null): string | null {
   return d === null ? null : d.toISOString();
@@ -271,6 +274,12 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
   };
 
   const updateRow = async (id: string, patch: Partial<typeof setups.$inferInsert>): Promise<void> => {
+    // IRI-185 (ADR-0026): a token is presented only while its setup is
+    // starting or running. The previous status comes from the in-memory mirror
+    // and is read and replaced in one synchronous step, so two writers cannot
+    // both act on the same "before" (a DB pre-read could). Unknown (first write
+    // since boot) counts as a change.
+    const previous = patch.status === undefined ? undefined : statusBySetup.get(id);
     if (patch.status !== undefined) {
       statusBySetup.set(id, patch.status);
       // IR-151: a settled stop arms the probe-truth grace (a pre-kill snapshot
@@ -279,19 +288,22 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
       else if (patch.status === "starting") stopSettledMs.delete(id);
     }
     await deps.db.update(setups).set({ ...patch, updatedAt: new Date() }).where(eq(setups.id, id));
-    // IRI-185 (ADR-0026): a token is presented only while its setup is
-    // starting or running, so every status write re-sends the head's config
-    // when a setup on that port holds a token. All status writes pass through
-    // here, and callers write a status only when it changes. Deliberately no
-    // before/after comparison: two writers racing on a pre-read could leave
-    // the agent holding a token for a setup that is no longer running.
-    if (patch.status !== undefined) {
-      const [row] = await deps.db
-        .select({ headNodeId: setups.headNodeId, port: setups.port })
-        .from(setups)
-        .where(eq(setups.id, id))
-        .limit(1);
-      if (row !== undefined) await refreshIfTokenOnPort(row.headNodeId, row.port);
+    // All status writes pass through here. Re-send the head's config when the
+    // write moves the setup into or out of {starting, running} and a setup on
+    // that port holds a token. A starting ↔ running flip changes nothing the
+    // agent needs, and must not send a frame each time. Best-effort: the
+    // status is already written, so a failed lookup is logged, not thrown.
+    if (patch.status !== undefined && (previous === undefined || presentsToken(previous) !== presentsToken(patch.status))) {
+      try {
+        const [row] = await deps.db
+          .select({ headNodeId: setups.headNodeId, port: setups.port })
+          .from(setups)
+          .where(eq(setups.id, id))
+          .limit(1);
+        if (row !== undefined) await refreshIfTokenOnPort(row.headNodeId, row.port);
+      } catch (err) {
+        deps.log?.(`setup ${id}: config refresh after a status change failed (${err instanceof Error ? err.message : String(err)}) — the next hello or status change re-sends it`);
+      }
     }
   };
 
@@ -1365,7 +1377,7 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
           })
           .from(setups)
           .where(eq(setups.headNodeId, nodeId))
-      ).filter((row) => row.status === "starting" || row.status === "running");
+      ).filter((row) => presentsToken(row.status));
       // One live setup per head port is the rule (IR-155). Rows that predate
       // it can still share one: the most recent start wins, then the newest row.
       const owners = new Map<number, (typeof rows)[number]>();

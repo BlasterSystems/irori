@@ -442,6 +442,14 @@ d("setups service", () => {
       // Another node's config never carries it.
       expect((await ctx.service.engineApiKeys(ids.worker)).size).toBe(0);
 
+      // starting → running changes nothing the agent needs: no frame for it.
+      mark = ctx.refreshed.length;
+      rings.pushLlm(ids.head, { serverTimeMs: Date.now(), ports: [makeLlmPort({ port: 9043, host: "127.0.0.1", detected: true, model: "m-token" })] });
+      await ctx.service.tick();
+      expect((await ctx.service.get(setup.id))!.status).toBe("running");
+      expect(ctx.refreshed.length).toBe(mark);
+      expect((await keys()).get(9043)).toBe("sk-live");
+
       // Replacing it takes effect on the next config-update, no restart.
       mark = ctx.refreshed.length;
       await ctx.service.patch(setup.id, { apiKey: "sk-rotated" });
@@ -462,6 +470,8 @@ d("setups service", () => {
       // Stopping withdraws it: the freed port must not be offered the token.
       await ctx.service.patch(setup.id, { apiKey: "sk-again" });
       expect((await keys()).get(9043)).toBe("sk-again");
+      // The engine is gone from the port before the driver reports the exit.
+      rings.pushLlm(ids.head, { serverTimeMs: Date.now(), ports: [makeLlmPort({ port: 9043, host: "127.0.0.1", detected: false, model: null })] });
       mark = ctx.refreshed.length;
       await settle(setup.id);
       expect(ctx.refreshed.slice(mark)).toContain(ids.head);

@@ -75,6 +75,7 @@ This branch carries the two stories of epic IR-300, one commit per ticket. Resea
 
 ## Changelog
 
+- 2026-11-29: IR-302 / IRI-185 — third review (approve with nits): config re-sent only when a setup enters or leaves starting-or-running, not on every status flip; the lookup is best-effort.
 - 2026-11-29: IR-302 / IRI-185 — second review: corrected the claim about hand-started engines (they are adopted and do receive the token), no token while stopping, config re-sent on every status write, stricter loopback test.
 - 2026-11-29: IR-302 / IRI-185 — review fixes: token presented only while its setup is live, config re-sent on every liveness change, loopback enforced on hub and agent, early edit save never touches the token.
 - 2026-11-29: IR-302 / IRI-185 — per-setup bearer token for Irori's probe and benchmarks (ADR-0026).
