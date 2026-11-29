@@ -205,6 +205,13 @@
       "when": 1795940669300,
       "tag": "0032_setup_script_args",
       "breakpoints": true
+    },
+    {
+      "idx": 29,
+      "version": "7",
+      "when": 1795941284462,
+      "tag": "0033_setup_api_key",
+      "breakpoints": true
     }
   ]
 }

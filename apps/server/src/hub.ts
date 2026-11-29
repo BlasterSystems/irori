@@ -112,6 +112,9 @@ export interface AgentHubDeps {
    * the agent keeps its current token). Optional: hub tests may omit it.
    */
   getHfToken?: () => Promise<string | null | undefined>;
+  /** IRI-185 (ADR-0026): bearer token per probed port of a node, from the
+   *  setup that owns the port. Optional: hub tests may omit it. */
+  getEngineApiKeys?: (nodeId: string) => Promise<Map<number, string>>;
   /** IR-105: hub-pinned modelctl version; null = unset (agents keep env), absent = getter unavailable. */
   getModelctlPin?: () => Promise<string | null>;
   /**
@@ -204,13 +207,34 @@ export function createAgentHub(deps: AgentHubDeps): AgentHub {
   const pending: Array<{ nodeId: string; kind: "snapshot" | "llm" | "job-done" | "bench-done"; payload: unknown }> = [];
   const throttleMs = deps.markSeenThrottleMs ?? DEFAULT_MARK_SEEN_THROTTLE_MS;
 
+  /**
+   * IRI-185 (ADR-0026): the node's probe ports, each with the bearer token of
+   * the setup that owns it. A failed token read sends the ports without
+   * tokens rather than no config at all.
+   */
+  const llmAssignmentsWithKeys = async (
+    id: string,
+    row: Parameters<typeof nodeLlmAssignments>[0],
+  ): Promise<Array<{ port: number; host: string; apiKey?: string }>> => {
+    const assignments = nodeLlmAssignments(row);
+    if (deps.getEngineApiKeys === undefined || assignments.length === 0) return assignments;
+    const keys = await deps.getEngineApiKeys(id).catch((err: unknown) => {
+      log.warn(`config-update for ${id}: bearer tokens unavailable (${err instanceof Error ? err.message : String(err)}) — probes go without`);
+      return new Map<number, string>();
+    });
+    return assignments.map((a) => {
+      const apiKey = keys.get(a.port);
+      return apiKey === undefined ? a : { ...a, apiKey };
+    });
+  };
+
   /** Builds and sends the node's config-update (probe ports, cadence, nasRoot, HF token). */
   const sendConfigUpdate = async (id: string, sendMsg: (msg: unknown) => void): Promise<void> => {
     const row = await deps.store.get(id);
     const msg: Record<string, unknown> = {
       type: "config-update",
       cadenceMs: deps.getCadenceMs(),
-      llmPorts: nodeLlmAssignments(row),
+      llmPorts: await llmAssignmentsWithKeys(id, row),
       llmCadenceMs: row?.role === "worker" ? LLM_DETECT_CADENCE_MS : LLM_PROBE_CADENCE_MS,
       llmDetectOnly: row?.role === "worker",
       nasRoot: row?.nasRoot ?? null,

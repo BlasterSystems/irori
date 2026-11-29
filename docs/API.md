@@ -783,6 +783,17 @@ guarantees callers rely on, kept current when behavior changes. Last updated
   that carries arguments, because older code stops (and starts) the bare
   script. Arguments are stored and shown
   in plain text (setup reads, audit trail, run log) — never put a secret in one.
+- **Engine bearer token** (IRI-185, ADR-0026): `POST /api/v1/setups` accepts
+  an optional `apiKey`; `PATCH /api/v1/setups/:id` takes a string to replace
+  it, `null` to clear it, and keeps it when the field is absent. Visible ASCII
+  without spaces, 1–512 characters → `400` otherwise; `400` too when the hub
+  has no `ENCRYPTION_KEY`. The token is write-only: setup reads, SSE events and
+  the audit trail carry only `apiKeySet` (boolean). The hub sends it to the
+  head agent in `config-update` (`llmPorts[].apiKey`), where the LLM probe and
+  benchmarks present it as `Authorization: Bearer …` to the node's own engine.
+  It is never part of a job, a `bench-run` frame or a stored bench config.
+  When several setups describe one head port, the port presents the token of
+  the setup started most recently (or saved most recently, if none started).
 - `POST /api/v1/setups/:id/start` refuses (409) when the setup resolves
   `MODEL_PATH` and the model is not staged on the head's local store — stage
   transfers first; the agent-side `modelctl path --local` refusal would only

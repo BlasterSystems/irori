@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { engineApiKeySchema } from "./llm.js";
 
 /**
  * Serving setups (M5, SPEC §7): one script pair on the head owns ports and
@@ -76,6 +77,9 @@ export const setupInfoSchema = z.object({
   scriptStartArgs: scriptArgsSchema.default([]),
   scriptStopArgs: scriptArgsSchema.default([]),
   env: envExportsSchema.default({ modelName: false, port: false, extraArgs: "", modelPath: false }),
+  /** IRI-185: whether a bearer token is stored for this setup. The token
+   *  itself is write-only and never part of any read. */
+  apiKeySet: z.boolean().default(false),
   /** M8: engine traffic is served through the agent's capture proxy. */
   captureProxy: z.boolean().default(false),
   /** IR-52: store (deduped) request/response bodies for captured requests. */
@@ -106,6 +110,9 @@ export const setupCreateSchema = z.object({
   scriptStartArgs: scriptArgsSchema.default([]),
   scriptStopArgs: scriptArgsSchema.default([]),
   env: envExportsSchema.default({ modelName: false, port: false, extraArgs: "", modelPath: false }),
+  /** IRI-185: bearer token Irori presents to this setup's engine (probe,
+   *  benchmarks). Write-only; null or absent = none. */
+  apiKey: engineApiKeySchema.nullable().optional(),
   /** M8: route the declared port through the agent capture proxy (ADR-0008). */
   captureProxy: z.boolean().default(false),
   /** IR-52: store deduped request/response bodies (requires captureProxy). */
@@ -121,6 +128,8 @@ export const setupPatchSchema = z.object({
   scriptStop: z.string().min(1).max(1024).optional(),
   scriptStartArgs: scriptArgsSchema.optional(),
   scriptStopArgs: scriptArgsSchema.optional(),
+  /** IRI-185: a string replaces the token, null clears it, absent keeps it. */
+  apiKey: engineApiKeySchema.nullable().optional(),
   env: envExportsSchema.optional(),
   captureProxy: z.boolean().optional(),
   bodyRetention: z.boolean().optional(),

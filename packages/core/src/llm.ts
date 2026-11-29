@@ -75,6 +75,21 @@ export const llmEventSchema = z.object({
 
 export type LlmEvent = z.infer<typeof llmEventSchema>;
 
+export const MAX_ENGINE_API_KEY_LENGTH = 512;
+
+/**
+ * IRI-185 (ADR-0026): the bearer token Irori presents on its own calls to an
+ * engine (probe, benchmarks). Visible ASCII only — it becomes an HTTP header
+ * value, where a space would split the credential and a CR/LF would end the
+ * header. It reaches an agent only inside config-update — never a job param,
+ * a bench config or any frame the hub stores (the HF-token rule, IRI-019).
+ */
+export const engineApiKeySchema = z
+  .string()
+  .min(1)
+  .max(MAX_ENGINE_API_KEY_LENGTH)
+  .regex(/^[\x21-\x7e]+$/, "the token may only contain visible ASCII characters, without spaces");
+
 /** Per-port probe assignment delivered via config-update. */
 export const llmPortAssignmentSchema = z.object({
   port: z.number().int().positive(),

@@ -415,6 +415,10 @@ never drawn or measured.
   may define their own ports/config and ignore it. A **stop script is
   required** — armed stop is a core promise (fallback: kill the recorded
   process group).
+- **Bearer token** (IRI-185, ADR-0026): a setup may hold the token its
+  engine's API requires. Irori presents it on its own calls only (health
+  probe, benchmarks). It is write-only, encrypted at rest, not passed to the
+  scripts, and it is not client authentication.
 - **Health**: state = the node's LLM probe sees the engine (on its
   script-defined port) answering `/v1/models` with the model id;
   startup timeout surfaces "starting → healthy / failed" with the engine-log

@@ -17,6 +17,9 @@ const RECONNECT_MAX_MS = 30_000;
 export interface LlmPortConfig {
   port: number;
   host: string;
+  /** IRI-185: bearer token for this port; absent = none. Held in memory
+   *  only, and never part of a log line or a change-detection key. */
+  apiKey?: string;
 }
 
 /** Effective LLM probe runtime config (ports + cadence + detection-only flag). */
@@ -612,7 +615,7 @@ export class AgentTransport {
     if (this.ready) this.startSnapshotTimer();
 
     const serverConfig: LlmRuntimeConfig = {
-      llmPorts: msg.llmPorts.map((p) => ({ port: p.port, host: p.host })),
+      llmPorts: msg.llmPorts.map((p) => ({ port: p.port, host: p.host, ...(p.apiKey === undefined ? {} : { apiKey: p.apiKey }) })),
       llmCadenceMs: msg.llmCadenceMs,
       llmDetectOnly: msg.llmDetectOnly,
     };

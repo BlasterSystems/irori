@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
   applySetupStates,
+  apiKeyError,
+  apiKeyPayload,
+  apiKeyReviewText,
   composeScriptPath,
   formatCommand,
   parseCommand,
@@ -112,6 +115,40 @@ describe("parseCommand / formatCommand (IRI-184)", () => {
     ] as Array<[string, string[]]>) {
       expect(parseCommand(formatCommand(script, args))).toEqual({ script, args, error: null });
     }
+  });
+});
+
+describe("bearer token field (IRI-185)", () => {
+  it("explains an unusable token before the server refuses it", () => {
+    expect(apiKeyError("")).toBeNull();
+    expect(apiKeyError("  sk-abc_123  ")).toBeNull();
+    expect(apiKeyError("Bearer sk-abc")).toContain("token only");
+    expect(apiKeyError("two words")).toContain("without spaces");
+    expect(apiKeyError("ünïcode")).toContain("visible ASCII");
+    expect(apiKeyError("x".repeat(513))).toContain("too long");
+    expect(apiKeyError("x".repeat(512))).toBeNull();
+  });
+
+  it("builds the payload part: set, replace, clear, or leave untouched", () => {
+    // New setup.
+    expect(apiKeyPayload({ typed: "", stored: false, clear: false })).toEqual({});
+    expect(apiKeyPayload({ typed: " sk-new ", stored: false, clear: false })).toEqual({ apiKey: "sk-new" });
+    // Editing a setup that holds one: leaving the field empty keeps it.
+    expect(apiKeyPayload({ typed: "", stored: true, clear: false })).toEqual({});
+    expect(apiKeyPayload({ typed: "", stored: true, clear: true })).toEqual({ apiKey: null });
+    // A typed token wins over a stale tick.
+    expect(apiKeyPayload({ typed: "sk-new", stored: true, clear: true })).toEqual({ apiKey: "sk-new" });
+    // The tick means nothing when no token is stored.
+    expect(apiKeyPayload({ typed: "", stored: false, clear: true })).toEqual({});
+  });
+
+  it("says on the review step what will happen, never the token", () => {
+    expect(apiKeyReviewText({ typed: "", stored: false, clear: false })).toBe("none");
+    expect(apiKeyReviewText({ typed: "sk-secret", stored: false, clear: false })).toContain("set");
+    expect(apiKeyReviewText({ typed: "sk-secret", stored: false, clear: false })).not.toContain("sk-secret");
+    expect(apiKeyReviewText({ typed: "", stored: true, clear: false })).toBe("stored — unchanged");
+    expect(apiKeyReviewText({ typed: "", stored: true, clear: true })).toBe("will be removed");
+    expect(apiKeyReviewText({ typed: "sk-secret", stored: true, clear: false })).toBe("will be replaced");
   });
 });
 

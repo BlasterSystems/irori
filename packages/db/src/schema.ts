@@ -350,6 +350,9 @@ export const setups = pgTable(
     /** IRI-184: argv entries after each script path (core scriptArgsSchema). */
     scriptStartArgs: jsonb("script_start_args").notNull().default(sql`'[]'::jsonb`),
     scriptStopArgs: jsonb("script_stop_args").notNull().default(sql`'[]'::jsonb`),
+    /** IRI-185 (ADR-0026): bearer token for Irori's own calls to the engine,
+     *  as an AES-256-GCM envelope (crypto.ts); null = none. */
+    apiKeyEnc: text("api_key_enc"),
     /** Optional env exports (core envExportsSchema). */
     env: jsonb("env").notNull().default(sql`'{}'::jsonb`),
     /** M8: engine traffic served through the agent capture proxy (ADR-0008). */

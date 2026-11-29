@@ -41,6 +41,9 @@ import {
   splitRecipePaths,
   parseCommand,
   formatCommand,
+  apiKeyError,
+  apiKeyPayload,
+  apiKeyReviewText,
   type RunningEngineRow,
   type SetupCreateInput,
   type SetupInfo,
@@ -362,6 +365,9 @@ function onDuplicate(setup: SetupInfo): void {
   openWizard(setup);
   wizard.value.name = `${setup.name} (copy)`;
   wizard.value.editId = null;
+  // IRI-185: a stored token is write-only, so a copy starts without one.
+  wizard.value.apiKeyStored = false;
+  wizard.value.apiKeyNotCopied = setup.apiKeySet === true;
 }
 
 async function onRemove(setup: SetupInfo): Promise<void> {
@@ -421,6 +427,13 @@ interface WizardState {
   capture: boolean;
   /** IR-52: store deduped request/response bodies (needs capture). */
   retain: boolean;
+  /** IRI-185: bearer token typed now (never prefilled — the browser does not
+   *  receive a stored one), whether the edited setup holds one, the "remove
+   *  it" tick, and whether a duplicate's source had one that was not copied. */
+  apiKey: string;
+  apiKeyStored: boolean;
+  apiKeyClear: boolean;
+  apiKeyNotCopied: boolean;
 }
 
 const wizard = ref<WizardState>({
@@ -440,6 +453,10 @@ const wizard = ref<WizardState>({
   envModelPath: true,
   capture: false,
   retain: false,
+  apiKey: "",
+  apiKeyStored: false,
+  apiKeyClear: false,
+  apiKeyNotCopied: false,
 });
 
 /** IRI-184: each command field split into its script and arguments. */
@@ -507,6 +524,10 @@ function openWizard(from?: SetupInfo): void {
   w.recipeFolder = split.folder;
   // IRI-184: the fields are commands, so stored arguments are re-joined (and
   // a path with a space is quoted so it parses back to one word).
+  w.apiKey = "";
+  w.apiKeyStored = from?.apiKeySet === true;
+  w.apiKeyClear = false;
+  w.apiKeyNotCopied = false;
   w.startName = formatCommand(split.startName, from?.scriptStartArgs ?? []);
   w.stopName = formatCommand(split.stopName, from?.scriptStopArgs ?? []);
   if (from) {
@@ -561,6 +582,9 @@ const stopPathError = computed(
 /** A non-empty folder must itself be absolute; when the folder is empty the
  *  name fields carry full paths and compose passes them verbatim. */
 const folderPathError = computed(() => (wizard.value.recipeFolder.trim() === "" ? null : scriptPathError(wizard.value.recipeFolder.trim())));
+/** IRI-185: the bearer-token field's message, and its review-step wording. */
+const apiKeyDraft = computed(() => ({ typed: wizard.value.apiKey, stored: wizard.value.apiKeyStored, clear: wizard.value.apiKeyClear }));
+const apiKeyFieldError = computed(() => apiKeyError(wizard.value.apiKey));
 const workerHint = computed(() => workerCapHint(wizard.value.workerIds.length, wizard.value.kind));
 const workerCap = MAX_SETUP_NODES - 1;
 
@@ -595,6 +619,10 @@ async function nextStep(): Promise<void> {
     }
     if (composedStart.value === "" || composedStop.value === "") {
       wizardError.value = "both a start and a stop command are required";
+      return;
+    }
+    if (apiKeyFieldError.value !== null) {
+      wizardError.value = apiKeyFieldError.value;
       return;
     }
     // Re-validate whenever the head or either path changed since the last
@@ -763,6 +791,7 @@ function wizardInput(): SetupCreateInput {
     },
     captureProxy: w.capture,
     bodyRetention: w.retain,
+    ...apiKeyPayload(apiKeyDraft.value),
   };
 }
 
@@ -1096,6 +1125,7 @@ function fmtGiB(bytes: number | null): string {
             <dt>model</dt><dd class="mono">{{ selected.model }}</dd>
             <dt>nodes</dt><dd>{{ setupNodeLines(selected, nodes, { probeSees: probeSees(selected) }).map((l) => l.label).join(" · ") }}</dd>
             <dt>scripts</dt><dd class="mono" style="overflow-wrap: anywhere;">{{ formatCommand(selected.scriptStart, selected.scriptStartArgs) }} <span class="faint">start</span> · {{ formatCommand(selected.scriptStop, selected.scriptStopArgs) }} <span class="faint">stop</span></dd>
+            <dt>bearer token</dt><dd>{{ selected.apiKeySet ? "set" : "none" }} <span class="faint">· for Irori’s probe and benchmarks</span></dd>
             <dt>env</dt><dd>{{ [selected.env.modelName ? "MODEL_NAME" : null, selected.env.port && !selected.captureProxy ? "PORT" : null, selected.env.extraArgs !== "" ? "EXTRA_ARGS" : null, selected.env.modelPath ? "MODEL_PATH" : null].filter(Boolean).join(" · ") || "none" }}{{ selected.captureProxy ? " · capture on" : "" }}{{ selected.bodyRetention ? " · bodies kept" : "" }}</dd>
           </dl>
 
@@ -1253,6 +1283,16 @@ function fmtGiB(bytes: number | null): string {
               <label class="pick" :class="{ 'is-on': wizard.capture }" style="margin-top: 6px"><input v-model="wizard.capture" type="checkbox" @change="onCaptureToggle" /> Capture usage <span class="stat__sub">agent proxies the LAN port, records per-request usage; the start script must honor $PORT.</span></label>
               <label v-if="wizard.capture" class="pick" :class="{ 'is-on': wizard.retain }" style="margin-top: 6px"><input v-model="wizard.retain" type="checkbox" /> Keep bodies <span class="stat__sub">stores deduped request/response bodies for chat reconstruction (capped).</span></label>
             </div>
+            <!-- IRI-185 (ADR-0026): write-only. The field is never prefilled;
+                 a stored token is only reported as present. -->
+            <div class="bs-field bs-field--mono">
+              <label class="bs-field__label" for="wizard-api-key">API bearer token — optional</label>
+              <div class="bs-field__box" :class="{ 'is-invalid': apiKeyFieldError !== null }"><input id="wizard-api-key" v-model="wizard.apiKey" class="bs-field__input" type="password" autocomplete="new-password" spellcheck="false" :placeholder="wizard.apiKeyStored ? 'a token is stored — type a new one to replace it' : 'only if the engine’s API requires one'" /></div>
+              <p v-if="apiKeyFieldError !== null" class="bs-field__hint field-error">{{ apiKeyFieldError }}</p>
+              <p v-else class="bs-field__hint">Irori sends it as <span class="mono">Authorization: Bearer …</span> on its own calls to this engine: the health probe and benchmarks. Stored encrypted and never shown again. It is not passed to the scripts, and your own clients still send theirs.</p>
+              <p v-if="wizard.apiKeyNotCopied" class="bs-field__hint">The original setup’s token is not copied — enter it again if this copy needs one.</p>
+              <label v-if="wizard.apiKeyStored && wizard.apiKey.trim() === ''" class="pick" :class="{ 'is-on': wizard.apiKeyClear }" style="margin-top: 6px"><input v-model="wizard.apiKeyClear" type="checkbox" /> Remove the stored token</label>
+            </div>
           </div>
         </section>
 
@@ -1317,6 +1357,7 @@ function fmtGiB(bytes: number | null): string {
               <p class="stat__sub" style="margin: 0 0 4px"><strong>Port and health</strong></p>
               <dl class="kv">
                 <dt>port</dt><dd>{{ wizardPort }} <span class="faint">· probed for health</span></dd>
+                <dt>bearer token</dt><dd>{{ apiKeyReviewText(apiKeyDraft) }}</dd>
               </dl>
             </div>
             <div>

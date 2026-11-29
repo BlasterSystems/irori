@@ -22,8 +22,8 @@ import { LogBuffer } from "./log-buffer.js";
 import { LogSink } from "./log-sink.js";
 import { CaptureProxy } from "@irori/proxy";
 import { emitUsageSpan, initOtel, shutdownOtel } from "./otel.js";
-import { DEFAULT_LLM_CADENCE_MS, loadConfig, type LlmTarget } from "./config.js";
-import { LlmPortProbe } from "./llm-probe.js";
+import { DEFAULT_LLM_CADENCE_MS, loadConfig } from "./config.js";
+import { benchApiKey, LlmProbeSet, mergeProbeTargets } from "./llm-probe-set.js";
 import { AgentTransport, type LlmRuntimeConfig } from "./transport.js";
 import { selfBundleSha256Sync } from "./bundle.js";
 import { AGENT_VERSION } from "./version.js";
@@ -49,33 +49,16 @@ async function run(): Promise<void> {
         : ""),
   );
 
-  // One probe instance per host:port; surviving ports keep their detection
-  // cache and counter windows across config-update rebuilds.
-  const probes = new Map<string, LlmPortProbe>();
-  const probeKey = (t: LlmTarget): string => `${t.host}:${t.port}`;
-
-  function ensureProbes(targets: LlmTarget[]): void {
-    const wanted = new Set(targets.map((t) => probeKey(t)));
-    for (const key of [...probes.keys()]) {
-      if (!wanted.has(key)) probes.delete(key);
-    }
-    for (const target of targets) {
-      const key = probeKey(target);
-      if (!probes.has(key)) {
-        probes.set(key, new LlmPortProbe({ port: target.port, host: target.host }));
-      }
-    }
-  }
+  // One probe per host:port, each built with its port's bearer token
+  // (IRI-185); see LlmProbeSet.
+  const probes = new LlmProbeSet();
 
   /** Server assignment, extended by IRORI_LLM_TARGETS (env host wins per port). */
   function mergeLlmConfig(server: LlmRuntimeConfig): LlmRuntimeConfig {
-    const byPort = new Map<number, string>();
-    for (const p of server.llmPorts) byPort.set(p.port, p.host);
-    for (const t of config.llmTargets) byPort.set(t.port, t.host);
-    const llmPorts = [...byPort].map(([port, host]) => ({ port, host }));
+    const llmPorts = mergeProbeTargets(server.llmPorts, config.llmTargets);
     // Server-assigned ports must instantiate probes too — a setup injects its
     // port via config-update and the node may have no IRORI_LLM_TARGETS.
-    ensureProbes(llmPorts);
+    probes.ensure(llmPorts);
     const llmCadenceMs =
       server.llmCadenceMs > 0
         ? server.llmCadenceMs
@@ -408,7 +391,7 @@ async function run(): Promise<void> {
     onNetLive: (intervalMs, durationMs) => netLive.apply(intervalMs, durationMs),
     onDisconnect: () => netLive.stop(),
     collectLlm: async (detectOnly) =>
-      Promise.all([...probes.values()].map((probe) => probe.probe(detectOnly))),
+      Promise.all(probes.all().map((probe) => probe.probe(detectOnly))),
     onLlmConfig: mergeLlmConfig,
     onJobRequest: (jobId, kind, params) => {
       if (!jobs.start(jobId, kind, params)) {
@@ -427,7 +410,10 @@ async function run(): Promise<void> {
       if (jobs.cancel(jobId)) transport.sendAgentServer({ type: "job-cancel-ack", jobId });
     },
     onBenchRun: (runId, bench, cfg) => {
-      if (!benches.start({ runId, bench, config: cfg })) {
+      // IRI-185: the token of the port under test comes from the probe
+      // config — it is never part of the bench-run frame or the stored config.
+      const apiKey = benchApiKey(cfg, probes);
+      if (!benches.start({ runId, bench, config: cfg, apiKey })) {
         transport.sendAgentServer({ type: "bench-done", runId, status: "failed", error: "another benchmark is active on this node" });
       }
     },
@@ -538,7 +524,7 @@ async function run(): Promise<void> {
   // it — invoked earlier they hit the TDZ and crash-looped dgx3 (IR-125).
   // Awaited so scope adoption (ADR-0017) settles before the first hello.
   await driver.init();
-  ensureProbes(config.llmTargets);
+  probes.ensure(config.llmTargets);
   // IR-131: kill orphans left by a previous process BEFORE the first hello —
   // the job-done frames buffer offline and replay on hello-ok.
   await reconcileOrphanedJobs(config.stateDir, {

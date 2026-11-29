@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
+  configUpdateMsgSchema,
+  engineApiKeySchema,
   envExportsSchema,
   helloMsgSchema,
+  MAX_ENGINE_API_KEY_LENGTH,
   MAX_SCRIPT_ARG_LENGTH,
   MAX_SCRIPT_ARGS,
   modelIdMatches,
@@ -179,5 +182,68 @@ describe("script arguments (IRI-184)", () => {
     const hello = { type: "hello", schemaVersion: 1, agentVersion: "0.7.0", token: "t", hostname: "dgx-1" };
     expect(helloMsgSchema.parse(hello).scriptArgs).toBeUndefined();
     expect(helloMsgSchema.parse({ ...hello, scriptArgs: true }).scriptArgs).toBe(true);
+  });
+});
+
+describe("engine bearer token (IRI-185)", () => {
+  const base = {
+    name: "pico",
+    kind: "single",
+    model: "m",
+    port: 8080,
+    headNodeId: "0b6c1c26-1f1e-4a2f-9c2a-9d6a2f7b1e01",
+    scriptStart: "/r/start.sh",
+    scriptStop: "/r/stop.sh",
+  };
+
+  it("is optional on create; a patch distinguishes replace, clear and keep", () => {
+    expect(setupCreateSchema.parse(base).apiKey).toBeUndefined();
+    expect(setupCreateSchema.parse({ ...base, apiKey: "sk-abc_123.~+/=" }).apiKey).toBe("sk-abc_123.~+/=");
+    expect(setupCreateSchema.parse({ ...base, apiKey: null }).apiKey).toBeNull();
+    expect(setupPatchSchema.parse({ apiKey: "sk-new" })).toEqual({ apiKey: "sk-new" });
+    expect(setupPatchSchema.parse({ apiKey: null })).toEqual({ apiKey: null });
+    expect("apiKey" in setupPatchSchema.parse({ name: "x" })).toBe(false);
+  });
+
+  it("accepts only what can be one HTTP header credential", () => {
+    const ok = (token: unknown): boolean => engineApiKeySchema.safeParse(token).success;
+    expect(ok("x".repeat(MAX_ENGINE_API_KEY_LENGTH))).toBe(true);
+    expect(ok("x".repeat(MAX_ENGINE_API_KEY_LENGTH + 1))).toBe(false);
+    expect(ok("")).toBe(false);
+    expect(ok("two words")).toBe(false);
+    expect(ok("line\nbreak")).toBe(false);
+    expect(ok("inject\r\nX-Evil: 1")).toBe(false);
+    expect(ok("tab\tbed")).toBe(false);
+    expect(ok("nul\u0000l")).toBe(false);
+    expect(ok("ünïcode")).toBe(false);
+  });
+
+  it("a setup read says whether a token is stored and has no field for the token itself", () => {
+    const info = {
+      ...base,
+      id: base.headNodeId,
+      status: "stopped",
+      health: null,
+      lastError: null,
+      createdAt: "2026-11-29T00:00:00.000Z",
+      updatedAt: "2026-11-29T00:00:00.000Z",
+    };
+    expect(setupInfoSchema.parse(info).apiKeySet).toBe(false);
+    const parsed = setupInfoSchema.parse({ ...info, apiKeySet: true, apiKey: "sk-leak", apiKeyEnc: "v1:leak" });
+    expect(parsed.apiKeySet).toBe(true);
+    expect(JSON.stringify(parsed)).not.toContain("leak");
+  });
+
+  it("rides config-update per probed port; ports without one stay as they were", () => {
+    const msg = configUpdateMsgSchema.parse({
+      type: "config-update",
+      cadenceMs: 2000,
+      llmPorts: [{ port: 8080, apiKey: "sk-pico" }, { port: 8081 }],
+    });
+    expect(msg.llmPorts).toEqual([
+      { port: 8080, host: "127.0.0.1", apiKey: "sk-pico" },
+      { port: 8081, host: "127.0.0.1" },
+    ]);
+    expect(configUpdateMsgSchema.safeParse({ type: "config-update", cadenceMs: 2000, llmPorts: [{ port: 8080, apiKey: "a b" }] }).success).toBe(false);
   });
 });

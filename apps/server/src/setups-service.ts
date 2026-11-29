@@ -31,7 +31,7 @@ import {
   type InventoryStore,
   type Topology,
 } from "@irori/core";
-import { nodes, setupRuns, setups, setupTransfers, type Db, type NodeRecord } from "@irori/db";
+import { decryptSecret, encryptSecret, nodes, setupRuns, setups, setupTransfers, type Db, type NodeRecord } from "@irori/db";
 import type { Rings } from "./rings.js";
 import type { SseHub } from "./sse.js";
 import type { JobsService } from "./jobs-service.js";
@@ -84,6 +84,15 @@ export interface SetupsService {
   onPushRemediated(jobId: string, outcome: { retryJobId: string } | { reason: string }): Promise<void>;
   /** Re-attaches transfers that were running when the server restarted. */
   recover(): Promise<void>;
+  /**
+   * IRI-185 (ADR-0026): the bearer token per probed port of a head node, for
+   * its config-update. One engine answers a port, so the token is the one of
+   * the setup that owns it: the setup started most recently, or, when none on
+   * that port ever started, the one saved most recently (an engine started by
+   * hand and then described by a setup). A port whose owner has no token is
+   * absent. A token that cannot be decrypted is skipped, never guessed.
+   */
+  engineApiKeys(nodeId: string): Promise<Map<number, string>>;
 }
 
 export interface SetupsServiceDeps {
@@ -95,6 +104,9 @@ export interface SetupsServiceDeps {
   online: () => ReadonlySet<string>;
   sendToNode: (nodeId: string, msg: unknown) => boolean;
   refreshNodeConfig: (nodeId: string) => Promise<boolean>;
+  /** IRI-185: ENCRYPTION_KEY hex (ADR-0002) for setup bearer tokens. Without
+   *  it a token cannot be saved and none is handed to agents. */
+  encryptionKey?: string | null;
   /** IRI-184: the node's live agent passes script arguments (hello `scriptArgs`). */
   supportsScriptArgs?: (nodeId: string) => boolean;
   jobs: Pick<JobsService, "create" | "cancel" | "findModel" | "presentNodesFor">;
@@ -169,6 +181,7 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
       scriptStartArgs: toArgs(row.scriptStartArgs),
       scriptStopArgs: toArgs(row.scriptStopArgs),
       env: envExportsSchema.parse(row.env),
+      apiKeySet: row.apiKeyEnc !== null,
       captureProxy: row.captureProxy === true,
       bodyRetention: row.bodyRetention === true,
       status: row.status,
@@ -539,17 +552,29 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
     }
   };
 
-  const ensurePortAssigned = async (headNodeId: string, port: number): Promise<void> => {
+  /** Returns true when it pushed a fresh config-update to the head. */
+  const ensurePortAssigned = async (headNodeId: string, port: number): Promise<boolean> => {
     const [row] = await deps.db.select().from(nodes).where(eq(nodes.id, headNodeId)).limit(1);
-    if (!row) return;
+    if (!row) return false;
     const current = Array.isArray(row.llmPorts) ? (row.llmPorts as Array<{ port: number } | number>) : [];
     const ports = current.map((p) => (typeof p === "number" ? p : p.port));
-    if (ports.includes(port)) return;
+    if (ports.includes(port)) return false;
     await deps.db
       .update(nodes)
       .set({ llmPorts: [...ports, port].map((p) => ({ port: p, host: "127.0.0.1" })), updatedAt: new Date() })
       .where(eq(nodes.id, headNodeId));
     await deps.refreshNodeConfig(headNodeId);
+    return true;
+  };
+
+  /** IRI-185: a token as its stored envelope; null stays null. Saving a token
+   *  without the hub's ENCRYPTION_KEY is refused — never stored in the clear. */
+  const sealApiKey = (apiKey: string | null): string | null => {
+    if (apiKey === null) return null;
+    if (typeof deps.encryptionKey !== "string" || deps.encryptionKey.length === 0) {
+      throw new SetupInvalidError("the hub has no ENCRYPTION_KEY, so a bearer token cannot be stored");
+    }
+    return encryptSecret(deps.encryptionKey, apiKey);
   };
 
   /**
@@ -645,6 +670,7 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
           scriptStop: input.scriptStop,
           scriptStartArgs: input.scriptStartArgs,
           scriptStopArgs: input.scriptStopArgs,
+          apiKeyEnc: sealApiKey(input.apiKey ?? null),
           env: input.env,
           captureProxy: input.captureProxy,
           bodyRetention: input.bodyRetention,
@@ -656,7 +682,10 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
       // port push so its config-update carries the new role.
       await applyDerivedRoles([row.headNodeId, ...toNodes(row.nodes).map((n) => n.nodeId)]);
       // The head's LLM probe must watch the script-defined port from now on.
-      await ensurePortAssigned(row.headNodeId, row.port);
+      const pushed = await ensurePortAssigned(row.headNodeId, row.port);
+      // IRI-185: a token must reach the probe even when the port was already
+      // assigned (an engine started by hand, a sibling setup on the port).
+      if (row.apiKeyEnc !== null && !pushed) await deps.refreshNodeConfig(row.headNodeId);
       return toInfo(row);
     },
 
@@ -676,6 +705,7 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
         ...(patch.scriptStop !== undefined ? { scriptStop: patch.scriptStop } : {}),
         ...(patch.scriptStartArgs !== undefined ? { scriptStartArgs: patch.scriptStartArgs } : {}),
         ...(patch.scriptStopArgs !== undefined ? { scriptStopArgs: patch.scriptStopArgs } : {}),
+        ...(patch.apiKey !== undefined ? { apiKeyEnc: sealApiKey(patch.apiKey) } : {}),
         ...(patch.env !== undefined ? { env: patch.env } : {}),
         ...(patch.captureProxy !== undefined ? { captureProxy: patch.captureProxy } : {}),
         ...(patch.bodyRetention !== undefined ? { bodyRetention: patch.bodyRetention } : {}),
@@ -687,9 +717,15 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
         const oldIds = toNodes(row.nodes).map((n) => n.nodeId);
         await applyDerivedRoles([row.headNodeId, ...oldIds, ...patch.nodes.map((n) => n.nodeId)]);
       }
+      let pushed = false;
       if (patch.port !== undefined && patch.port !== row.port) {
-        await ensurePortAssigned(row.headNodeId, patch.port);
+        pushed = await ensurePortAssigned(row.headNodeId, patch.port);
       }
+      // IRI-185: a changed token, or a token following its setup to another
+      // port, takes effect on the next probe — no agent restart.
+      const tokenChanged = patch.apiKey !== undefined && (patch.apiKey !== null || row.apiKeyEnc !== null);
+      const tokenMoved = row.apiKeyEnc !== null && patch.port !== undefined && patch.port !== row.port;
+      if ((tokenChanged || tokenMoved) && !pushed) await deps.refreshNodeConfig(row.headNodeId);
       const [updated] = await deps.db.select().from(setups).where(eq(setups.id, id)).limit(1);
       return toInfoWithRun(updated!);
     },
@@ -702,6 +738,8 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
       }
       await deps.db.delete(setups).where(eq(setups.id, id));
       headBySetup.delete(id);
+      // IRI-185: the head must stop presenting a removed setup's token.
+      if (row.apiKeyEnc !== null) await deps.refreshNodeConfig(row.headNodeId);
       // IRI-050: freed members re-derive over the surviving setups — a node
       // still claimed elsewhere keeps its role (head-over-worker precedence).
       await applyDerivedRoles([row.headNodeId, ...toNodes(row.nodes).map((n) => n.nodeId)]);
@@ -805,6 +843,13 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
       }
       await updateRow(row.id, { status: "starting", health: "starting", lastError: null, lastStartedAt: new Date() });
       announce(row.id, "starting", "starting", null);
+      // IRI-185: this setup now owns its head port, so the probe must present
+      // its token (or stop presenting a sibling's).
+      const onPort = await deps.db
+        .select({ apiKeyEnc: setups.apiKeyEnc })
+        .from(setups)
+        .where(and(eq(setups.headNodeId, row.headNodeId), eq(setups.port, row.port)));
+      if (onPort.some((s) => s.apiKeyEnc !== null)) await deps.refreshNodeConfig(row.headNodeId);
       const [updated] = await deps.db.select().from(setups).where(eq(setups.id, id)).limit(1);
       return toInfoWithRun(updated!);
     },
@@ -1283,6 +1328,44 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
       if (liveTransfers.get(ref.transferId) === live && stage.status === "running") {
         await persistStages(ref.transferId, live.stages, "running", false);
       }
+    },
+
+    async engineApiKeys(nodeId) {
+      const keys = new Map<number, string>();
+      if (typeof deps.encryptionKey !== "string" || deps.encryptionKey.length === 0) return keys;
+      const rows = await deps.db
+        .select({
+          id: setups.id,
+          port: setups.port,
+          apiKeyEnc: setups.apiKeyEnc,
+          lastStartedAt: setups.lastStartedAt,
+          updatedAt: setups.updatedAt,
+        })
+        .from(setups)
+        .where(eq(setups.headNodeId, nodeId));
+      const owners = new Map<number, (typeof rows)[number]>();
+      const rank = (r: (typeof rows)[number]): [number, number] => [r.lastStartedAt?.getTime() ?? -1, r.updatedAt.getTime()];
+      for (const row of rows) {
+        const current = owners.get(row.port);
+        if (current === undefined) {
+          owners.set(row.port, row);
+          continue;
+        }
+        const [a, b] = [rank(row), rank(current)];
+        if (a[0] > b[0] || (a[0] === b[0] && a[1] > b[1])) owners.set(row.port, row);
+      }
+      for (const [port, owner] of owners) {
+        if (owner.apiKeyEnc === null) continue;
+        try {
+          keys.set(port, decryptSecret(deps.encryptionKey, owner.apiKeyEnc));
+        } catch {
+          // A rotated ENCRYPTION_KEY or a damaged envelope: the probe goes
+          // without a token (the setup reads as it would with none) and the
+          // operator re-enters it. The reason is logged without the envelope.
+          deps.log?.(`setup ${owner.id}: stored bearer token cannot be decrypted — re-enter it in the setup`);
+        }
+      }
+      return keys;
     },
 
     async recover() {

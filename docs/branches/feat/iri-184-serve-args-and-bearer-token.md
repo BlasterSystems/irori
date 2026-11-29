@@ -16,7 +16,21 @@ This branch carries the two stories of epic IR-300, one commit per ticket. Resea
 - The setup detail shows the full commands.
 - A stop always uses the arguments the run was started with, including after an agent restart.
 
+### IR-302 / IRI-185: a setup can hold the engine's bearer token (ADR-0026)
+
+- The wizard's Scripts step has an optional **API bearer token** field. The review step and the setup detail say whether a token is set.
+- Irori sends the token on its own calls to that engine: the health probe and benchmarks. A token-protected engine now reads healthy with its model; before, it was detected but read "foreign".
+- The token is never shown again. Editing a setup leaves the field empty: type a new token to replace it, or tick "Remove the stored token".
+- A duplicated setup starts without a token, and says so.
+- Changing or removing a token takes effect on the next probe. No agent restart.
+
 ## Business rules and constraints
+
+- The token is stored encrypted and is write-only: nothing the hub serves or records contains it.
+- It is not passed to the start and stop scripts, and Irori does not check tokens from clients. The engine's own configuration stays the source of the token.
+- Visible ASCII without spaces, up to 512 characters. Typing "Bearer " in front is refused with a hint.
+- When several setups describe one head port, the port presents the token of the setup started most recently, or saved most recently if none started.
+- The agent sends a token only to its own node's engine.
 
 - Arguments are words split on whitespace. Single or double quotes keep a word together. Nothing else is special: no shell runs the script, so `$VAR`, `;` and `*` are passed as written.
 - At most 16 arguments per command, 256 characters each, no control characters.
@@ -36,7 +50,9 @@ This branch carries the two stories of epic IR-300, one commit per ticket. Resea
 ## Integration impact
 
 - Database: migration `0032_setup_script_args` adds two columns with an empty-list default.
-- Agent contract: `setup-start` carries `scriptStartArgs` / `scriptStopArgs`; the agent hello carries `scriptArgs: true`.
+- Agent contract: `setup-start` carries `scriptStartArgs` / `scriptStopArgs`; the agent hello carries `scriptArgs: true`; `config-update` may carry `apiKey` per probed port.
+- Database: migration `0033_setup_api_key` adds one nullable column.
+- If the hub's `ENCRYPTION_KEY` changes, stored tokens must be re-entered.
 - REST: `POST` / `PATCH /api/v1/setups` accept the two lists; reads return them.
 - Head agents must be updated before a setup with arguments can start.
 
@@ -44,15 +60,19 @@ This branch carries the two stories of epic IR-300, one commit per ticket. Resea
 
 - The agent sets no working directory for the script. If `service.sh` needs to run from the recipe folder, that is a follow-up on IR-301.
 - Curated recipe entries carry no arguments.
+- Irori does not authenticate clients at the capture proxy and does not export the token to scripts (ADR-0026 revisit triggers).
+- The token has not been exercised against a real token-protected engine yet; that is the deploy check.
 
 ## Verification
 
 - `pnpm build`: passed.
-- `IRORI_TEST_DATABASE_URL=postgres://postgres@127.0.0.1:54347/postgres pnpm test` against a disposable Postgres 17: core 167, db 16, proxy 24, web 636, agent 417, server 584, all passed.
+- `IRORI_TEST_DATABASE_URL=postgres://postgres@127.0.0.1:54347/postgres pnpm test` against a disposable Postgres 17: core 171, db 16, proxy 24, web 639, agent 424, server 590, all passed.
+- Server tests read the stored row and every setup read path and find no token; the agent test asserts the bearer header on every probe request.
 - The agent test runs a real script with `start "two words" "$(touch pwned)" "*"` and reads back four untouched arguments; no `pwned` file appears.
 - `pnpm lint` fails on `main` with 71 existing errors; the changed files add none.
 
 ## Changelog
 
+- 2026-11-29: IR-302 / IRI-185 — per-setup bearer token for Irori's probe and benchmarks (ADR-0026).
 - 2026-11-29: IR-301 / IRI-184 — review fixes: no save path sends a command that did not parse; wider control-character rule; hub and transport tests; rollback caveat.
 - 2026-11-29: IR-301 / IRI-184 — start and stop commands accept arguments.

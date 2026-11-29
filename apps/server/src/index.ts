@@ -501,6 +501,7 @@ async function boot(): Promise<void> {
     sendToNode: (nodeId, msg) => (hub === null ? false : hub.sendToNode(nodeId, msg)),
     refreshNodeConfig: async (nodeId) => (hub === null ? false : hub.refreshConfig(nodeId)),
     supportsScriptArgs: (nodeId) => hub !== null && hub.supportsScriptArgs(nodeId),
+    encryptionKey: config.encryptionKey,
     jobs: jobsService,
     getStoreView: async (nodeId) =>
       (await state.inventory?.get(nodeId).catch(() => null))?.report?.store ?? jobsService.lastStoreView(nodeId),
@@ -570,7 +571,7 @@ async function boot(): Promise<void> {
   // every snapshot-driven rule (disk_pct, gpu_temp_c, kernel_xid, …) was dead
   // while sweep-driven rules worked. The wrap passes get/markSeen/verifyToken
   // through and only overrides insertSnapshot.
-  const hub = createAgentHub({ store: wrappedStore, llmStore, rings, sse, getCadenceMs: () => activeCadenceMs, serverVersion: version, getHfToken: () => (state.hfToken === null ? Promise.resolve(undefined) : state.hfToken.get()), getModelctlPin: () => (state.modelctlPin === null ? Promise.resolve(null) : state.modelctlPin.get()), getNetConfig: (nodeId) => (state.netPeers === null ? Promise.reject(new Error("network not ready")) : state.netPeers.configFor(nodeId)), onNetRates: (nodeId, msg) => state.netLive?.onRates(nodeId, msg), jobEvents, onNodeOnline: (nodeId) => { state.netLive?.onNodeOnline(nodeId); void clockCaps.reassert(nodeId); void state.provisioner?.onAgentOnline(nodeId).catch(() => {}); }, setupEvents: {
+  const hub = createAgentHub({ store: wrappedStore, llmStore, rings, sse, getCadenceMs: () => activeCadenceMs, serverVersion: version, getEngineApiKeys: (nodeId) => setupsService.engineApiKeys(nodeId), getHfToken: () => (state.hfToken === null ? Promise.resolve(undefined) : state.hfToken.get()), getModelctlPin: () => (state.modelctlPin === null ? Promise.resolve(null) : state.modelctlPin.get()), getNetConfig: (nodeId) => (state.netPeers === null ? Promise.reject(new Error("network not ready")) : state.netPeers.configFor(nodeId)), onNetRates: (nodeId, msg) => state.netLive?.onRates(nodeId, msg), jobEvents, onNodeOnline: (nodeId) => { state.netLive?.onNodeOnline(nodeId); void clockCaps.reassert(nodeId); void state.provisioner?.onAgentOnline(nodeId).catch(() => {}); }, setupEvents: {
     onAck: (msg, senderNodeId) => setupsService.onDriverAck(msg, senderNodeId),
     onEvent: (msg, senderNodeId) => setupsService.onDriverEvent(msg, senderNodeId).catch(() => {}),
     onLog: (msg, senderNodeId) => setupsService.onDriverLog(msg, senderNodeId).catch(() => {}),

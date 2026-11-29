@@ -85,6 +85,23 @@ does) are therefore captured regardless of whether the client's provider
 baseUrl includes `/v1`; the stored `endpoint` is always canonicalized to the
 `/v1/` spelling. No configuration is involved — nothing to set.
 
+### Setup bearer token (runtime, IRI-185, ADR-0026)
+
+A serving setup may hold a bearer token for an engine whose API requires one.
+It is entered in the Serve wizard (Scripts step, "API bearer token") or with
+`apiKey` on `POST` / `PATCH /api/v1/setups`. Irori sends it as
+`Authorization: Bearer …` on its own calls to that setup's port: the health
+probe and benchmarks. Without it a token-protected engine is detected but its
+setup reads `foreign`, never `healthy`.
+
+It is stored encrypted under `ENCRYPTION_KEY`, is never returned by the API
+(reads say only `apiKeySet`), and is pushed to the head agent in
+`config-update`, where it stays in memory. It is not passed to the start and
+stop scripts and it does not authenticate clients: set the token in the
+engine's own configuration as before, and keep sending it from your clients.
+If `ENCRYPTION_KEY` changes, stored tokens can no longer be read; re-enter
+them in each setup.
+
 ### Hub settings (runtime, IRI-019)
 
 The global HF token is defined in the UI (topbar gear → Hub settings; the

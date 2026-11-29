@@ -131,6 +131,8 @@ function summarizeSetup(setup: SetupInfo): Record<string, unknown> {
     scriptStop: setup.scriptStop,
     scriptStartArgs: setup.scriptStartArgs,
     scriptStopArgs: setup.scriptStopArgs,
+    // IRI-185: whether a bearer token is stored — never the token.
+    apiKeySet: setup.apiKeySet,
     env: setup.env,
     captureProxy: setup.captureProxy,
     bodyRetention: setup.bodyRetention,

@@ -4,7 +4,7 @@ import { MODELCTL_PIN_RE } from "./modelctl-pin.js";
 import { hardwareSnapshotSchema } from "./snapshot.js";
 import { IPV4_RE, NET_IFACE_RE } from "./network-topology.js";
 import { netLiveMsgSchema, netRatesMsgSchema } from "./network.js";
-import { llmMsgSchema } from "./llm.js";
+import { engineApiKeySchema, llmMsgSchema } from "./llm.js";
 import { benchRunRequestMsgSchema, benchCancelRequestMsgSchema } from "./bench.js";
 import { jobRequestMsgSchema, jobCancelMsgSchema, catalogRequestMsgSchema, setupAckMsgSchema, setupStartMsgSchema, setupStopMsgSchema, setupStatusMsgSchema, setupLogAttachMsgSchema, setupValidateMsgSchema, clocksGetMsgSchema, clocksSetMsgSchema, nodeShutdownMsgSchema } from "./job-messages.js";
 import { usageBatchAckMsgSchema } from "./usage.js";
@@ -78,6 +78,9 @@ export const configUpdateMsgSchema = z.object({
       z.object({
         port: z.number().int().positive(),
         host: z.string().min(1).default("127.0.0.1"),
+        /** IRI-185 (ADR-0026): bearer token for Irori's own calls to this
+         *  port; absent = none. Agents that predate it drop the field. */
+        apiKey: engineApiKeySchema.optional(),
       }),
     )
     .default([]),

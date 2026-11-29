@@ -2,6 +2,7 @@ import {
   MAX_SETUP_NODES,
   MAX_SCRIPT_ARGS,
   MAX_SCRIPT_ARG_LENGTH,
+  MAX_ENGINE_API_KEY_LENGTH,
   modelIdMatches,
   setupInfoSchema,
   setupTransferSchema,
@@ -754,4 +755,45 @@ export function splitRecipePaths(start: string, stop: string): RecipeSplit {
   const dt = dirOf(t);
   if (ds === dt) return { folder: ds, startName: baseOf(s), stopName: baseOf(t) };
   return { folder: "", startName: s, stopName: t };
+}
+
+/**
+ * IRI-185: the wizard's bearer-token field. `typed` is what the operator
+ * entered now; `stored` says the setup being edited already holds a token
+ * (which the browser never receives); `clear` is the "remove it" tick.
+ */
+export interface ApiKeyDraft {
+  typed: string;
+  stored: boolean;
+  clear: boolean;
+}
+
+/** Null = usable (or empty); otherwise the actionable message. Mirrors core's
+ *  engineApiKeySchema so the field explains itself before the server refuses. */
+export function apiKeyError(typed: string): string | null {
+  const token = typed.trim();
+  if (token === "") return null;
+  if (/^bearer\s/i.test(token)) return "enter the token only — Irori adds the “Bearer ” prefix itself";
+  if (!/^[\x21-\x7e]+$/.test(token)) return "the token may only contain visible ASCII characters, without spaces";
+  if (token.length > MAX_ENGINE_API_KEY_LENGTH) return `token too long — capped at ${MAX_ENGINE_API_KEY_LENGTH} characters`;
+  return null;
+}
+
+/**
+ * The `apiKey` part of a create/patch payload: a typed token wins; otherwise
+ * the tick clears a stored one; otherwise the key is left out, which keeps
+ * whatever the setup has (and creates a new setup with none).
+ */
+export function apiKeyPayload(draft: ApiKeyDraft): { apiKey?: string | null } {
+  const token = draft.typed.trim();
+  if (token !== "") return { apiKey: token };
+  if (draft.stored && draft.clear) return { apiKey: null };
+  return {};
+}
+
+/** What the review step says will happen to the token. */
+export function apiKeyReviewText(draft: ApiKeyDraft): string {
+  const typed = draft.typed.trim() !== "";
+  if (draft.stored) return typed ? "will be replaced" : draft.clear ? "will be removed" : "stored — unchanged";
+  return typed ? "set — sent on Irori’s health probe and benchmarks" : "none";
 }
