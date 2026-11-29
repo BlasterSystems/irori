@@ -100,7 +100,7 @@ This brings back adoption that ignores which engine is answering, the fault this
 - The probe gains a reliable signal for "authorization required" separate from "model unread".
 - Setups gain an explicit "adopt" action, or engines report an instance identity beyond the model id.
 
-## Related decisions
+## References
 
 - [ADR-0026](0026-per-setup-engine-bearer-token.md): bearer tokens; §5 amended here.
 - IR-151, IR-155, IR-191, IR-221: poll truth, one live setup per port, the stopped-owner grace, and the wrong-engine banner.
