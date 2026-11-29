@@ -86,25 +86,26 @@ The Overview hero card's STARTING chip says what the setup is doing, not whether
 
 ## Validation evidence
 
-- Configuration validation:
-- Tests:
-- Build:
-- Documentation check:
+- Configuration validation: process-check PASS.
+- Tests: full `pnpm test` with the database passed in every package; `apps/web` 679 tests after the review fixes, including `test/overview-hero-state-ir320.test.ts`.
+- Build: `pnpm build` exit 0.
+- Documentation check: no gaps (`CHANGELOG.md` 0.9.0, `docs/CONFIGURATION.md`).
+- Live check (2026-11-29): the DeepSeek hero on the dev hub shows no STARTING chip, "openai-compatible", and the no-metrics note.
 
 ## Review
 
-- Correctness:
-- Security (security-check result):
-- Data isolation and authorization:
-- Compatibility and migrations:
-- Tests:
-- Documentation and ADRs:
-- Adversarial review (`quality-review` verdict; fresh context or self-review):
-- Residual risks:
+- Correctness: chip precedence OFFLINE > starting (setup starting or engine undetected) > none, verified by the independent review.
+- Security (security-check result): PASS; display logic only.
+- Data isolation and authorization: unchanged.
+- Compatibility and migrations: none.
+- Tests: helper tests plus a regression for the label after captured values fill the card (found in the live check, fixed in the IR-321 commit).
+- Documentation and ADRs: no ADR needed.
+- Adversarial review (`quality-review` verdict; fresh context or self-review): fresh read-only context, PASS WITH FINDINGS; every IR-320 claim survived.
+- Residual risks: the "openai-compatible" label is inferred in the web (a real vLLM always reports gauges), not reported by the probe.
 
 ## Completion summary
 
-- **Technical decisions:**
-- **Known limitations:**
-- **Deployment notes:**
-- **Follow-ups:**
+- **Technical decisions:** The chip keys on the setup's status and probe detection, never on decode speed.
+- **Known limitations:** Backend detection by fallback is inferred, not a probe field.
+- **Deployment notes:** Web bundle only; ships in 0.9.0 with IR-321.
+- **Follow-ups:** An explicit probe field for fallback detection, if the inference ever misfires.

@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { engineReportsMetrics, heroBackendLabel, heroMetricsNote, heroStateView, type HeroData } from "../src/overview";
+import { engineReportsMetrics, heroBackendLabel, heroMetricsNote, heroStateView, heroWithCaptured, type HeroData } from "../src/overview";
 
 const OVERVIEW_SRC = readFileSync(new URL("../src/components/OverviewView.vue", import.meta.url), "utf8");
 
@@ -56,20 +56,26 @@ describe("hero state chip (IR-320)", () => {
 
 describe("hero backend label (IR-320)", () => {
   it("names a metrics-less fallback detection openai-compatible, not vllm", () => {
-    expect(heroBackendLabel(NO_METRICS, true)).toBe("openai-compatible");
+    expect(heroBackendLabel("vllm", true, false)).toBe("openai-compatible");
   });
 
   it("keeps vllm when the engine reports metrics", () => {
-    expect(heroBackendLabel({ ...NO_METRICS, queueRunning: 0 }, true)).toBe("vllm");
+    expect(heroBackendLabel("vllm", true, true)).toBe("vllm");
   });
 
   it("keeps other backends and omits an unknown one", () => {
-    expect(heroBackendLabel({ ...NO_METRICS, backend: "ds4" }, true)).toBe("ds4");
-    expect(heroBackendLabel({ ...NO_METRICS, backend: "unknown" }, false)).toBe("");
+    expect(heroBackendLabel("ds4", true, false)).toBe("ds4");
+    expect(heroBackendLabel("unknown", false, false)).toBe("");
   });
 
   it("keeps vllm while the engine is not yet detected", () => {
-    expect(heroBackendLabel(NO_METRICS, false)).toBe("vllm");
+    expect(heroBackendLabel("vllm", false, false)).toBe("vllm");
+  });
+
+  it("decides from the probe's own reading, so captured values cannot flip it back (IR-321)", () => {
+    const filled = heroWithCaptured(NO_METRICS, { model: NO_METRICS.model, requests: 29, decodeTps: 101.7, ttftP95Ms: 450.4 });
+    expect(engineReportsMetrics(filled)).toBe(true);
+    expect(heroBackendLabel(filled.backend, true, engineReportsMetrics(NO_METRICS))).toBe("openai-compatible");
   });
 });
 

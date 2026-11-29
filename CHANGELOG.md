@@ -6,6 +6,25 @@ All notable changes to Irori are recorded here. Format follows
 
 ## [Unreleased]
 
+## [0.9.0] — 2026-11-29
+
+### Added
+
+- **The Overview shows captured request metrics for an engine that publishes
+  none** (IR-321). A serving engine with no metrics endpoint gets Decode and
+  TTFT p95 from the capture proxy's requests over the last hour, labelled
+  "captured". Token stats falls back to captured totals while the token
+  ledger has no tokens in range, and its chip names the source and window.
+  Engines with metrics are unchanged; the two sources are never mixed.
+
+### Fixed
+
+- **The Overview chip follows the setup's status** (IR-320). It read
+  STARTING whenever decode speed was empty, so an engine without metrics
+  showed STARTING for as long as it served. It now shows while the setup
+  starts or its engine is not yet detected. A metrics-less engine says
+  "no engine metrics" and is labelled "openai-compatible" instead of "vllm".
+
 ## [0.8.0] — 2026-11-29
 
 Hub and agent versions now follow SemVer on every shipped change (see

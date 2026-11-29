@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import type { HardwareSnapshot, NodeInfo, SetupInfo } from "@irori/core";
-import { analyticsRangeMs, CURRENCY_SYMBOL, GB10_SYSTEM_ENVELOPE_W, type AnalyticsSeries, type Currency } from "@irori/core";
+import { analyticsRangeMs, CURRENCY_SYMBOL, GB10_SYSTEM_ENVELOPE_W, type AnalyticsSeries, type Currency, type UsageRange } from "@irori/core";
 import { live } from "../live";
 import { tier } from "../tiers";
 import HealthBanner from "./HealthBanner.vue";
@@ -9,16 +9,21 @@ import NodeCard from "./NodeCard.vue";
 import NetworkCard from "./NetworkCard.vue";
 import Tip from "./Tip.vue";
 import LensChartVue from "./LensChart.vue";
-import { fetchAnalytics, fetchLlmHistory, fetchUpdates, setFleetClockCap, type FleetClockCapNode, type LlmHistoryPoint, type UpdatesResponse } from "../api";
+import { fetchAnalytics, fetchLlmHistory, fetchUpdates, fetchUsageOverview, setFleetClockCap, type FleetClockCapNode, type LlmHistoryPoint, type UpdatesResponse } from "../api";
 import { capOptions, CPU_CLOCK_CAP_PRESETS, GPU_CLOCK_CAP_PRESETS } from "../detail-data";
 import { downloadBytesLine, downloadEntryEta, downloadProgressPct, downloadSpeedView, fetchDownloadQueue, fetchModelsPage, formatEta, type DownloadQueueEntry } from "../models";
 import { fetchSetups } from "../serve";
 import { serverCadenceMs } from "../version";
-import { overviewTokenTiles } from "../tokens-data";
+import { capturedTokenTotals, overviewTokenTiles, pickTokenSource, type OverviewTokenTotals } from "../tokens-data";
 import { energyCost, tokenCost } from "../cost-settings";
 import {
   binFleetPower,
+  capturedRangeLabel,
+  capturedUsageRange,
   computeNasData,
+  HERO_CAPTURED_RANGE,
+  heroWithCaptured,
+  type CapturedHero,
   computePower,
   feedLines,
   fleetEnergyKwh,
@@ -128,6 +133,18 @@ interface HeroProcess {
   detected: boolean;
   /** IR-320: the probe read at least one engine metric. */
   engineMetrics: boolean;
+  /** IR-321: decode/TTFT on the card come from captured requests. */
+  captured: boolean;
+}
+
+/** IR-321: captured-request figures per metrics-less hero (by process key),
+ *  refreshed with the cards; a failed fetch keeps the last value. */
+const capturedHeroes = ref<Map<string, CapturedHero>>(new Map());
+
+/** Probe hero + captured stand-in (the probe always wins). */
+function withCaptured(key: string, raw: HeroData): { hero: HeroData; captured: boolean } {
+  const hero = heroWithCaptured(raw, capturedHeroes.value.get(key) ?? null);
+  return { hero, captured: hero !== raw };
 }
 
 const setups = ref<SetupInfo[]>([]);
@@ -164,7 +181,7 @@ const heroProcesses = computed<HeroProcess[]>(() => {
     if (s.status !== "running" && s.status !== "starting") continue;
     covered.add(`${s.headNodeId}:${s.port}`);
     const snap = live.getLlm(s.headNodeId)?.ports?.find((p) => p.port === s.port) ?? null;
-    const hero = snap === null ? { ...EMPTY_HERO, port: s.port, model: s.model } : heroDataForPort(snap);
+    const raw = snap === null ? { ...EMPTY_HERO, port: s.port, model: s.model } : heroDataForPort(snap);
     processes.push({
       key: s.id,
       title: s.name,
@@ -172,10 +189,10 @@ const heroProcesses = computed<HeroProcess[]>(() => {
       nodeId: s.headNodeId,
       nodeName: live.nodes.get(s.headNodeId)?.name ?? "node",
       workers: s.nodes.length,
-      hero,
+      ...withCaptured(s.id, raw),
       setupStatus: s.status,
       detected: snap?.detected === true,
-      engineMetrics: engineReportsMetrics(hero),
+      engineMetrics: engineReportsMetrics(raw),
     });
   }
   // Engines probed on some node but managed by no setup still serve traffic —
@@ -185,7 +202,7 @@ const heroProcesses = computed<HeroProcess[]>(() => {
       const key = `${node.id}:${p.port}`;
       if (covered.has(key) || p.detected !== true) continue;
       covered.add(key);
-      const hero = heroDataForPort(p);
+      const raw = heroDataForPort(p);
       processes.push({
         key: `engine-${key}`,
         title: p.model ?? `port ${p.port}`,
@@ -193,10 +210,10 @@ const heroProcesses = computed<HeroProcess[]>(() => {
         nodeId: node.id,
         nodeName: node.name,
         workers: 0,
-        hero,
+        ...withCaptured(`engine-${key}`, raw),
         setupStatus: null,
         detected: true,
-        engineMetrics: engineReportsMetrics(hero),
+        engineMetrics: engineReportsMetrics(raw),
       });
     }
   }
@@ -268,29 +285,58 @@ const allNodeIds = computed(() => new Set(sortedNodes.value.map((n) => n.id)));
 const tokenSum = computed(() => tokenTotals(rawTokens.value, allNodeIds.value));
 const prevTokens = ref<AnalyticsSeries[]>([]);
 const prevTokenSum = computed(() => tokenTotals(prevTokens.value, allNodeIds.value));
+// No series at all = the ledger is unreachable — the coverage state, never
+// dash-filled or zero-filled labels (owner rule).
+const ledgerTotals = computed<OverviewTokenTotals | null>(() =>
+  rawTokens.value.length === 0
+    ? null
+    : {
+        total: tokenSum.value.input + tokenSum.value.generated,
+        generated: tokenSum.value.generated,
+        prompt: tokenSum.value.input,
+        cached: tokenSum.value.cached,
+      },
+);
+// IR-321: captured requests stand in when the ledger holds no tokens (engines
+// that publish no counters). Usage ranges are coarser than the Overview's.
+/** The last captured fetch, with the usage range it answered for: totals for
+ *  another range are never shown under the current range's label. */
+const capturedTokenFetch = ref<{
+  range: UsageRange;
+  totals: OverviewTokenTotals | null;
+  costMinor: number | null;
+  costCurrency: Currency | null;
+} | null>(null);
+const capturedTokenRange = computed(() => capturedUsageRange(range.value));
+const capturedForRange = computed(() =>
+  capturedTokenFetch.value !== null && capturedTokenFetch.value.range === capturedTokenRange.value ? capturedTokenFetch.value : null,
+);
+const capturedTokens = computed(() => capturedForRange.value?.totals ?? null);
+const capturedTokenCostMinor = computed(() => capturedForRange.value?.costMinor ?? null);
+const capturedTokenCostCurrency = computed(() => capturedForRange.value?.costCurrency ?? null);
+const tokenSource = computed(() => pickTokenSource(ledgerTotals.value, capturedTokens.value));
+const tokenChip = computed(() =>
+  tokenSource.value === "captured"
+    ? `■ captured · proxy requests · last ${capturedRangeLabel(capturedTokenRange.value)}`
+    : `■ recorded · token ledger · last ${rangeLabel.value}`,
+);
 const tokenTiles = computed(() =>
-  overviewTokenTiles(
-    // No series at all = the ledger is unreachable — the coverage state, never
-    // dash-filled or zero-filled labels (owner rule).
-    rawTokens.value.length === 0
-      ? null
-      : {
-          total: tokenSum.value.input + tokenSum.value.generated,
-          generated: tokenSum.value.generated,
-          prompt: tokenSum.value.input,
-          cached: tokenSum.value.cached,
-        },
-    prevTokens.value.length === 0
-      ? null
-      : {
-          total: prevTokenSum.value.input + prevTokenSum.value.generated,
-          generated: prevTokenSum.value.generated,
-          prompt: prevTokenSum.value.input,
-          cached: prevTokenSum.value.cached,
-        },
-    tokenCostMinor.value,
-    tokenCostCurrency.value,
-  ),
+  tokenSource.value === "captured"
+    ? // The usage API has no previous-window offset: captured tiles carry no deltas.
+      overviewTokenTiles(capturedTokens.value, null, capturedTokenCostMinor.value, capturedTokenCostCurrency.value)
+    : overviewTokenTiles(
+        ledgerTotals.value,
+        prevTokens.value.length === 0
+          ? null
+          : {
+              total: prevTokenSum.value.input + prevTokenSum.value.generated,
+              generated: prevTokenSum.value.generated,
+              prompt: prevTokenSum.value.input,
+              cached: prevTokenSum.value.cached,
+            },
+        tokenCostMinor.value,
+        tokenCostCurrency.value,
+      ),
 );
 // IRI-072: server-priced; the web formats only.
 const tokenCostMinor = ref<number | null>(null);
@@ -364,6 +410,53 @@ async function refreshDownloads(): Promise<void> {
   }
 }
 
+/** IR-321: fleet totals from captured requests, fetched only while the ledger
+ *  holds no tokens (otherwise the card shows the ledger). A failed fetch
+ *  keeps the last value. */
+async function refreshCapturedTokens(): Promise<void> {
+  if (ledgerTotals.value !== null && ledgerTotals.value.total > 0) {
+    capturedTokenFetch.value = null;
+    return;
+  }
+  const usageRange = capturedTokenRange.value;
+  try {
+    const res = await fetchUsageOverview(usageRange);
+    capturedTokenFetch.value = {
+      range: usageRange,
+      totals: capturedTokenTotals(res.kpis),
+      // costCurrency null = no pricing configured (IRI-072): the tile says so.
+      costMinor: res.costCurrency === null ? null : res.costMinor,
+      costCurrency: res.costCurrency,
+    };
+  } catch {
+    /* capture store unavailable — keep the last captured totals; they show
+       only while they answer the current range (capturedForRange) */
+  }
+}
+
+/** IR-321: captured decode/TTFT for each detected hero whose engine reports
+ *  no metrics, by head node and probe model over the last hour. */
+let capturedHeroSeq = 0;
+async function refreshCapturedHeroes(): Promise<void> {
+  // The cards timer and the hero watch can overlap: only the newest call
+  // writes, so a slow older call never overwrites a newer result.
+  const seq = ++capturedHeroSeq;
+  const next = new Map(capturedHeroes.value);
+  const wanted = heroProcesses.value.filter((p) => p.detected && !p.engineMetrics && p.hero.model !== null);
+  for (const key of next.keys()) if (!wanted.some((p) => p.key === key)) next.delete(key);
+  await Promise.all(
+    wanted.map(async (p) => {
+      try {
+        const res = await fetchUsageOverview(HERO_CAPTURED_RANGE, { nodeId: p.nodeId, model: p.hero.model ?? undefined });
+        next.set(p.key, { model: p.hero.model, requests: res.kpis.requests, decodeTps: res.kpis.decodeTps, ttftP95Ms: res.kpis.ttftP95Ms });
+      } catch {
+        /* capture store unavailable — this hero keeps its last values */
+      }
+    }),
+  );
+  if (seq === capturedHeroSeq) capturedHeroes.value = next;
+}
+
 async function refreshCards(): Promise<void> {
   try {
     // IR-224 S6: the power card is pinned to the 24 h window — energy, cost,
@@ -389,6 +482,7 @@ async function refreshCards(): Promise<void> {
     // Ledger unavailable — the token stats stay empty.
     prevTokens.value = [];
   }
+  await refreshCapturedTokens();
   try {
     const page = await fetchModelsPage(1, "", "recent");
     nasModelCount.value = page.total;
@@ -447,6 +541,7 @@ onMounted(() => {
   cardsTimer = setInterval(() => {
     void refreshCards();
     void refreshCharts();
+    void refreshCapturedHeroes();
     void refreshUpdates(); // IR-243: the Updates panel is no longer mount-once
   }, 60_000);
 });
@@ -459,6 +554,16 @@ onUnmounted(() => {
 watch(
   () => heroProcesses.value.map((p) => p.key).join("|"),
   () => void refreshCharts(),
+);
+// IR-321: a hero that turns out to have no engine metrics gets its captured
+// figures at once, not on the next 60 s card tick.
+watch(
+  () =>
+    heroProcesses.value
+      .filter((p) => p.detected && !p.engineMetrics)
+      .map((p) => `${p.key}=${p.hero.model ?? ""}`)
+      .join("|"),
+  () => void refreshCapturedHeroes(),
 );
 // The range filter re-fetches every card and chart.
 watch(range, () => {
@@ -575,7 +680,7 @@ const avgLineY = computed(() => {
  *  engines with no setup). An unprobed backend (weights still loading) is
  *  simply omitted — ":8081 · DGX-1". */
 function heroMeta(p: HeroProcess): string {
-  const label = heroBackendLabel(p.hero, p.detected);
+  const label = heroBackendLabel(p.hero.backend, p.detected, p.engineMetrics);
   const backend = label === "" ? "" : `${label} `;
   const workers = p.kind === "cluster" && p.workers > 0 ? ` +${p.workers} worker${p.workers === 1 ? "" : "s"}` : "";
   const unmanaged = p.kind === "engine" ? " · unmanaged" : "";
@@ -594,7 +699,7 @@ function heroChip(p: HeroProcess): HeroStateView | null {
   return heroStateView({ stale: isProbeStale(p), setupStatus: p.setupStatus, detected: p.detected });
 }
 function heroNote(p: HeroProcess): string | null {
-  return heroMetricsNote({ stale: isProbeStale(p), detected: p.detected, engineMetrics: p.engineMetrics });
+  return heroMetricsNote({ stale: isProbeStale(p), detected: p.detected, engineMetrics: p.engineMetrics, captured: p.captured });
 }
 </script>
 
@@ -661,7 +766,7 @@ function heroNote(p: HeroProcess): string | null {
           </div>
           <div :class="heroSplitClass(p.hero)">
             <div :class="heroGridClass(p.hero)">
-              <div class="stat"><span class="stat__label">Decode</span><span class="stat__value">{{ fmtTps(p.hero.decodeTps) }}</span><span v-if="charts.get(p.key)?.peak != null" class="stat__sub">{{ peakSubLabel(charts.get(p.key)!.granularity, charts.get(p.key)!.peak!) }}</span></div>
+              <div class="stat"><span class="stat__label">Decode</span><span class="stat__value">{{ fmtTps(p.hero.decodeTps) }}</span><span v-if="charts.get(p.key)?.peak != null" class="stat__sub">{{ peakSubLabel(charts.get(p.key)!.granularity, charts.get(p.key)!.peak!) }}</span><span v-else-if="p.captured" class="stat__sub">captured · last {{ HERO_CAPTURED_RANGE }}</span></div>
               <div class="stat"><span class="stat__label">Prefill</span><span class="stat__value">{{ fmtTps(p.hero.prefillTps) }}</span><span v-if="p.hero.cacheHitPct !== null" class="stat__sub">cache hit {{ Math.round(p.hero.cacheHitPct) }}%</span></div>
               <div class="stat"><span class="stat__label">Queue</span><span class="stat__value">{{ queueValue(p.hero) }}</span><span class="stat__sub">{{ queueSub(p.hero) }}</span></div>
               <div class="stat"><span class="stat__label">KV cache</span><span class="stat__value">{{ num(p.hero.kvCachePct === null ? null : Math.round(p.hero.kvCachePct)) }}<template v-if="p.hero.kvCachePct !== null">%</template></span><div v-if="p.hero.kvCachePct !== null" class="bar" style="margin-top: 6px;"><div class="bar__fill" :style="{ width: p.hero.kvCachePct + '%' }"></div></div></div>
@@ -763,7 +868,7 @@ function heroNote(p: HeroProcess): string | null {
            all-nodes fleet scope, prev-window deltas and the menu-range
            behaviour are unchanged. -->
       <section class="card section-gap">
-        <div class="card__head"><h3>Token stats</h3><span class="chip">■ recorded · token ledger · last {{ rangeLabel }}</span></div>
+        <div class="card__head"><h3>Token stats</h3><span class="chip">{{ tokenChip }}</span></div>
         <div class="card__body" style="padding-top: 12px;">
           <div class="statgrid statgrid--3">
             <div v-for="t in tokenTiles" :key="t.label" class="stat">

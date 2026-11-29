@@ -150,6 +150,31 @@ function pctDelta(cur: number, prev: number | null | undefined): number | null {
   return ((cur - prev) / prev) * 100;
 }
 
+/** IR-321: token totals from captured requests (the capture proxy), for a
+ *  fleet whose engines publish no token counters. Null without requests. */
+export function capturedTokenTotals(k: {
+  requests: number;
+  promptTokens: number;
+  completionTokens: number;
+  cachedTokens: number;
+}): OverviewTokenTotals | null {
+  if (k.requests === 0) return null;
+  return {
+    total: k.promptTokens + k.completionTokens,
+    generated: k.completionTokens,
+    prompt: k.promptTokens,
+    cached: k.cachedTokens,
+  };
+}
+
+/** IR-321: which source the Token stats card shows. The ledger whenever it
+ *  holds tokens: engines with counters are often also behind the capture
+ *  proxy, so adding captured totals would count their tokens twice. */
+export function pickTokenSource(ledger: OverviewTokenTotals | null, captured: OverviewTokenTotals | null): "ledger" | "captured" {
+  const ledgerHasTokens = ledger !== null && ledger.total > 0;
+  return !ledgerHasTokens && captured !== null ? "captured" : "ledger";
+}
+
 function hitPctOf(t: OverviewTokenTotals | null): number | null {
   // IR-220: cache reads can be logged without a prompt row (capture gaps) —
   // clamp cached to prompt so the ratio and its delta stay ≤ 100%.
