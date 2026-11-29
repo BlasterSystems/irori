@@ -24,7 +24,7 @@ import { CaptureProxy } from "@irori/proxy";
 import { emitUsageSpan, initOtel, shutdownOtel } from "./otel.js";
 import { DEFAULT_LLM_CADENCE_MS, loadConfig } from "./config.js";
 import { benchApiKey, LlmProbeSet, mergeProbeTargets } from "./llm-probe-set.js";
-import { adoptTarget, ListenerResolver, withProvenance } from "./provenance.js";
+import { adoptTarget, ListenerResolver, processStartTime, realProcFs, withProvenance } from "./provenance.js";
 import { AgentTransport, type LlmRuntimeConfig } from "./transport.js";
 import { selfBundleSha256Sync } from "./bundle.js";
 import { AGENT_VERSION } from "./version.js";
@@ -55,6 +55,9 @@ async function run(): Promise<void> {
   const probes = new LlmProbeSet();
   // IRI-189: who listens on each probed port (procfs, cached per socket inode).
   const listeners = new ListenerResolver();
+  // IRI-191: this agent's own start (boot ticks) — engines older than it may
+  // have been launched by the agent it replaced (rollout adoption).
+  const agentStartTicks = processStartTime(realProcFs, process.pid);
 
   /** Server assignment, extended by IRORI_LLM_TARGETS (env host wins per port). */
   function mergeLlmConfig(server: LlmRuntimeConfig): LlmRuntimeConfig {
@@ -399,7 +402,7 @@ async function run(): Promise<void> {
       (async () => {
         const raw = await Promise.all(probes.all().map((probe) => probe.probe(detectOnly)));
         listeners.refresh();
-        return raw.map((snap) => withProvenance(snap, listeners, driver, process.pid));
+        return raw.map((snap) => withProvenance(snap, listeners, driver, process.pid, agentStartTicks));
       })(),
     onLlmConfig: mergeLlmConfig,
     onJobRequest: (jobId, kind, params) => {

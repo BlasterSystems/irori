@@ -46,7 +46,7 @@ It misses daemonized and Docker engines (IR-151). Rejected.
 
 1. **Listener identity.** For each probed loopback port the agent finds the LISTEN socket inode in `/proc/net/tcp{,6}`. A socket bound to loopback or the wildcard (what the probe reaches) wins over another bind address. When that inode changes, it resolves the owning pid, the pid's start time, and its cgroup (scope unit, Docker container id). The result goes on the snapshot as `listener`. An inode whose owner cannot be found is retried only every 30 s.
 2. **Origin.** The agent reports `origin` and `originSetupId`:
-   - `irori` when the listener is in a setup's scope unit, is the agent's own capture proxy for a setup, is the exact process (pid and start time) recorded for the setup, or runs in the same Docker container as that recorded process. A record is made when the setup's port first answers, and only for a process that **started** during that start: after it began and, for a daemonizing script, no later than 10 s after the script exited. The time the engine takes to load does not matter;
+   - `irori` when the listener is in a setup's scope unit, is the agent's own capture proxy for a setup, is the exact process (pid and start time) recorded for the setup, or runs in the same Docker container as that recorded process. A record is made when the setup's port first answers, and only for an engine that **started** during that start: after it began and, for a daemonizing script, no later than 10 s after the script exited. For a containerised listener, the engine's start is the container's first process, so an entrypoint that prepares weights for minutes before the server binds still counts. Times are compared in boot clock ticks (the start is stamped from `/proc/uptime`, the process from `/proc/<pid>/stat`), so wall-clock steps cannot skew them. The time the engine takes to load does not matter. Engines behind Irori's capture proxy record the engine on the loopback engine port;
    - `external` otherwise;
    - `unknown` when the listener cannot be resolved, and from older agents.
 
@@ -59,7 +59,7 @@ It misses daemonized and Docker engines (IR-151). Rejected.
    - from then on the engine reads `irori` for that setup, and Stop runs the setup's stop script. The confirmation says so.
 
    Start refuses a port held by an external engine and points at Adopt. Adopt needs the agent's `provenance` hello capability and is refused for usage-capture setups, whose proxy must bind before the engine. One agent request per setup at a time: Start and Adopt refuse while either waits for an ack. A probe pass received before the adoption cannot undo it.
-6. **Rollout.** Engines launched by an older agent outside a scope (daemonized, Docker) read `external` once their node runs the new agent. A row that is running and healthy on its own model when that happens is adopted automatically, once, and logged. A hand restart cannot qualify, because the old engine stops answering first and the row is no longer healthy.
+6. **Rollout.** Engines launched by an older agent outside a scope (daemonized, Docker) read `external` once their node runs the new agent. The agent marks a listener `predatesAgent` when the engine started before the running agent did. A row that is running and healthy on its own model, on such an engine, is adopted automatically, and logged. This happens at most once per row and engine: a failed attempt is not retried, and the row then follows the normal rules. An engine started after the upgrade, such as a hand restart however fast, is never adopted automatically.
 
 ## Consequences
 
@@ -75,7 +75,7 @@ It misses daemonized and Docker engines (IR-151). Rejected.
 - The cmdline path does not see engines published with Docker `-p` (the listener is `docker-proxy`). Their model still needs the API or a token.
 - When a model is read from the command line, the token loan does not trigger, and an external engine is never lent a token. A 401 engine's metrics then stay unread until it is adopted and its setup's own token goes out.
 - Adopting sends the setup's bearer token to the adopted process (its model id is self-reported). The Adopt confirmation says so.
-- An Irori engine whose recipe restarts it outside the scope (for example a supervisor or a systemd `Restart=` unit, not a Docker restart) reads `external` after the restart and needs Adopt.
+- An Irori engine whose recipe restarts it outside the scope (a supervisor, a systemd `Restart=` unit, or a Docker `-p` recipe, whose listener is the recreated `docker-proxy`) reads `external` after the restart and needs Adopt. A host-network container restarted in place stays Irori's, including a `docker restart` by hand; that is a restart of Irori's engine, not a new one.
 
 ### Risks and mitigations
 

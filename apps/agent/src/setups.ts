@@ -5,7 +5,7 @@ import { accessSync, appendFileSync, constants, mkdirSync, readFileSync, readdir
 import { join } from "node:path";
 import { homedir } from "node:os";
 import type { BodyRetention, EngineListener, LogSource } from "@irori/core";
-import { processStartTime, realProcFs, type ProcFs, type ProvenanceRecord } from "./provenance.js";
+import { bootTicksNow, processStartTime, realProcFs, type ProcFs, type ProvenanceRecord } from "./provenance.js";
 import { asCacheUser, CommandBuildError, type CacheUserCtx } from "./modelctl.js";
 import { runuserWrap } from "./cache-user.js";
 
@@ -185,9 +185,11 @@ interface DriverRecord {
    *  how a daemonized or Docker engine (outside the scope) is still known to
    *  be Irori's. Persisted so it survives agent restarts. */
   listener?: EngineListener | null;
-  /** IRI-189: when a daemonizing start script exited 0 — the engine process
-   *  it launched started before then. */
-  scriptExitedAt?: number | null;
+  /** IRI-189: the start in boot clock ticks (immune to wall-clock steps). */
+  startedTicks?: number | null;
+  /** IRI-189: when a daemonizing start script exited 0, in boot ticks — the
+   *  engine (or container) it launched started before then. */
+  scriptExitedTicks?: number | null;
 }
 
 interface RingEntry {
@@ -675,6 +677,8 @@ export class SetupDriver {
       nextSeq: 0,
       servePort,
       listener: null,
+      startedTicks: bootTicksNow(this.deps.procFs ?? realProcFs),
+      scriptExitedTicks: null,
     };
     this.records.set(setupId, record);
     this.children.set(setupId, child);
@@ -735,7 +739,7 @@ export class SetupDriver {
       });
       this.children.delete(setupId);
       if (code === 0) {
-        record.scriptExitedAt = Date.now();
+        record.scriptExitedTicks = bootTicksNow(this.deps.procFs ?? realProcFs);
         // Daemonizing pattern (docker start …, setsid …): the engine outlives
         // the script. Retain the record so stop() can reach the engine and
         // the start guard refuses a double start — polls still report driver
@@ -1204,7 +1208,8 @@ export class SetupDriver {
       enginePort: r.enginePort,
       scopeUnit: r.scopeUnit,
       startedAt: r.startedAt,
-      scriptExitedAt: r.scriptExitedAt ?? null,
+      startedTicks: r.startedTicks ?? null,
+      scriptExitedTicks: r.scriptExitedTicks ?? null,
       listener: r.listener ?? null,
     }));
   }

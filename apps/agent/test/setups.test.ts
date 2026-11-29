@@ -414,7 +414,7 @@ describe("SetupDriver", () => {
     const stopped = join(dir, "stopped");
     const stop = script(dir, "stop.sh", `touch "${stopped}"`);
     const start = script(dir, "start.sh", `exit 0`);
-    const listener = { pid: 999_999, startTime: 1, inode: 5, scope: null, container: null };
+    const listener = { pid: 999_999, startTime: 1, inode: 5, scope: null, container: null, predatesAgent: false };
     // A missing stop script refuses.
     expect(driver.adopt(ID, RUN, start, "/nonexistent/stop.sh", {}, { start: [], stop: [] }, 8081, listener).ok).toBe(false);
     expect(driver.adopt(ID, RUN, start, stop, {}, { start: [], stop: [] }, 8081, listener)).toEqual({ ok: true, error: null });
@@ -431,7 +431,7 @@ describe("SetupDriver", () => {
     const stopped = join(dir, "stopped");
     const stop = script(dir, "stop.sh", `touch "${stopped}"`);
     const start = script(dir, "start.sh", `exit 0`);
-    const listener = { pid: 999_998, startTime: 4242, inode: 5, scope: null, container: null };
+    const listener = { pid: 999_998, startTime: 4242, inode: 5, scope: null, container: null, predatesAgent: false };
     const statFor = (startTime: number) => `999998 (vllm) S ${Array.from({ length: 18 }, () => "0").join(" ")} ${startTime} 0 0`;
     const procFiles = new Map<string, string>([["/proc/999998/stat", statFor(4242)]]);
     const procFs = { readFile: (p: string) => procFiles.get(p) ?? null, readdir: () => [], readlink: () => null };
@@ -489,7 +489,7 @@ describe("SetupDriver", () => {
     const first = mk();
     expect((await first.start(ID, RUN, service, service, {}, null, null, { start: ["start"], stop: ["stop"] }, 8081)).ok).toBe(true);
     expect(first.provenanceRecords()).toEqual([expect.objectContaining({ setupId: ID, servePort: 8081, listener: null })]);
-    const listener = { pid: 4242, startTime: 7, inode: 99, scope: null, container: "abc123def456" };
+    const listener = { pid: 4242, startTime: 7, inode: 99, scope: null, container: "abc123def456", predatesAgent: false };
     first.recordListener(ID, listener);
     // A recordListener for a setup with no record is a no-op.
     first.recordListener(UUID3, listener);

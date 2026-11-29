@@ -243,6 +243,34 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
     return true;
   };
 
+  /**
+   * Review N4: claim the one agent-request slot of a setup SYNCHRONOUSLY,
+   * before any await — two concurrent requests cannot both pass a check and
+   * overwrite each other's slot (acks carry no kind). null = taken. The
+   * timeout runs from the claim. `release` frees the slot if still ours.
+   */
+  const claimAck = (
+    setupId: string,
+    timeoutMs: number,
+    timeoutError: string,
+  ): { promise: Promise<{ ok: boolean; error: string | null }>; release: () => void } | null => {
+    if (pending.has(setupId)) return null;
+    const { promise, resolve } = Promise.withResolvers<{ ok: boolean; error: string | null }>();
+    const timer = setTimeout(() => {
+      if (pending.get(setupId)?.timer === timer) pending.delete(setupId);
+      resolve({ ok: false, error: timeoutError });
+    }, timeoutMs);
+    pending.set(setupId, { resolve, timer });
+    return {
+      promise,
+      release: () => {
+        clearTimeout(timer);
+        if (pending.get(setupId)?.timer === timer) pending.delete(setupId);
+      },
+    };
+  };
+  const BUSY_MESSAGE = "another start, stop or adoption of this setup is waiting for the agent";
+
   // Pending create-time script validations. The expected sender is recorded
   // so a rogue agent cannot resolve another node's validation.
   const pendingValidate = new Map<
@@ -506,7 +534,7 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
     /** IRI-189: agent-asserted provenance (`unknown` from older agents). */
     origin: "irori" | "external" | "unknown";
     originSetupId: string | null;
-    listener: { pid: number; startTime: number } | null;
+    listener: { pid: number; startTime: number; predatesAgent: boolean } | null;
   };
   const latestPortSnap = (nodeId: string, port: number): PortSnap | null => {
     const entry = deps.rings.latestLlm(nodeId);
@@ -518,7 +546,9 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
       receivedMs: entry.serverTimeMs,
       origin: snap.origin ?? "unknown",
       originSetupId: snap.originSetupId ?? null,
-      listener: snap.listener ? { pid: snap.listener.pid, startTime: snap.listener.startTime } : null,
+      listener: snap.listener
+        ? { pid: snap.listener.pid, startTime: snap.listener.startTime, predatesAgent: snap.listener.predatesAgent === true }
+        : null,
     };
   };
 
@@ -761,6 +791,9 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
   const adoptedAtMs = new Map<string, number>();
   /** Rows with an automatic adoption in flight (review F2). */
   const autoAdopting = new Set<string>();
+  /** Review N1: the engine (pid:startTime) each row already tried to adopt
+   *  automatically — never retried, whether it succeeded or failed. */
+  const autoAdoptTried = new Map<string, string>();
 
   /**
    * IRI-191: take over the engine started outside Irori on the row's port —
@@ -770,7 +803,20 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
    */
   const adoptEngine = async (row: typeof setups.$inferSelect, opts: { auto: boolean }): Promise<void> => {
     if (!deps.online().has(row.headNodeId)) throw new SetupOfflineError("head node agent is offline");
-    if (pending.has(row.id)) throw new SetupBusyError("a start or adoption is already waiting for the agent");
+    const claim = claimAck(row.id, ACK_TIMEOUT_MS, "head agent did not acknowledge the adoption");
+    if (claim === null) throw new SetupBusyError(BUSY_MESSAGE);
+    try {
+      await adoptClaimed(row, opts, claim.promise);
+    } finally {
+      claim.release();
+    }
+  };
+
+  const adoptClaimed = async (
+    row: typeof setups.$inferSelect,
+    opts: { auto: boolean },
+    ackPromise: Promise<{ ok: boolean; error: string | null }>,
+  ): Promise<void> => {
     const head = await deps.getNode(row.headNodeId);
     const where = head?.name ?? "the head node";
     if (deps.supportsProvenance?.(row.headNodeId) !== true) {
@@ -810,12 +856,6 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
 
     const runId = randomUUID();
     await deps.db.insert(setupRuns).values({ id: runId, setupId: row.id, status: "running", pid: snap.listener.pid });
-    const { promise, resolve } = Promise.withResolvers<{ ok: boolean; error: string | null }>();
-    const timer = setTimeout(() => {
-      if (pending.get(row.id)?.timer === timer) pending.delete(row.id);
-      resolve({ ok: false, error: "head agent did not acknowledge the adoption" });
-    }, ACK_TIMEOUT_MS);
-    pending.set(row.id, { resolve, timer });
     const sent = deps.sendToNode(row.headNodeId, {
       type: "setup-adopt",
       setupId: row.id,
@@ -829,12 +869,10 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
       expect: snap.listener,
     });
     if (!sent) {
-      clearTimeout(timer);
-      if (pending.get(row.id)?.timer === timer) pending.delete(row.id);
       await deps.db.update(setupRuns).set({ status: "failed", endedAt: new Date() }).where(eq(setupRuns.id, runId));
       throw new SetupOfflineError("head agent is not connected");
     }
-    const ack = await promise;
+    const ack = await ackPromise;
     if (!ack.ok) {
       await deps.db.update(setupRuns).set({ status: "failed", endedAt: new Date() }).where(eq(setupRuns.id, runId));
       throw new SetupStartError(ack.error ?? "adoption refused");
@@ -848,6 +886,132 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
     announce(row.id, "running", "healthy", null);
   };
 
+  /** start() after the agent-request slot is claimed (review N4). */
+  const startClaimed = async (
+    row: typeof setups.$inferSelect,
+    ackPromise: Promise<{ ok: boolean; error: string | null }>,
+  ): Promise<SetupInfo> => {
+    // IR-155 / IRI-186: several setups may describe one head port, but only
+    // one may serve it. A second start would fight the live engine for the
+    // port (and the capture proxy for its port). Refuse instead.
+    const rival = await liveRivalOnPort(row.headNodeId, row.port, row.id);
+    if (rival !== null) {
+      const head = await deps.getNode(row.headNodeId);
+      throw new SetupStartError(
+        `port ${row.port} on ${head?.name ?? "the head node"} is in use by setup "${rival.name}" — stop it before starting this one, or pick another port`,
+      );
+    }
+    // IRI-186/187: an engine no live setup accounts for already answers the
+    // port. When it serves this setup's model, adopt it instead of launching
+    // a second process that could only fail to bind; otherwise refuse. A
+    // stop that just settled on this port may still show in the probe's
+    // last pass, so that window launches as before.
+    const snapNow = latestPortSnap(row.headNodeId, row.port);
+    const snapFresh = snapNow !== null && Date.now() - snapNow.receivedMs < SNAP_FRESH_MS;
+    // An `external` verdict names a different process than any Irori engine,
+    // so a just-settled stop cannot make it stale: checked even in the grace.
+    if (snapFresh && snapNow.detected && (snapNow.origin === "external" || !(await portStopSettling(row.headNodeId, row.port)))) {
+      const owner = await portOwner(row.headNodeId, row.port, snapNow.model, null, snapNow);
+      if (owner?.id === row.id && modelIdMatches(snapNow.model, row.model)) {
+        await updateRow(row.id, { status: "running", health: "healthy", lastError: null, lastStartedAt: new Date() });
+        announce(row.id, "running", "healthy", null);
+        const [adopted] = await deps.db.select().from(setups).where(eq(setups.id, row.id)).limit(1);
+        return toInfoWithRun(adopted!);
+      }
+      const head = await deps.getNode(row.headNodeId);
+      const what = modelKnown(snapNow.model) ? snapNow.model : "another engine";
+      if (snapNow.origin === "external") {
+        throw new SetupStartError(
+          `port ${row.port} on ${head?.name ?? "the head node"} is held by ${what}, started outside Irori — ${
+            modelIdMatches(snapNow.model, row.model) ? "adopt it from this setup, or stop it first" : "stop it first, or pick another port"
+          }`,
+        );
+      }
+      throw new SetupStartError(
+        `port ${row.port} on ${head?.name ?? "the head node"} is already answering ${what} — stop that engine first, or pick another port`,
+      );
+    }
+
+    // IRI-184: an agent that predates script arguments would drop them and
+    // run the bare script (`service.sh` with no subcommand). Refuse instead.
+    // Reads tolerate a malformed stored list; a start must not, because
+    // dropping the list is the same silent bare-script run.
+    const storedStart = scriptArgsSchema.safeParse(row.scriptStartArgs);
+    const storedStop = scriptArgsSchema.safeParse(row.scriptStopArgs);
+    if (!storedStart.success || !storedStop.success) {
+      throw new SetupStartError("the stored start/stop command arguments are not valid — edit the setup and save it again");
+    }
+    const startArgs = storedStart.data;
+    const stopArgs = storedStop.data;
+    if ((startArgs.length > 0 || stopArgs.length > 0) && deps.supportsScriptArgs?.(row.headNodeId) !== true) {
+      const head = await deps.getNode(row.headNodeId);
+      throw new SetupStartError(
+        `the agent on ${head?.name ?? "the head node"} predates start/stop command arguments — update the agent, then start`,
+      );
+    }
+
+    const envCfg = envExportsSchema.parse(row.env);
+    // Refuse fast: a MODEL_PATH start resolves on the head's local store via
+    // `modelctl path --local`; when the model was never staged there the
+    // agent refuses after we already recorded a run row. Check here instead
+    // — staging stays the explicit "Stage transfers" action.
+    if (envCfg.modelPath) {
+      const staged = new Set(await deps.jobs.presentNodesFor(row.model));
+      if (!staged.has(row.headNodeId)) {
+        const head = await deps.getNode(row.headNodeId);
+        throw new SetupStartError(
+          `${shortName(row.model)} is not staged on ${head?.name ?? "the head node"} — stage transfers first, then start`,
+        );
+      }
+    }
+    const env: Record<string, string> = {};
+    if (envCfg.modelName) env.MODEL_NAME = row.model;
+    // ADR-0008 §7: captured setups get the agent-chosen loopback engine
+    // port injected agent-side ($PORT contract) — the server cannot know a
+    // node-local free port, so it omits PORT here.
+    if (envCfg.port && row.captureProxy !== true) env.PORT = String(row.port);
+    if (envCfg.extraArgs.length > 0) env.EXTRA_ARGS = envCfg.extraArgs;
+
+    await ensurePortAssigned(row.headNodeId, row.port);
+
+    const runId = randomUUID();
+    await deps.db.insert(setupRuns).values({ id: runId, setupId: row.id, status: "running" });
+    const sent = deps.sendToNode(row.headNodeId, {
+      type: "setup-start",
+      setupId: row.id,
+      runId,
+      scriptStart: row.scriptStart,
+      scriptStop: row.scriptStop,
+      scriptStartArgs: startArgs,
+      scriptStopArgs: stopArgs,
+      env,
+      // IRI-189: lets the agent tie the listener that comes up to this start.
+      servePort: row.port,
+      modelPathName: envCfg.modelPath ? row.model : null,
+      capture:
+        row.captureProxy === true
+          ? { proxyPort: row.port, retention: row.bodyRetention === true ? await readBodyRetention(deps.db) : null }
+          : null,
+    });
+    if (!sent) {
+      await deps.db.update(setupRuns).set({ status: "failed", endedAt: new Date() }).where(eq(setupRuns.id, runId));
+      await updateRow(row.id, { status: "failed", lastError: "head agent is not connected" });
+      throw new SetupOfflineError("head agent is not connected");
+    }
+
+    const ack = await ackPromise;
+
+    if (!ack.ok) {
+      await deps.db.update(setupRuns).set({ status: "failed", endedAt: new Date() }).where(eq(setupRuns.id, runId));
+      await updateRow(row.id, { status: "failed", lastError: ack.error ?? "start refused" });
+      throw new SetupStartError(ack.error ?? "start refused");
+    }
+    await updateRow(row.id, { status: "starting", health: "starting", lastError: null, lastStartedAt: new Date() });
+    announce(row.id, "starting", "starting", null);
+    const [updated] = await deps.db.select().from(setups).where(eq(setups.id, row.id)).limit(1);
+    return toInfoWithRun(updated!);
+  };
+
   /** True while the latest probe pass predates this row's adoption. */
   const predatesAdoption = (rowId: string, snap: { receivedMs: number } | null): boolean =>
     snap !== null && snap.receivedMs <= (adoptedAtMs.get(rowId) ?? Number.NEGATIVE_INFINITY);
@@ -855,14 +1019,19 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
   const evaluateHealth = async (row: typeof setups.$inferSelect): Promise<void> => {
     const snap = latestPortSnap(row.headNodeId, row.port);
     if (predatesAdoption(row.id, snap)) return;
-    // Review F2: a row already serving its model, healthy, when its agent
-    // starts reporting provenance (the IRI-189 rollout: engines launched by
-    // an older agent read `external`) is adopted once, not demoted. A hand
-    // restart cannot qualify: the engine goes away first, so the row is no
-    // longer healthy when the new one answers.
+    // Review F2/N1/N2: rollout of IRI-189. An engine launched by an older agent
+    // outside a scope reads `external` once the node runs a provenance agent.
+    // A row that is healthy on it is adopted — only when the agent says the
+    // engine predates the running agent (a hand restart after the upgrade
+    // never does), and at most once per row and engine. A failed attempt
+    // falls through to the normal rules next time.
+    const engineKey = snap?.listener ? `${snap.listener.pid}:${snap.listener.startTime}` : null;
     if (
       snap?.detected === true &&
       snap.origin === "external" &&
+      snap.listener?.predatesAgent === true &&
+      engineKey !== null &&
+      autoAdoptTried.get(row.id) !== engineKey &&
       row.status === "running" &&
       row.health === "healthy" &&
       modelIdMatches(snap.model, row.model) &&
@@ -870,6 +1039,7 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
       row.captureProxy !== true &&
       !autoAdopting.has(row.id)
     ) {
+      autoAdoptTried.set(row.id, engineKey);
       autoAdopting.add(row.id);
       void adoptEngine(row, { auto: true })
         .catch((err: unknown) =>
@@ -1034,133 +1204,14 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
         throw new SetupBusyError(`setup is ${row.status}`);
       }
       if (!deps.online().has(row.headNodeId)) throw new SetupOfflineError("head node agent is offline");
-      // Review F7: one agent request per setup at a time — acks carry no kind.
-      if (pending.has(row.id)) throw new SetupBusyError("a start or adoption is already waiting for the agent");
-      // IR-155 / IRI-186: several setups may describe one head port, but only
-      // one may serve it. A second start would fight the live engine for the
-      // port (and the capture proxy for its port). Refuse instead.
-      const rival = await liveRivalOnPort(row.headNodeId, row.port, row.id);
-      if (rival !== null) {
-        const head = await deps.getNode(row.headNodeId);
-        throw new SetupStartError(
-          `port ${row.port} on ${head?.name ?? "the head node"} is in use by setup "${rival.name}" — stop it before starting this one, or pick another port`,
-        );
+      // Review F7/N4: one agent request per setup at a time — acks carry no kind.
+      const claim = claimAck(row.id, ACK_TIMEOUT_MS, "head agent did not acknowledge the start");
+      if (claim === null) throw new SetupBusyError(BUSY_MESSAGE);
+      try {
+        return await startClaimed(row, claim.promise);
+      } finally {
+        claim.release();
       }
-      // IRI-186/187: an engine no live setup accounts for already answers the
-      // port. When it serves this setup's model, adopt it instead of launching
-      // a second process that could only fail to bind; otherwise refuse. A
-      // stop that just settled on this port may still show in the probe's
-      // last pass, so that window launches as before.
-      const snapNow = latestPortSnap(row.headNodeId, row.port);
-      const snapFresh = snapNow !== null && Date.now() - snapNow.receivedMs < SNAP_FRESH_MS;
-      // An `external` verdict names a different process than any Irori engine,
-      // so a just-settled stop cannot make it stale: checked even in the grace.
-      if (snapFresh && snapNow.detected && (snapNow.origin === "external" || !(await portStopSettling(row.headNodeId, row.port)))) {
-        const owner = await portOwner(row.headNodeId, row.port, snapNow.model, null, snapNow);
-        if (owner?.id === row.id && modelIdMatches(snapNow.model, row.model)) {
-          await updateRow(row.id, { status: "running", health: "healthy", lastError: null, lastStartedAt: new Date() });
-          announce(row.id, "running", "healthy", null);
-          const [adopted] = await deps.db.select().from(setups).where(eq(setups.id, row.id)).limit(1);
-          return toInfoWithRun(adopted!);
-        }
-        const head = await deps.getNode(row.headNodeId);
-        const what = modelKnown(snapNow.model) ? snapNow.model : "another engine";
-        if (snapNow.origin === "external") {
-          throw new SetupStartError(
-            `port ${row.port} on ${head?.name ?? "the head node"} is held by ${what}, started outside Irori — ${
-              modelIdMatches(snapNow.model, row.model) ? "adopt it from this setup, or stop it first" : "stop it first, or pick another port"
-            }`,
-          );
-        }
-        throw new SetupStartError(
-          `port ${row.port} on ${head?.name ?? "the head node"} is already answering ${what} — stop that engine first, or pick another port`,
-        );
-      }
-
-      // IRI-184: an agent that predates script arguments would drop them and
-      // run the bare script (`service.sh` with no subcommand). Refuse instead.
-      // Reads tolerate a malformed stored list; a start must not, because
-      // dropping the list is the same silent bare-script run.
-      const storedStart = scriptArgsSchema.safeParse(row.scriptStartArgs);
-      const storedStop = scriptArgsSchema.safeParse(row.scriptStopArgs);
-      if (!storedStart.success || !storedStop.success) {
-        throw new SetupStartError("the stored start/stop command arguments are not valid — edit the setup and save it again");
-      }
-      const startArgs = storedStart.data;
-      const stopArgs = storedStop.data;
-      if ((startArgs.length > 0 || stopArgs.length > 0) && deps.supportsScriptArgs?.(row.headNodeId) !== true) {
-        const head = await deps.getNode(row.headNodeId);
-        throw new SetupStartError(
-          `the agent on ${head?.name ?? "the head node"} predates start/stop command arguments — update the agent, then start`,
-        );
-      }
-
-      const envCfg = envExportsSchema.parse(row.env);
-      // Refuse fast: a MODEL_PATH start resolves on the head's local store via
-      // `modelctl path --local`; when the model was never staged there the
-      // agent refuses after we already recorded a run row. Check here instead
-      // — staging stays the explicit "Stage transfers" action.
-      if (envCfg.modelPath) {
-        const staged = new Set(await deps.jobs.presentNodesFor(row.model));
-        if (!staged.has(row.headNodeId)) {
-          const head = await deps.getNode(row.headNodeId);
-          throw new SetupStartError(
-            `${shortName(row.model)} is not staged on ${head?.name ?? "the head node"} — stage transfers first, then start`,
-          );
-        }
-      }
-      const env: Record<string, string> = {};
-      if (envCfg.modelName) env.MODEL_NAME = row.model;
-      // ADR-0008 §7: captured setups get the agent-chosen loopback engine
-      // port injected agent-side ($PORT contract) — the server cannot know a
-      // node-local free port, so it omits PORT here.
-      if (envCfg.port && row.captureProxy !== true) env.PORT = String(row.port);
-      if (envCfg.extraArgs.length > 0) env.EXTRA_ARGS = envCfg.extraArgs;
-
-      await ensurePortAssigned(row.headNodeId, row.port);
-
-      const runId = randomUUID();
-      await deps.db.insert(setupRuns).values({ id: runId, setupId: row.id, status: "running" });
-      const sent = deps.sendToNode(row.headNodeId, {
-        type: "setup-start",
-        setupId: row.id,
-        runId,
-        scriptStart: row.scriptStart,
-        scriptStop: row.scriptStop,
-        scriptStartArgs: startArgs,
-        scriptStopArgs: stopArgs,
-        env,
-        // IRI-189: lets the agent tie the listener that comes up to this start.
-        servePort: row.port,
-        modelPathName: envCfg.modelPath ? row.model : null,
-        capture:
-          row.captureProxy === true
-            ? { proxyPort: row.port, retention: row.bodyRetention === true ? await readBodyRetention(deps.db) : null }
-            : null,
-      });
-      if (!sent) {
-        await deps.db.update(setupRuns).set({ status: "failed", endedAt: new Date() }).where(eq(setupRuns.id, runId));
-        await updateRow(row.id, { status: "failed", lastError: "head agent is not connected" });
-        throw new SetupOfflineError("head agent is not connected");
-      }
-
-      const { promise, resolve } = Promise.withResolvers<{ ok: boolean; error: string | null }>();
-      const timer = setTimeout(() => {
-        if (pending.get(row.id)?.timer === timer) pending.delete(row.id);
-        resolve({ ok: false, error: "head agent did not acknowledge the start" });
-      }, ACK_TIMEOUT_MS);
-      pending.set(row.id, { resolve, timer });
-      const ack = await promise;
-
-      if (!ack.ok) {
-        await deps.db.update(setupRuns).set({ status: "failed", endedAt: new Date() }).where(eq(setupRuns.id, runId));
-        await updateRow(row.id, { status: "failed", lastError: ack.error ?? "start refused" });
-        throw new SetupStartError(ack.error ?? "start refused");
-      }
-      await updateRow(row.id, { status: "starting", health: "starting", lastError: null, lastStartedAt: new Date() });
-      announce(row.id, "starting", "starting", null);
-      const [updated] = await deps.db.select().from(setups).where(eq(setups.id, id)).limit(1);
-      return toInfoWithRun(updated!);
     },
 
     async adopt(id) {
@@ -1195,7 +1246,7 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
       // overwrite each other's ack slot: the loser would hang for the full
       // timeout and then persist a bogus "did not acknowledge" lastError on a
       // row whose stop succeeded.
-      if (pending.has(row.id)) throw new SetupBusyError("a stop is already in progress");
+      if (pending.has(row.id)) throw new SetupBusyError(BUSY_MESSAGE);
 
       // 20 s: the agent's fallback deadline for the recorded group; the stop
       // script itself gets +30 s on top (see SetupDriver.stop). The pending
@@ -1310,7 +1361,9 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
           // start's own exit (exitCode set) may promote via the probe.
           if (msg.exitCode !== null) {
             const snap = latestPortSnap(row.headNodeId, row.port);
-            if (snap !== null && snap.detected && modelIdMatches(snap.model, row.model)) {
+            // Review N2: an engine the agent says was started outside Irori is
+            // not this start's, whatever model it serves.
+            if (snap !== null && snap.detected && snap.origin !== "external" && modelIdMatches(snap.model, row.model)) {
               status = "running";
               health = "healthy";
             } else {

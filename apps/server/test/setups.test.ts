@@ -1108,7 +1108,9 @@ d("setups service", () => {
         await ctx.service.tick();
         expect((await ctx.service.get(rolled.id))!.health).toBe("healthy");
         const before = ctx.sent.length;
-        rings.pushLlm(ids.head, { serverTimeMs: Date.now(), ports: [makeLlmPort({ port: 9194, host: "127.0.0.1", detected: true, model: "roll-model", origin: "external", listener })] });
+        // The engine predates the running agent (launched by the older one).
+        const legacy = { ...listener, predatesAgent: true };
+        rings.pushLlm(ids.head, { serverTimeMs: Date.now(), ports: [makeLlmPort({ port: 9194, host: "127.0.0.1", detected: true, model: "roll-model", origin: "external", listener: legacy })] });
         await ctx.service.tick();
         await waitFor(() => ctx.sent.slice(before).some((s) => s.msg.type === "setup-adopt" && s.msg.setupId === rolled.id));
         // F7: while that adoption waits for the agent, no second request.
@@ -1151,6 +1153,74 @@ d("setups service", () => {
       }
     });
 
+    it("rollout adoption: never a post-upgrade engine, never retried after a failure; exits respect provenance (review N1/N2)", async () => {
+      ctx.provenance.add(ids.head);
+      try {
+        const row = await ctx.service.create({ ...base, headNodeId: ids.head, name: "no-silent", model: "Silent-Model", port: 9199 });
+        await startAndAck(row.id);
+        rings.pushLlm(ids.head, { serverTimeMs: Date.now(), ports: [makeLlmPort({ port: 9199, host: "127.0.0.1", detected: true, model: "silent-model" })] });
+        await ctx.service.tick();
+        expect((await ctx.service.get(row.id))!.health).toBe("healthy");
+        // N2: a fast hand restart after the upgrade (younger than the agent).
+        let before = ctx.sent.length;
+        rings.pushLlm(ids.head, { serverTimeMs: Date.now(), ports: [makeLlmPort({ port: 9199, host: "127.0.0.1", detected: true, model: "silent-model", origin: "external", listener })] });
+        await ctx.service.tick();
+        expect(ctx.sent.slice(before).some((s) => s.msg.type === "setup-adopt")).toBe(false);
+        expect((await ctx.service.get(row.id))!.health).toBe("foreign");
+
+        // N1: an older engine whose automatic adoption the agent refuses is
+        // tried once, then the row follows the normal rules.
+        await h.db.update(setups).set({ health: "healthy", lastError: null }).where(eq(setups.id, row.id));
+        const legacy = { ...listener, pid: 5151, predatesAgent: true };
+        rings.pushLlm(ids.head, { serverTimeMs: Date.now(), ports: [makeLlmPort({ port: 9199, host: "127.0.0.1", detected: true, model: "silent-model", origin: "external", listener: legacy })] });
+        before = ctx.sent.length;
+        await ctx.service.tick();
+        await waitFor(() => ctx.sent.slice(before).some((s) => s.msg.type === "setup-adopt"));
+        ctx.service.onDriverAck({ type: "setup-ack", setupId: row.id, ok: false, error: "stop script is not executable" }, ids.head);
+        await new Promise((r) => setTimeout(r, 50));
+        before = ctx.sent.length;
+        await ctx.service.tick();
+        await ctx.service.tick();
+        expect(ctx.sent.slice(before).filter((s) => s.msg.type === "setup-adopt")).toHaveLength(0);
+        expect((await ctx.service.get(row.id))!.health).toBe("foreign");
+        await poll(row.id);
+        expect((await ctx.service.get(row.id))!.status).toBe("stopped");
+        await h.db.delete(setups).where(eq(setups.id, row.id));
+
+        // N2: a start whose script exits 0 while an external engine answers is not running.
+        const ex = await ctx.service.create({ ...base, headNodeId: ids.head, name: "exit-external", model: "Exit-Model", port: 9200 });
+        rings.pushLlm(ids.head, { serverTimeMs: Date.now() - 60_000, ports: [makeLlmPort({ port: 9200, host: "127.0.0.1", detected: false, model: null })] });
+        await startAndAck(ex.id);
+        rings.pushLlm(ids.head, { serverTimeMs: Date.now(), ports: [makeLlmPort({ port: 9200, host: "127.0.0.1", detected: true, model: "exit-model", origin: "external", listener })] });
+        await ctx.service.onDriverEvent({ type: "setup-event", setupId: ex.id, runId: null, state: "stopped", exitCode: 0, pid: 1, pgid: 1, error: null }, ids.head);
+        expect((await ctx.service.get(ex.id))!.status).toBe("stopped");
+        await h.db.delete(setups).where(eq(setups.id, ex.id));
+      } finally {
+        ctx.provenance.delete(ids.head);
+      }
+    });
+
+    it("two adopts issued together: the second is refused at once (review N4)", async () => {
+      ctx.provenance.add(ids.head);
+      const row = await ctx.service.create({ ...base, headNodeId: ids.head, name: "together", model: "Together-Model", port: 9201 });
+      try {
+        rings.pushLlm(ids.head, { serverTimeMs: Date.now(), ports: [makeLlmPort({ port: 9201, host: "127.0.0.1", detected: true, model: "together-model", origin: "external", listener })] });
+        const both = Promise.allSettled([ctx.service.adopt(row.id), ctx.service.adopt(row.id)]);
+        await waitFor(() => ctx.sent.some((s) => s.msg.type === "setup-adopt" && s.msg.setupId === row.id));
+        ctx.service.onDriverAck({ type: "setup-ack", setupId: row.id, ok: true, error: null }, ids.head);
+        const results = await both;
+        // Exactly one went to the agent and won; the other was refused at once.
+        expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+        const refused = results.find((r) => r.status === "rejected") as PromiseRejectedResult;
+        expect(String(refused.reason)).toMatch(/waiting for the agent/);
+        expect(ctx.sent.filter((s) => s.msg.type === "setup-adopt" && s.msg.setupId === row.id)).toHaveLength(1);
+        expect((await ctx.service.get(row.id))!.status).toBe("running");
+      } finally {
+        ctx.provenance.delete(ids.head);
+        await h.db.delete(setups).where(eq(setups.id, row.id));
+      }
+    });
+
     it("one agent request per setup at a time: a second adopt or start while one waits is refused (review F7)", async () => {
       ctx.provenance.add(ids.head);
       const row = await ctx.service.create({ ...base, headNodeId: ids.head, name: "one-at-a-time", model: "Once-Model", port: 9198 });
@@ -1159,8 +1229,8 @@ d("setups service", () => {
         const before = ctx.sent.length;
         const first = ctx.service.adopt(row.id);
         await waitFor(() => ctx.sent.slice(before).some((s) => s.msg.type === "setup-adopt"));
-        await expect(ctx.service.adopt(row.id)).rejects.toThrowError(/already waiting for the agent/);
-        await expect(ctx.service.start(row.id)).rejects.toThrowError(/already waiting for the agent/);
+        await expect(ctx.service.adopt(row.id)).rejects.toThrowError(/waiting for the agent/);
+        await expect(ctx.service.start(row.id)).rejects.toThrowError(/waiting for the agent/);
         ctx.service.onDriverAck({ type: "setup-ack", setupId: row.id, ok: true, error: null }, ids.head);
         expect((await first).status).toBe("running");
       } finally {

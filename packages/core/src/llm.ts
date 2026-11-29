@@ -37,6 +37,9 @@ export const engineListenerSchema = z.object({
   scope: z.string().nullable().default(null),
   /** Docker container id from the process's cgroup, if any. */
   container: z.string().nullable().default(null),
+  /** IRI-191: the engine (its container, if any) started before the agent
+   *  now running — evidence it may come from an older agent (rollout). */
+  predatesAgent: z.boolean().default(false),
 });
 export type EngineListener = z.infer<typeof engineListenerSchema>;
 

@@ -766,7 +766,7 @@ function shapeListener(raw: unknown): LlmPortSnapshot["listener"] {
   const int = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v >= 0;
   if (!int(o.pid) || o.pid === 0 || !int(o.startTime) || !int(o.inode)) return null;
   const str = (v: unknown): string | null => (typeof v === "string" && v.length > 0 ? v : null);
-  return { pid: o.pid, startTime: o.startTime, inode: o.inode, scope: str(o.scope), container: str(o.container) };
+  return { pid: o.pid, startTime: o.startTime, inode: o.inode, scope: str(o.scope), container: str(o.container), predatesAgent: o.predatesAgent === true };
 }
 
 /** Cumulative token counters (M7): tolerate absent/garbage payloads. */

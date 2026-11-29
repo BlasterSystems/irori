@@ -334,7 +334,7 @@ describe("engine provenance wire format (IRI-189/191)", () => {
       listener: { pid: 10, startTime: 5, inode: 7 },
       origin: "external",
     });
-    expect(snap.listener).toEqual({ pid: 10, startTime: 5, inode: 7, scope: null, container: null });
+    expect(snap.listener).toEqual({ pid: 10, startTime: 5, inode: 7, scope: null, container: null, predatesAgent: false });
     expect(() => llmPortSnapshotSchema.parse({ port: 1, backend: "vllm", detected: true, probedAtMs: 1, origin: "mine" })).toThrow();
     const id = "11111111-1111-4111-8111-111111111111";
     const base = { type: "setup-adopt", setupId: id, runId: id, scriptStart: "/s", scriptStop: "/t", servePort: 8081 };
