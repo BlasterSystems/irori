@@ -198,6 +198,13 @@
       "when": 1795774860000,
       "tag": "0031_network_link_minutes",
       "breakpoints": true
+    },
+    {
+      "idx": 28,
+      "version": "7",
+      "when": 1795940669300,
+      "tag": "0032_setup_script_args",
+      "breakpoints": true
     }
   ]
 }

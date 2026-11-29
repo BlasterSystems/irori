@@ -2,7 +2,7 @@ import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync, existsSync, chmodSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { serveSpawnArgv, SetupDriver, type SetupDriverEvent, type ScopeSurface } from "../src/setups.js";
+import { describeCommand, serveSpawnArgv, SetupDriver, type SetupDriverEvent, type ScopeSurface } from "../src/setups.js";
 
 /** The harness records the setupId alongside the event (the source splits them). */
 type RecordedEvent = SetupDriverEvent & { setupId: string };
@@ -367,6 +367,85 @@ describe("SetupDriver", () => {
     expect(serveSpawnArgv("/s.sh", { user: "u", home: "/h" }, undefined)).toContain(
       "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
     );
+  });
+
+  it("appends script arguments as separate argv entries, wrapped or not (IRI-184)", () => {
+    expect(serveSpawnArgv("/r/service.sh", null, undefined, ["start", "two words", "$(id)"])).toEqual([
+      "/r/service.sh",
+      "start",
+      "two words",
+      "$(id)",
+    ]);
+    const wrapped = serveSpawnArgv("/r/service.sh", { user: "operator", home: "/home/operator" }, "/usr/bin", ["start", "; rm -rf /"]);
+    // The arguments ride after the script, inside the runuser wrap, verbatim.
+    expect(wrapped.slice(0, 4)).toEqual(["runuser", "-u", "operator", "--"]);
+    expect(wrapped.slice(-3)).toEqual(["/r/service.sh", "start", "; rm -rf /"]);
+    expect(describeCommand("/r/service.sh", ["start", "two words"])).toBe('/r/service.sh start "two words"');
+    expect(describeCommand("/r/start.sh")).toBe("/r/start.sh");
+  });
+
+  it("runs one script with start/stop arguments and never expands them (IRI-184)", async () => {
+    const dir = makeDir();
+    const seen = join(dir, "argv.log");
+    // One script for both commands, like `engine/server/service.sh start|stop`.
+    const service = script(
+      dir,
+      "service.sh",
+      `printf '%s|' "$#" "$@" >> "${seen}"; printf '\\n' >> "${seen}"; if [ "$1" = start ]; then echo engine up; sleep 60; fi`,
+    );
+    const result = await h.driver.start(ID, RUN, service, service, {}, null, null, {
+      start: ["start", "two words", "$(touch pwned)", "*"],
+      stop: ["stop", "--now"],
+    });
+    expect(result.ok).toBe(true);
+    await waitFor(() => h.logs.some((l) => l.line.includes("engine up")));
+    expect(h.logs.some((l) => l.line.includes('service.sh start "two words"'))).toBe(true);
+
+    const stopped = await h.driver.stop(ID, 5000);
+    expect(stopped.ok).toBe(true);
+    const lines = readFileSync(seen, "utf8").trim().split("\n");
+    expect(lines[0]).toBe("4|start|two words|$(touch pwned)|*|");
+    expect(lines[1]).toBe("2|stop|--now|");
+    expect(existsSync(join(dir, "pwned"))).toBe(false);
+  });
+
+  it("a restarted agent stops a run with its recorded stop arguments; older records read as none (IRI-184)", async () => {
+    const dir = makeDir();
+    const seen = join(dir, "argv.log");
+    const service = script(dir, "service.sh", `printf '%s|' "$#" "$@" >> "${seen}"; printf '\\n' >> "${seen}"; if [ "$1" = start ]; then sleep 60; fi`);
+    const mk = (): SetupDriver => {
+      const driver = new SetupDriver({
+        scope: noScope,
+        stateDir: dir,
+        modelctlPath: "/nonexistent-modelctl",
+        events: { onEvent: () => {}, onLog: () => {} },
+        log: () => {},
+      });
+      driver.init();
+      return driver;
+    };
+    const first = mk();
+    expect((await first.start(ID, RUN, service, service, {}, null, null, { start: ["start"], stop: ["stop", "x y"] })).ok).toBe(true);
+    await waitFor(() => existsSync(seen));
+    // A second driver over the same state dir = the agent after a restart.
+    const second = mk();
+    expect((await second.stop(ID, 5000)).ok).toBe(true);
+    expect(readFileSync(seen, "utf8").trim().split("\n")[1]).toBe("2|stop|x y|");
+
+    // A record persisted before IRI-184 has no argument fields at all.
+    const third = mk();
+    expect((await third.start(UUID3, RUN, service, service, {}, null, null, { start: ["start"], stop: ["stop"] })).ok).toBe(true);
+    const stateFile = "setups.json";
+    const records = JSON.parse(readFileSync(join(dir, stateFile), "utf8")) as Array<Record<string, unknown>>;
+    for (const record of records) {
+      delete record.scriptStartArgs;
+      delete record.scriptStopArgs;
+    }
+    writeFileSync(join(dir, stateFile), JSON.stringify(records));
+    const fourth = mk();
+    expect((await fourth.stop(UUID3, 5000)).ok).toBe(true);
+    const lines = readFileSync(seen, "utf8").trim().split("\n");
+    expect(lines[lines.length - 1]).toBe("0|");
   });
 
   it("skips the wrap when the cache user getter returns null (IRI-045)", async () => {

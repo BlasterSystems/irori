@@ -432,8 +432,8 @@ async function run(): Promise<void> {
       }
     },
     onBenchCancel: (runId) => benches.cancel(runId),
-    onSetupStart: (setupId, runId, scriptStart, scriptStop, env, modelPathName, capture) =>
-      driver.start(setupId, runId, scriptStart, scriptStop, env, modelPathName, capture),
+    onSetupStart: (setupId, runId, scriptStart, scriptStop, env, modelPathName, capture, args) =>
+      driver.start(setupId, runId, scriptStart, scriptStop, env, modelPathName, capture, args),
     onSetupStop: (setupId, gracefulMs) => driver.stop(setupId, gracefulMs),
     onSetupStatus: (setupId) => driver.reportStatus(setupId),
     onSetupLogAttach: (setupId, lastSeq) => {

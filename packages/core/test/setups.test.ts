@@ -1,10 +1,17 @@
 import { describe, expect, it } from "vitest";
 import {
   envExportsSchema,
+  helloMsgSchema,
+  MAX_SCRIPT_ARG_LENGTH,
+  MAX_SCRIPT_ARGS,
   modelIdMatches,
   parseTransferProgress,
+  scriptArgsSchema,
   setupChip,
+  setupCreateSchema,
   setupInfoSchema,
+  setupPatchSchema,
+  setupStartMsgSchema,
   setupTransferSchema,
   transferStageSchema,
 } from "@irori/core";
@@ -114,5 +121,60 @@ describe("contracts", () => {
     expect(transfer.stages[1]!.jobId).toBeNull();
     const bad = transferStageSchema.safeParse({ label: "x", nodeId: "not-a-uuid", kind: "sync-local", status: "pending" });
     expect(bad.success).toBe(false);
+  });
+});
+
+describe("script arguments (IRI-184)", () => {
+  const base = {
+    name: "pico",
+    kind: "single",
+    model: "m",
+    port: 8080,
+    headNodeId: "0b6c1c26-1f1e-4a2f-9c2a-9d6a2f7b1e01",
+    scriptStart: "/r/engine/server/service.sh",
+    scriptStop: "/r/engine/server/service.sh",
+  };
+
+  it("defaults to no arguments on create and on the start frame", () => {
+    const created = setupCreateSchema.parse(base);
+    expect(created.scriptStartArgs).toEqual([]);
+    expect(created.scriptStopArgs).toEqual([]);
+    const frame = setupStartMsgSchema.parse({
+      type: "setup-start",
+      setupId: base.headNodeId,
+      runId: base.headNodeId,
+      scriptStart: base.scriptStart,
+      scriptStop: base.scriptStop,
+    });
+    expect(frame.scriptStartArgs).toEqual([]);
+    expect(frame.scriptStopArgs).toEqual([]);
+  });
+
+  it("keeps arguments verbatim and in order — shell syntax is just text", () => {
+    const args = ["start", "two words", "$(id)", ";", "--x=1"];
+    expect(setupCreateSchema.parse({ ...base, scriptStartArgs: args }).scriptStartArgs).toEqual(args);
+    expect(setupPatchSchema.parse({ scriptStopArgs: ["stop"] })).toEqual({ scriptStopArgs: ["stop"] });
+    // A patch that leaves them out does not reset them.
+    expect(setupPatchSchema.parse({ name: "x" }).scriptStartArgs).toBeUndefined();
+  });
+
+  it("enforces the count, length and character limits", () => {
+    const ok = (args: unknown): boolean => scriptArgsSchema.safeParse(args).success;
+    expect(ok(Array.from({ length: MAX_SCRIPT_ARGS }, () => "a"))).toBe(true);
+    expect(ok(Array.from({ length: MAX_SCRIPT_ARGS + 1 }, () => "a"))).toBe(false);
+    expect(ok(["x".repeat(MAX_SCRIPT_ARG_LENGTH)])).toBe(true);
+    expect(ok(["x".repeat(MAX_SCRIPT_ARG_LENGTH + 1)])).toBe(false);
+    expect(ok([""])).toBe(false);
+    expect(ok(["a\u0000b"])).toBe(false);
+    expect(ok(["a\nb"])).toBe(false);
+    expect(ok(["tab\there"])).toBe(false);
+    expect(ok(["start", 7])).toBe(false);
+    expect(ok("start")).toBe(false);
+  });
+
+  it("an agent hello may report the capability; older hellos omit it", () => {
+    const hello = { type: "hello", schemaVersion: 1, agentVersion: "0.7.0", token: "t", hostname: "dgx-1" };
+    expect(helloMsgSchema.parse(hello).scriptArgs).toBeUndefined();
+    expect(helloMsgSchema.parse({ ...hello, scriptArgs: true }).scriptArgs).toBe(true);
   });
 });

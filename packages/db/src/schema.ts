@@ -347,6 +347,9 @@ export const setups = pgTable(
     nodes: jsonb("nodes").notNull().default(sql`'[]'::jsonb`),
     scriptStart: text("script_start").notNull(),
     scriptStop: text("script_stop").notNull(),
+    /** IRI-184: argv entries after each script path (core scriptArgsSchema). */
+    scriptStartArgs: jsonb("script_start_args").notNull().default(sql`'[]'::jsonb`),
+    scriptStopArgs: jsonb("script_stop_args").notNull().default(sql`'[]'::jsonb`),
     /** Optional env exports (core envExportsSchema). */
     env: jsonb("env").notNull().default(sql`'{}'::jsonb`),
     /** M8: engine traffic served through the agent capture proxy (ADR-0008). */

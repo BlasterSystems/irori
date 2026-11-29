@@ -500,6 +500,7 @@ async function boot(): Promise<void> {
     online: () => hub === null ? new Set<string>() : hub.online(),
     sendToNode: (nodeId, msg) => (hub === null ? false : hub.sendToNode(nodeId, msg)),
     refreshNodeConfig: async (nodeId) => (hub === null ? false : hub.refreshConfig(nodeId)),
+    supportsScriptArgs: (nodeId) => hub !== null && hub.supportsScriptArgs(nodeId),
     jobs: jobsService,
     getStoreView: async (nodeId) =>
       (await state.inventory?.get(nodeId).catch(() => null))?.report?.store ?? jobsService.lastStoreView(nodeId),

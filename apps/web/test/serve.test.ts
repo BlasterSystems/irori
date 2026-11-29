@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import {
   applySetupStates,
   composeScriptPath,
+  formatCommand,
+  parseCommand,
   engineLogEmptyText,
   fmtEta,
   fmtRate,
@@ -32,10 +34,17 @@ describe("composeScriptPath / splitRecipePaths (IRI-051)", () => {
     expect(composeScriptPath("  ~/recipes/X  ", "  stop.sh ")).toBe("~/recipes/X/stop.sh");
   });
 
-  it("uses a path-shaped name verbatim and ignores the folder", () => {
+  it("uses an absolute or ~ name verbatim and ignores the folder", () => {
     expect(composeScriptPath("~/other", "/opt/recipes/X/start.sh")).toBe("/opt/recipes/X/start.sh");
     expect(composeScriptPath("~/other", "~/recipes/X/start.sh")).toBe("~/recipes/X/start.sh");
-    expect(composeScriptPath("~/other", "sub/dir/start.sh")).toBe("sub/dir/start.sh");
+  });
+
+  it("joins a relative sub-path to the folder (IRI-184)", () => {
+    const folder = "/home/me/developer/recipes/pico-dgx-ds4/ds41f-4xgx10-switchless";
+    expect(composeScriptPath(folder, "engine/server/service.sh")).toBe(`${folder}/engine/server/service.sh`);
+    expect(composeScriptPath(`${folder}/`, "./engine/server/service.sh")).toBe(`${folder}/engine/server/service.sh`);
+    // No folder: the name still passes through, for the absolute-path rule to judge.
+    expect(composeScriptPath("", "sub/dir/start.sh")).toBe("sub/dir/start.sh");
   });
 
   it("falls back to the bare name when the folder is empty", () => {
@@ -63,6 +72,46 @@ describe("composeScriptPath / splitRecipePaths (IRI-051)", () => {
     expect(splitRecipePaths("", "")).toEqual({ folder: "", startName: "", stopName: "" });
     const one = splitRecipePaths("/opt/start.sh", "");
     expect(one).toEqual({ folder: "/opt", startName: "/opt/start.sh", stopName: "" });
+  });
+});
+
+describe("parseCommand / formatCommand (IRI-184)", () => {
+  it("splits a command into the script and its arguments", () => {
+    expect(parseCommand("engine/server/service.sh start")).toEqual({ script: "engine/server/service.sh", args: ["start"], error: null });
+    expect(parseCommand("  start.sh  ")).toEqual({ script: "start.sh", args: [], error: null });
+    expect(parseCommand("run.sh  --port   8080\t--fast")).toEqual({ script: "run.sh", args: ["--port", "8080", "--fast"], error: null });
+    expect(parseCommand("")).toEqual({ script: "", args: [], error: null });
+  });
+
+  it("keeps quoted whitespace in one word and removes the quotes", () => {
+    expect(parseCommand(`run.sh "two words" 'it"s' a"b c"d`).args).toEqual(["two words", 'it"s', "ab cd"]);
+    expect(parseCommand(`"/opt/my recipes/start.sh" go`)).toEqual({ script: "/opt/my recipes/start.sh", args: ["go"], error: null });
+  });
+
+  it("treats shell syntax as plain text — nothing is expanded", () => {
+    expect(parseCommand("run.sh $(id) ; rm -rf $HOME a\\b *").args).toEqual(["$(id)", ";", "rm", "-rf", "$HOME", "a\\b", "*"]);
+  });
+
+  it("names what is wrong with an unusable command", () => {
+    expect(parseCommand(`run.sh "oops`).error).toContain("unclosed");
+    expect(parseCommand(`run.sh ""`).error).toContain("empty quoted argument");
+    expect(parseCommand(`"" start`).error).toContain("must start with the script");
+    expect(parseCommand(`run.sh ${Array.from({ length: 17 }, (_, i) => `a${i}`).join(" ")}`).error).toContain("too many arguments");
+    expect(parseCommand(`run.sh ${"x".repeat(257)}`).error).toContain("too long");
+    expect(parseCommand(`run.sh "a\nb"`).error).toContain("control characters");
+    expect(parseCommand(`run.sh ${Array.from({ length: 16 }, (_, i) => `a${i}`).join(" ")}`).error).toBeNull();
+  });
+
+  it("formats a stored script and arguments back into text that parses the same", () => {
+    expect(formatCommand("service.sh", ["start"])).toBe("service.sh start");
+    expect(formatCommand("", ["start"])).toBe("");
+    for (const [script, args] of [
+      ["service.sh", ["start"]],
+      ["/opt/my recipes/start.sh", ["two words", "--x=1"]],
+      ["run.sh", ['say "hi"', "it's", `both ' and "`, "$(id)"]],
+    ] as Array<[string, string[]]>) {
+      expect(parseCommand(formatCommand(script, args))).toEqual({ script, args, error: null });
+    }
   });
 });
 

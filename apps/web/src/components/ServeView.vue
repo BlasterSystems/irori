@@ -39,6 +39,8 @@ import {
   workerCapHint,
   composeScriptPath,
   splitRecipePaths,
+  parseCommand,
+  formatCommand,
   type RunningEngineRow,
   type SetupCreateInput,
   type SetupInfo,
@@ -404,7 +406,9 @@ interface WizardState {
   workerIds: string[];
   model: string;
   /** IRI-051: scripts are entered as a recipe folder plus start/stop names;
-   *  the stored full paths are composed on submit (composeScriptPath). */
+   *  the stored full paths are composed on submit (composeScriptPath).
+   *  IRI-184: each name field holds a command — the script, then optional
+   *  arguments (`service.sh start`), split by parseCommand. */
   recipeFolder: string;
   startName: string;
   stopName: string;
@@ -438,9 +442,12 @@ const wizard = ref<WizardState>({
   retain: false,
 });
 
+/** IRI-184: each command field split into its script and arguments. */
+const startCommand = computed(() => parseCommand(wizard.value.startName));
+const stopCommand = computed(() => parseCommand(wizard.value.stopName));
 /** IRI-051: the stored full paths, composed from the recipe folder + names. */
-const composedStart = computed(() => composeScriptPath(wizard.value.recipeFolder, wizard.value.startName));
-const composedStop = computed(() => composeScriptPath(wizard.value.recipeFolder, wizard.value.stopName));
+const composedStart = computed(() => composeScriptPath(wizard.value.recipeFolder, startCommand.value.script));
+const composedStop = computed(() => composeScriptPath(wizard.value.recipeFolder, stopCommand.value.script));
 
 /** IRI-051: id → name for the review step; a short-id fallback keeps the row
  *  readable when the registry is unavailable or an id is stale. */
@@ -498,8 +505,10 @@ function openWizard(from?: SetupInfo): void {
   // back to full paths in the name fields (compose passes them verbatim).
   const split = splitRecipePaths(from?.scriptStart ?? "", from?.scriptStop ?? "");
   w.recipeFolder = split.folder;
-  w.startName = split.startName;
-  w.stopName = split.stopName;
+  // IRI-184: the fields are commands, so stored arguments are re-joined (and
+  // a path with a space is quoted so it parses back to one word).
+  w.startName = formatCommand(split.startName, from?.scriptStartArgs ?? []);
+  w.stopName = formatCommand(split.stopName, from?.scriptStopArgs ?? []);
   if (from) {
     w.envModelName = from.env.modelName;
     w.envPort = from.env.port;
@@ -543,8 +552,12 @@ const STEPS = ["Type", "Model", "Scripts", "Placement", "Review"];
 /** IR-152: field-level messages for typed-but-invalid paths (the error
  *  banner alone left the owner guessing which box was wrong). Empty paths are
  *  "required" errors surfaced by Next, not inline noise on untouched fields. */
-const startPathError = computed(() => (composedStart.value === "" ? null : scriptPathError(composedStart.value)));
-const stopPathError = computed(() => (composedStop.value === "" ? null : scriptPathError(composedStop.value)));
+const startPathError = computed(
+  () => startCommand.value.error ?? (composedStart.value === "" ? null : scriptPathError(composedStart.value)),
+);
+const stopPathError = computed(
+  () => stopCommand.value.error ?? (composedStop.value === "" ? null : scriptPathError(composedStop.value)),
+);
 /** A non-empty folder must itself be absolute; when the folder is empty the
  *  name fields carry full paths and compose passes them verbatim. */
 const folderPathError = computed(() => (wizard.value.recipeFolder.trim() === "" ? null : scriptPathError(wizard.value.recipeFolder.trim())));
@@ -574,12 +587,14 @@ async function nextStep(): Promise<void> {
     return;
   }
   if (step.value === 3) {
-    if (composedStart.value === "" || composedStop.value === "") {
-      wizardError.value = "both a start and a stop script are required";
-      return;
-    }
+    // Command errors first: an unclosed quote can leave the script empty, and
+    // "required" would then name the wrong problem.
     if (startPathError.value !== null || stopPathError.value !== null) {
       wizardError.value = startPathError.value ?? stopPathError.value;
+      return;
+    }
+    if (composedStart.value === "" || composedStop.value === "") {
+      wizardError.value = "both a start and a stop command are required";
       return;
     }
     // Re-validate whenever the head or either path changed since the last
@@ -732,6 +747,8 @@ function wizardInput(): SetupCreateInput {
     nodes: w.kind === "cluster" ? cleanWorkerIds(w.workerIds, w.headNodeId).map((nodeId) => ({ nodeId, role: "worker" as const })) : [],
     scriptStart: composedStart.value,
     scriptStop: composedStop.value,
+    scriptStartArgs: startCommand.value.args,
+    scriptStopArgs: stopCommand.value.args,
     env: {
       modelName: w.envModelName,
       port: w.envPort,
@@ -1072,7 +1089,7 @@ function fmtGiB(bytes: number | null): string {
           <dl class="kv">
             <dt>model</dt><dd class="mono">{{ selected.model }}</dd>
             <dt>nodes</dt><dd>{{ setupNodeLines(selected, nodes, { probeSees: probeSees(selected) }).map((l) => l.label).join(" · ") }}</dd>
-            <dt>scripts</dt><dd class="mono" style="overflow-wrap: anywhere;">{{ selected.scriptStart }} <span class="faint">start</span> · {{ selected.scriptStop }} <span class="faint">stop</span></dd>
+            <dt>scripts</dt><dd class="mono" style="overflow-wrap: anywhere;">{{ formatCommand(selected.scriptStart, selected.scriptStartArgs) }} <span class="faint">start</span> · {{ formatCommand(selected.scriptStop, selected.scriptStopArgs) }} <span class="faint">stop</span></dd>
             <dt>env</dt><dd>{{ [selected.env.modelName ? "MODEL_NAME" : null, selected.env.port && !selected.captureProxy ? "PORT" : null, selected.env.extraArgs !== "" ? "EXTRA_ARGS" : null, selected.env.modelPath ? "MODEL_PATH" : null].filter(Boolean).join(" · ") || "none" }}{{ selected.captureProxy ? " · capture on" : "" }}{{ selected.bodyRetention ? " · bodies kept" : "" }}</dd>
           </dl>
 
@@ -1196,13 +1213,13 @@ function fmtGiB(bytes: number | null): string {
             </div>
             <div class="cols cols-2" style="gap: 10px">
               <div class="bs-field bs-field--mono">
-                <label class="bs-field__label">Start script</label>
-                <div class="bs-field__box" :class="{ 'is-invalid': startPathError !== null }"><input v-model="wizard.startName" class="bs-field__input" placeholder="start-tp3.sh" /></div>
+                <label class="bs-field__label">Start command</label>
+                <div class="bs-field__box" :class="{ 'is-invalid': startPathError !== null }"><input v-model="wizard.startName" class="bs-field__input" placeholder="start.sh · or · engine/server/service.sh start" /></div>
                 <p v-if="startPathError !== null" class="bs-field__hint field-error">{{ startPathError }}</p>
               </div>
               <div class="bs-field bs-field--mono">
-                <label class="bs-field__label">Stop script — required</label>
-                <div class="bs-field__box" :class="{ 'is-invalid': stopPathError !== null }"><input v-model="wizard.stopName" class="bs-field__input" placeholder="stop.sh" /></div>
+                <label class="bs-field__label">Stop command — required</label>
+                <div class="bs-field__box" :class="{ 'is-invalid': stopPathError !== null }"><input v-model="wizard.stopName" class="bs-field__input" placeholder="stop.sh · or · engine/server/service.sh stop" /></div>
                 <p v-if="stopPathError !== null" class="bs-field__hint field-error">{{ stopPathError }}</p>
               </div>
             </div>
@@ -1299,8 +1316,8 @@ function fmtGiB(bytes: number | null): string {
             <div>
               <p class="stat__sub" style="margin: 0 0 4px"><strong>Scripts</strong></p>
               <dl class="kv">
-                <dt>start</dt><dd class="mono" style="overflow-wrap: anywhere;">{{ composedStart }}</dd>
-                <dt>stop</dt><dd class="mono" style="overflow-wrap: anywhere;">{{ composedStop }} <span class="faint">(re-checked at every start)</span></dd>
+                <dt>start</dt><dd class="mono" style="overflow-wrap: anywhere;">{{ composedStart }}<template v-if="startCommand.args.length > 0"> <span class="faint">with {{ startCommand.args.length === 1 ? "argument" : "arguments" }}</span> <span v-for="(arg, i) in startCommand.args" :key="i" class="chip">{{ arg }}</span></template></dd>
+                <dt>stop</dt><dd class="mono" style="overflow-wrap: anywhere;">{{ composedStop }}<template v-if="stopCommand.args.length > 0"> <span class="faint">with {{ stopCommand.args.length === 1 ? "argument" : "arguments" }}</span> <span v-for="(arg, i) in stopCommand.args" :key="i" class="chip">{{ arg }}</span></template> <span class="faint">(re-checked at every start)</span></dd>
               </dl>
             </div>
             <div>

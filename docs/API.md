@@ -768,6 +768,18 @@ guarantees callers rely on, kept current when behavior changes. Last updated
   reject worker lists containing duplicate node ids, unknown ids, the head
   itself, or a NAS node → `400` with the reason. The wizard filters NAS
   candidates client-side too.
+- **Script arguments** (IRI-184): `POST /api/v1/setups` and
+  `PATCH /api/v1/setups/:id` accept `scriptStartArgs` and `scriptStopArgs`,
+  ordered string arrays passed to the script as separate arguments (default
+  `[]`; a patch that omits one keeps it). Limits: at most 16 arguments, each
+  1–256 characters, no control characters → `400` otherwise. `scriptStart` and
+  `scriptStop` stay plain paths. Setup reads return both lists. No shell runs
+  the script, so an argument is never expanded or split.
+  `POST /api/v1/setups/:id/start` refuses (409) a setup with arguments when the
+  head's agent did not report the `scriptArgs` hello capability: an older agent
+  would drop the lists and run the bare script. Update the agent, then start.
+  Setups without arguments start on any agent. Arguments are stored and shown
+  in plain text (setup reads, audit trail, run log) — never put a secret in one.
 - `POST /api/v1/setups/:id/start` refuses (409) when the setup resolves
   `MODEL_PATH` and the model is not staged on the head's local store — stage
   transfers first; the agent-side `modelctl path --local` refusal would only

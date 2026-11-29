@@ -12,6 +12,7 @@ import {
   rankPushSources,
   setupInfoSchema,
   setupNodeSchema,
+  scriptArgsSchema,
   transferStageSchema,
   type SetupAckMsg,
   type SetupCreateInput,
@@ -94,6 +95,8 @@ export interface SetupsServiceDeps {
   online: () => ReadonlySet<string>;
   sendToNode: (nodeId: string, msg: unknown) => boolean;
   refreshNodeConfig: (nodeId: string) => Promise<boolean>;
+  /** IRI-184: the node's live agent passes script arguments (hello `scriptArgs`). */
+  supportsScriptArgs?: (nodeId: string) => boolean;
   jobs: Pick<JobsService, "create" | "cancel" | "findModel" | "presentNodesFor">;
   /** IRI-173: the node's latest inventory store view (null = no report). */
   getStoreView?: (nodeId: string) => Promise<InventoryStore | null>;
@@ -136,6 +139,13 @@ function toNodes(raw: unknown): Array<{ nodeId: string; role: "worker" }> {
   });
 }
 
+/** IRI-184: a stored argument list; anything the contract would refuse reads
+ *  as no arguments rather than failing every read of the row. */
+function toArgs(raw: unknown): string[] {
+  const parsed = scriptArgsSchema.safeParse(raw);
+  return parsed.success ? parsed.data : [];
+}
+
 function toStages(raw: unknown): TransferStage[] {
   if (!Array.isArray(raw)) return [];
   return raw.flatMap((item) => {
@@ -156,6 +166,8 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
       nodes: toNodes(row.nodes),
       scriptStart: row.scriptStart,
       scriptStop: row.scriptStop,
+      scriptStartArgs: toArgs(row.scriptStartArgs),
+      scriptStopArgs: toArgs(row.scriptStopArgs),
       env: envExportsSchema.parse(row.env),
       captureProxy: row.captureProxy === true,
       bodyRetention: row.bodyRetention === true,
@@ -631,6 +643,8 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
           nodes: input.nodes,
           scriptStart: input.scriptStart,
           scriptStop: input.scriptStop,
+          scriptStartArgs: input.scriptStartArgs,
+          scriptStopArgs: input.scriptStopArgs,
           env: input.env,
           captureProxy: input.captureProxy,
           bodyRetention: input.bodyRetention,
@@ -660,6 +674,8 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
         ...(patch.nodes !== undefined ? { nodes: patch.nodes } : {}),
         ...(patch.scriptStart !== undefined ? { scriptStart: patch.scriptStart } : {}),
         ...(patch.scriptStop !== undefined ? { scriptStop: patch.scriptStop } : {}),
+        ...(patch.scriptStartArgs !== undefined ? { scriptStartArgs: patch.scriptStartArgs } : {}),
+        ...(patch.scriptStopArgs !== undefined ? { scriptStopArgs: patch.scriptStopArgs } : {}),
         ...(patch.env !== undefined ? { env: patch.env } : {}),
         ...(patch.captureProxy !== undefined ? { captureProxy: patch.captureProxy } : {}),
         ...(patch.bodyRetention !== undefined ? { bodyRetention: patch.bodyRetention } : {}),
@@ -709,6 +725,24 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
         );
       }
 
+      // IRI-184: an agent that predates script arguments would drop them and
+      // run the bare script (`service.sh` with no subcommand). Refuse instead.
+      // Reads tolerate a malformed stored list; a start must not, because
+      // dropping the list is the same silent bare-script run.
+      const storedStart = scriptArgsSchema.safeParse(row.scriptStartArgs);
+      const storedStop = scriptArgsSchema.safeParse(row.scriptStopArgs);
+      if (!storedStart.success || !storedStop.success) {
+        throw new SetupStartError("the stored start/stop command arguments are not valid — edit the setup and save it again");
+      }
+      const startArgs = storedStart.data;
+      const stopArgs = storedStop.data;
+      if ((startArgs.length > 0 || stopArgs.length > 0) && deps.supportsScriptArgs?.(row.headNodeId) !== true) {
+        const head = await deps.getNode(row.headNodeId);
+        throw new SetupStartError(
+          `the agent on ${head?.name ?? "the head node"} predates start/stop command arguments — update the agent, then start`,
+        );
+      }
+
       const envCfg = envExportsSchema.parse(row.env);
       // Refuse fast: a MODEL_PATH start resolves on the head's local store via
       // `modelctl path --local`; when the model was never staged there the
@@ -741,6 +775,8 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
         runId,
         scriptStart: row.scriptStart,
         scriptStop: row.scriptStop,
+        scriptStartArgs: startArgs,
+        scriptStopArgs: stopArgs,
         env,
         modelPathName: envCfg.modelPath ? row.model : null,
         capture:

@@ -48,6 +48,8 @@ interface Harness {
   repairing: Set<string>;
   /** IRI-177: fabric cabling — "mesh" (every pair), explicit pairs, or null (no topology). */
   fabric: { value: "mesh" | Array<[string, string]> | null };
+  /** IRI-184: nodes whose agent hello reported `scriptArgs`. */
+  scriptArgs: Set<string>;
 }
 
 function makeHarness(db: DbHandle["db"], rings: Rings, sse: Pick<SseHub, "send">, store: NodeStore, owned: () => string[]): Harness {
@@ -62,6 +64,7 @@ function makeHarness(db: DbHandle["db"], rings: Rings, sse: Pick<SseHub, "send">
   const fabric: Harness["fabric"] = { value: "mesh" };
   const repairing = new Set<string>();
   const canceled: string[] = [];
+  const scriptArgs = new Set<string>();
   const fakeTopology = async (): Promise<Pick<Topology, "links" | "switches" | "nodes">> => {
     if (fabric.value === null) throw new Error("no topology");
     const all = await myNodes();
@@ -116,13 +119,14 @@ function makeHarness(db: DbHandle["db"], rings: Rings, sse: Pick<SseHub, "send">
       findModel: async (name) => catalog.get(name) ?? null,
       presentNodesFor: async (name) => [...(holders.get(name) ?? [])],
     },
+    supportsScriptArgs: (nodeId) => scriptArgs.has(nodeId),
     getStoreView: async (nodeId) => storeViews.get(nodeId) ?? null,
     getSyncModelctlVersion: async () => pin.value,
     getTopology: fakeTopology,
     isPushBeingRepaired: (jobId) => repairing.has(jobId),
     log: () => {},
   };
-  return { service: createSetupsService(deps), sent, refreshed, online, created, holders, catalog, storeViews, pin, fabric, repairing, canceled };
+  return { service: createSetupsService(deps), sent, refreshed, online, created, holders, catalog, storeViews, pin, fabric, repairing, canceled, scriptArgs };
 }
 
 interface Ids {
@@ -314,6 +318,66 @@ d("setups service", () => {
     const after = await ctx.service.get(setup.id);
     expect(after!.status).toBe("failed");
     expect(after!.lastError).toContain("not executable");
+  });
+
+  it("stores start/stop arguments and sends them only to an agent that passes them on (IRI-184)", async () => {
+    const service = "/home/me/recipes/pico/engine/server/service.sh";
+    const base = {
+      kind: "single" as const,
+      model: "m-args",
+      headNodeId: ids.head,
+      nodes: [],
+      scriptStart: service,
+      scriptStop: service,
+      env: { modelName: false, port: false, extraArgs: "", modelPath: false },
+    };
+    const setup = await ctx.service.create({ ...base, name: "args", port: 9031, scriptStartArgs: ["start", "two words"], scriptStopArgs: ["stop"] });
+    expect(setup.scriptStartArgs).toEqual(["start", "two words"]);
+    expect(setup.scriptStopArgs).toEqual(["stop"]);
+    expect((await ctx.service.get(setup.id))!.scriptStopArgs).toEqual(["stop"]);
+
+    // The head's agent predates arguments: starting would run the bare script.
+    const framesBefore = ctx.sent.filter((s) => (s.msg as { setupId?: string }).setupId === setup.id).length;
+    await expect(ctx.service.start(setup.id)).rejects.toBeInstanceOf(SetupStartError);
+    await expect(ctx.service.start(setup.id)).rejects.toThrow("predates start/stop command arguments");
+    expect(ctx.sent.filter((s) => (s.msg as { setupId?: string }).setupId === setup.id).length).toBe(framesBefore);
+    expect((await ctx.service.get(setup.id))!.status).toBe("stopped");
+
+    ctx.scriptArgs.add(ids.head);
+    try {
+      const starting = ctx.service.start(setup.id);
+      await waitFor(() => ctx.sent.some((s) => (s.msg as { type?: string }).type === "setup-start" && (s.msg as { setupId?: string }).setupId === setup.id));
+      ctx.service.onDriverAck({ type: "setup-ack", setupId: setup.id, ok: true, error: null }, ids.head);
+      await starting;
+      const frame = ctx.sent.find((s) => (s.msg as { type?: string }).type === "setup-start" && (s.msg as { setupId?: string }).setupId === setup.id)!;
+      expect(frame.msg).toMatchObject({ scriptStart: service, scriptStop: service, scriptStartArgs: ["start", "two words"], scriptStopArgs: ["stop"] });
+    } finally {
+      ctx.scriptArgs.delete(ids.head);
+    }
+
+    // A patch replaces the lists; leaving them out keeps them.
+    const patched = await ctx.service.patch(setup.id, { scriptStartArgs: ["start", "--fast"] });
+    expect(patched.scriptStartArgs).toEqual(["start", "--fast"]);
+    expect(patched.scriptStopArgs).toEqual(["stop"]);
+
+    // A setup without arguments starts on an old agent exactly as before.
+    const plain = await ctx.service.create({ ...base, name: "no-args", port: 9032, scriptStartArgs: [], scriptStopArgs: [] });
+    const plainStart = ctx.service.start(plain.id);
+    await waitFor(() => ctx.sent.some((s) => (s.msg as { type?: string }).type === "setup-start" && (s.msg as { setupId?: string }).setupId === plain.id));
+    ctx.service.onDriverAck({ type: "setup-ack", setupId: plain.id, ok: true, error: null }, ids.head);
+    await plainStart;
+    const plainFrame = ctx.sent.find((s) => (s.msg as { type?: string }).type === "setup-start" && (s.msg as { setupId?: string }).setupId === plain.id)!;
+    expect(plainFrame.msg).toMatchObject({ scriptStartArgs: [], scriptStopArgs: [] });
+
+    // A stored list the contract would refuse never starts as a bare script.
+    const broken = await ctx.service.create({ ...base, name: "broken-args", port: 9033, scriptStartArgs: ["start"], scriptStopArgs: [] });
+    await h.db.update(setups).set({ scriptStartArgs: ["start", 7] }).where(eq(setups.id, broken.id));
+    ctx.scriptArgs.add(ids.head);
+    try {
+      await expect(ctx.service.start(broken.id)).rejects.toThrow("not valid");
+    } finally {
+      ctx.scriptArgs.delete(ids.head);
+    }
   });
 
   it("starts with env exports and modelPathName, then derives health from the probe", async () => {
