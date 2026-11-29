@@ -430,7 +430,7 @@ d("setups service", () => {
       expect(cleared!.apiKeyEnc).toBeNull();
     });
 
-    it("presents the token only while the setup is live, and tells the head at each change", async () => {
+    it("presents the token only while the setup is starting or running, and tells the head at each change", async () => {
       const setup = await ctx.service.create({ ...base, headNodeId: ids.head, name: "live-token", port: 9043, apiKey: "sk-live" });
       // Saved but stopped: nothing listens for this setup, so no token goes out.
       expect((await keys()).has(9043)).toBe(false);
@@ -496,13 +496,49 @@ d("setups service", () => {
       expect((await keys()).has(9051)).toBe(false);
     });
 
-    it("an engine started by hand is not sent the token of a setup that was never started", async () => {
-      const setup = await ctx.service.create({ ...base, headNodeId: ids.head, name: "by-hand", model: "by-hand-model", port: 9053, apiKey: "sk-hand" });
-      // Something answers the port, but Irori did not start it for this setup.
-      rings.pushLlm(ids.head, { serverTimeMs: Date.now(), ports: [makeLlmPort({ port: 9053, host: "127.0.0.1", detected: true, model: null })] });
-      await ctx.service.tick();
+    it("a setup adopted on poll truth presents its token; stopping never does (second review)", async () => {
+      const setup = await ctx.service.create({ ...base, headNodeId: ids.head, name: "adopted", model: "adopted-model", port: 9053, apiKey: "sk-adopt" });
+      const pollReply = (): Promise<void> =>
+        ctx.service.onDriverEvent({ type: "setup-event", setupId: setup.id, runId: null, state: "stopped", exitCode: null, pid: null, pgid: null, error: null }, ids.head);
+
+      // Nothing answers the port: the driver poll leaves the row stopped.
+      await pollReply();
       expect((await ctx.service.get(setup.id))!.status).toBe("stopped");
       expect((await keys()).has(9053)).toBe(false);
+
+      // An engine answers behind its auth wall (started by hand): the hub's
+      // poll-truth rule adopts the setup as running, and its token goes out —
+      // that is how the probe gets to read the model.
+      rings.pushLlm(ids.head, { serverTimeMs: Date.now(), ports: [makeLlmPort({ port: 9053, host: "127.0.0.1", detected: true, model: null })] });
+      let mark = ctx.refreshed.length;
+      await pollReply();
+      expect((await ctx.service.get(setup.id))!.status).toBe("running");
+      expect(ctx.refreshed.slice(mark)).toContain(ids.head);
+      expect((await keys()).get(9053)).toBe("sk-adopt");
+
+      // Stop: from the moment the row is `stopping`, no token is presented.
+      mark = ctx.refreshed.length;
+      const stopping = ctx.service.stop(setup.id);
+      await waitFor(async () => (await ctx.service.get(setup.id))!.status === "stopping");
+      expect((await keys()).has(9053)).toBe(false);
+      expect(ctx.refreshed.slice(mark)).toContain(ids.head);
+      ctx.service.onDriverAck({ type: "setup-ack", setupId: setup.id, ok: true, error: null }, ids.head);
+      await stopping;
+      expect((await ctx.service.get(setup.id))!.status).toBe("stopped");
+      expect((await keys()).has(9053)).toBe(false);
+
+      // Inside the stop grace a stale "still answering" snapshot does not re-adopt it.
+      await pollReply();
+      expect((await ctx.service.get(setup.id))!.status).toBe("stopped");
+      expect((await keys()).has(9053)).toBe(false);
+
+      // Stop on the already-stopped row passes through `stopping` again:
+      // still no token, not even briefly.
+      const again = ctx.service.stop(setup.id);
+      await waitFor(async () => (await ctx.service.get(setup.id))!.status === "stopping");
+      expect((await keys()).has(9053)).toBe(false);
+      ctx.service.onDriverAck({ type: "setup-ack", setupId: setup.id, ok: true, error: null }, ids.head);
+      await again;
     });
 
     it("a live setup's token follows it to a new port", async () => {

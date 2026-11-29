@@ -86,11 +86,12 @@ export interface SetupsService {
   recover(): Promise<void>;
   /**
    * IRI-185 (ADR-0026): the bearer token per probed port of a head node, for
-   * its config-update. A token is presented only while its setup is live
-   * (starting, running or stopping): a stopped setup's token is withdrawn, so
-   * it is never offered to whatever binds the port next, and an engine that
-   * Irori did not start for that setup never receives it. A token that cannot
-   * be decrypted is skipped, never guessed.
+   * its config-update. A token is presented only while its setup is starting
+   * or running; stopping and stopped setups present none. "Running" includes
+   * a setup the hub adopted because something answers its port (the IR-151
+   * poll-truth rule), so the token goes to whatever answers that port on the
+   * head — the setup's engine, started by Irori or by hand. A token that
+   * cannot be decrypted is skipped, never guessed.
    */
   engineApiKeys(nodeId: string): Promise<Map<number, string>>;
 }
@@ -270,19 +271,6 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
   };
 
   const updateRow = async (id: string, patch: Partial<typeof setups.$inferInsert>): Promise<void> => {
-    // IRI-185 (ADR-0026): a token is presented only while its setup is live,
-    // so every write that moves a row into or out of a live status re-sends
-    // the head's config. All status writes pass through here.
-    const before =
-      patch.status === undefined
-        ? undefined
-        : (
-            await deps.db
-              .select({ status: setups.status, headNodeId: setups.headNodeId, port: setups.port })
-              .from(setups)
-              .where(eq(setups.id, id))
-              .limit(1)
-          )[0];
     if (patch.status !== undefined) {
       statusBySetup.set(id, patch.status);
       // IR-151: a settled stop arms the probe-truth grace (a pre-kill snapshot
@@ -291,8 +279,19 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
       else if (patch.status === "starting") stopSettledMs.delete(id);
     }
     await deps.db.update(setups).set({ ...patch, updatedAt: new Date() }).where(eq(setups.id, id));
-    if (before !== undefined && patch.status !== undefined && isLiveStatus(before.status) !== isLiveStatus(patch.status)) {
-      await refreshIfTokenOnPort(before.headNodeId, before.port);
+    // IRI-185 (ADR-0026): a token is presented only while its setup is
+    // starting or running, so every status write re-sends the head's config
+    // when a setup on that port holds a token. All status writes pass through
+    // here, and callers write a status only when it changes. Deliberately no
+    // before/after comparison: two writers racing on a pre-read could leave
+    // the agent holding a token for a setup that is no longer running.
+    if (patch.status !== undefined) {
+      const [row] = await deps.db
+        .select({ headNodeId: setups.headNodeId, port: setups.port })
+        .from(setups)
+        .where(eq(setups.id, id))
+        .limit(1);
+      if (row !== undefined) await refreshIfTokenOnPort(row.headNodeId, row.port);
     }
   };
 
@@ -1366,7 +1365,7 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
           })
           .from(setups)
           .where(eq(setups.headNodeId, nodeId))
-      ).filter((row) => isLiveStatus(row.status));
+      ).filter((row) => row.status === "starting" || row.status === "running");
       // One live setup per head port is the rule (IR-155). Rows that predate
       // it can still share one: the most recent start wins, then the newest row.
       const owners = new Map<number, (typeof rows)[number]>();

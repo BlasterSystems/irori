@@ -93,7 +93,9 @@ export const engineApiKeySchema = z
 /** The node itself, as a probe or benchmark target. Engine bearer tokens are
  *  sent to these hosts only (ADR-0026). */
 export function isLoopbackHost(host: string): boolean {
-  return host === "127.0.0.1" || host === "localhost" || host === "::1";
+  // `[::1]` is the form a URL accepts; a bare `::1` cannot be probed at all.
+  const h = host.toLowerCase();
+  return h === "127.0.0.1" || h === "localhost" || h === "[::1]";
 }
 
 /** Per-port probe assignment delivered via config-update. */

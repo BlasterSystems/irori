@@ -52,7 +52,7 @@ Ticket: [IR-302](https://blastersystems.atlassian.net/browse/IR-302), epic [IR-3
 ### Key changes
 
 - Write-only secret, encrypted with the ADR-0002 helpers, delivered only in `config-update`.
-- A token is presented only while its setup is live.
+- A token is presented only while its setup is starting or running.
 - The agent sends a token only to its own node's engine.
 
 ### Test approach
@@ -115,12 +115,13 @@ Ticket: [IR-302](https://blastersystems.atlassian.net/browse/IR-302), epic [IR-3
   - NIT 8: a typed token is cleared when the wizard closes.
   - Not fixed: NIT 7 (a token replacement shows `apiKeySet: true → true` in the audit trail). Follow-up.
   - Reviewer's unverified points, recorded in ADR-0026: usage rows hold a hash of the token for benchmarks through the capture proxy; benchmark error text could echo a credential if an engine does. Not examined: ordering of two overlapping config-updates.
-- Residual risks: not yet exercised against a real token-protected engine. An engine started by hand does not get the token (by design after review).
+- Second adversarial review (fresh context, commits `c418722` and `22fbb5e`): `c418722` no findings; `22fbb5e` **BLOCK** on one point. The hub's existing poll-truth rule adopts a stopped setup as running when something answers its port, so the documented claim "an engine started by hand never receives the token" was false and its test did not drive that path. Resolved in the next commit by correcting the claim everywhere (ADR, API, CONFIGURATION, code comment) and testing the real path; the behaviour is kept and stated as an accepted risk in ADR-0026. Also fixed: no token while `stopping`; the config is re-sent on every status write (removes a pre-read race); loopback accepts `[::1]` and is case-insensitive. Left as unverified: ordering of overlapping config-updates; a token read failure in the hub sends the config without tokens until the next status write or hello.
+- Residual risks: not yet exercised against a real token-protected engine. The token goes to whatever answers the setup's port on its head while the setup is starting or running (ADR-0026).
 
 ## Completion summary
 
 - **Technical decisions:**
-  - A token is presented only while its setup is live, so a stopped setup's token is never sent to another engine or to whatever binds the port next.
+  - A token is presented only while its setup is starting or running. A setup adopted on poll truth counts as running.
   - The agent drops a token when its environment redirects the port to another host, and benchmarks get one only for loopback.
   - The probe wiring moved out of `main.ts` into `LlmProbeSet` so it can be tested.
 - **Known limitations:** the operator enters the token in the engine's configuration and in the setup; a duplicated setup does not inherit it.

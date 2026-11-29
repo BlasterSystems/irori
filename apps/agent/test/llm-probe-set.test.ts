@@ -100,6 +100,10 @@ describe("benchApiKey (IRI-185)", () => {
     expect(benchApiKey({ port: 8080 }, probes)).toBe("sk");
     expect(benchApiKey({ port: 8081, host: "127.0.0.1" }, probes)).toBeNull();
     expect(benchApiKey({ port: 8080, host: "localhost" }, probes)).toBe("sk");
+    expect(benchApiKey({ port: 8080, host: "LocalHost" }, probes)).toBe("sk");
+    expect(benchApiKey({ port: 8080, host: "[::1]" }, probes)).toBe("sk");
+    // Fail closed on everything else, including forms that merely look local.
+    for (const host of ["::1", "0.0.0.0", "127.0.0.2", "localhost."]) expect(benchApiKey({ port: 8080, host }, probes)).toBeNull();
     expect(benchApiKey({ port: 8080, host: "10.0.0.9" }, probes)).toBeNull();
     expect(benchApiKey({ port: 8080, host: 127 }, probes)).toBeNull();
     expect(benchApiKey({ port: "8080" }, probes)).toBeNull();

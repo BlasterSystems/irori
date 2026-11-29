@@ -29,7 +29,8 @@ This branch carries the two stories of epic IR-300, one commit per ticket. Resea
 - The token is stored encrypted and is write-only: nothing the hub serves or records contains it.
 - It is not passed to the start and stop scripts, and Irori does not check tokens from clients. The engine's own configuration stays the source of the token.
 - Visible ASCII without spaces, up to 512 characters. Typing "Bearer " in front is refused with a hint.
-- A token is presented only while its setup is live. Stopping the setup withdraws it, and an engine started by hand on that port does not receive it.
+- A token is presented only while its setup is starting or running. Stopping the setup withdraws it.
+- An engine started by hand on the setup's port is adopted as running by the hub and then receives the token too. The token goes to whatever answers that port on the head.
 - The agent sends a token only to its own node's engine; the hub attaches one only to a loopback target.
 - While editing, staging transfers saves the other fields early but never the token; the token changes only with the final Save.
 
@@ -74,6 +75,7 @@ This branch carries the two stories of epic IR-300, one commit per ticket. Resea
 
 ## Changelog
 
+- 2026-11-29: IR-302 / IRI-185 — second review: corrected the claim about hand-started engines (they are adopted and do receive the token), no token while stopping, config re-sent on every status write, stricter loopback test.
 - 2026-11-29: IR-302 / IRI-185 — review fixes: token presented only while its setup is live, config re-sent on every liveness change, loopback enforced on hub and agent, early edit save never touches the token.
 - 2026-11-29: IR-302 / IRI-185 — per-setup bearer token for Irori's probe and benchmarks (ADR-0026).
 - 2026-11-29: IR-301 / IRI-184 — review fixes: no save path sends a command that did not parse; wider control-character rule; hub and transport tests; rollback caveat.
