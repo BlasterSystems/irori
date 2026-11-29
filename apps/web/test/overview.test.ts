@@ -44,6 +44,9 @@ function port(overrides: Partial<LlmPortSnapshot> = {}): LlmPortSnapshot {
     engineMeta: null,
     tokens: null,
     probedAtMs: 1,
+    listener: null,
+    origin: "unknown",
+    originSetupId: null,
     ...overrides,
   };
 }

@@ -156,6 +156,9 @@ function fakeLlmPort(port: number, decodeTps: number): LlmPortSnapshot {
     itlP95Ms: null,
     engineMeta: null,
     probedAtMs: BASE_TS,
+    listener: null,
+    origin: "unknown",
+    originSetupId: null,
   };
 }
 

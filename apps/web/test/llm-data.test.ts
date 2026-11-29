@@ -31,6 +31,9 @@ function portFixture(overrides: Partial<LlmPortSnapshot> = {}): LlmPortSnapshot 
     itlP95Ms: 18.4,
     engineMeta: null,
     probedAtMs: 1_760_000_000_000,
+    listener: null,
+    origin: "unknown",
+    originSetupId: null,
     ...overrides,
   };
 }

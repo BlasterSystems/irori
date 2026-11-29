@@ -21,6 +21,25 @@ export type LlmBackend = z.infer<typeof llmBackendSchema>;
  * or /metrics where published; anything the engine does not publish is null
  * ("not detected"), never zero. Workers send detection-only probes.
  */
+/** IRI-189: who started the engine answering a probed port. */
+export const engineOriginSchema = z.enum(["irori", "external", "unknown"]);
+export type EngineOrigin = z.infer<typeof engineOriginSchema>;
+
+/** IRI-189: identity of the process listening on a probed port. */
+export const engineListenerSchema = z.object({
+  pid: z.number().int().positive(),
+  /** Process start time in clock ticks since boot (/proc/<pid>/stat field 22):
+   *  with the pid, it tells a restarted process from the one recorded. */
+  startTime: z.number().int().nonnegative(),
+  /** LISTEN socket inode — changes whenever a new listener binds the port. */
+  inode: z.number().int().nonnegative(),
+  /** systemd scope unit the process runs in (`irori-setup-…`), if any. */
+  scope: z.string().nullable().default(null),
+  /** Docker container id from the process's cgroup, if any. */
+  container: z.string().nullable().default(null),
+});
+export type EngineListener = z.infer<typeof engineListenerSchema>;
+
 export const llmPortSnapshotSchema = z.object({
   port: z.number().int().positive(),
   /** Probe target host — usually 127.0.0.1 (the agent's own node). */
@@ -51,6 +70,25 @@ export const llmPortSnapshotSchema = z.object({
     .nullable()
     .default(null),
   probedAtMs: z.number().nonnegative(),
+  /**
+   * IRI-189: the process listening on the port, resolved by the agent from
+   * procfs (LISTEN socket inode → owning pid). Identity only — never the
+   * command line or environment, which can hold secrets. null = nothing
+   * listens, or the agent could not resolve it.
+   */
+  listener: engineListenerSchema.nullable().default(null),
+  /**
+   * IRI-189: did Irori start the engine on this port?
+   *  - `irori`: the listener is in a setup's scope unit, is the agent's own
+   *    capture proxy for a setup, or is the identity the agent recorded when
+   *    that setup's start came up (daemonized and Docker recipes);
+   *  - `external`: a listener Irori did not start (e.g. started by hand,
+   *    even with the same model);
+   *  - `unknown`: no listener resolved, or an agent that predates IRI-189.
+   */
+  origin: engineOriginSchema.default("unknown"),
+  /** IRI-189: the setup whose engine it is, when `origin` is `irori`. */
+  originSetupId: z.string().min(1).nullable().default(null),
 });
 
 export type LlmPortSnapshot = z.infer<typeof llmPortSnapshotSchema>;

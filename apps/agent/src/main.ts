@@ -24,6 +24,7 @@ import { CaptureProxy } from "@irori/proxy";
 import { emitUsageSpan, initOtel, shutdownOtel } from "./otel.js";
 import { DEFAULT_LLM_CADENCE_MS, loadConfig } from "./config.js";
 import { benchApiKey, LlmProbeSet, mergeProbeTargets } from "./llm-probe-set.js";
+import { ListenerResolver, withProvenance } from "./provenance.js";
 import { AgentTransport, type LlmRuntimeConfig } from "./transport.js";
 import { selfBundleSha256Sync } from "./bundle.js";
 import { AGENT_VERSION } from "./version.js";
@@ -52,6 +53,8 @@ async function run(): Promise<void> {
   // One probe per host:port, each built with its port's bearer token
   // (IRI-185); see LlmProbeSet.
   const probes = new LlmProbeSet();
+  // IRI-189: who listens on each probed port (procfs, cached per socket inode).
+  const listeners = new ListenerResolver();
 
   /** Server assignment, extended by IRORI_LLM_TARGETS (env host wins per port). */
   function mergeLlmConfig(server: LlmRuntimeConfig): LlmRuntimeConfig {
@@ -391,7 +394,13 @@ async function run(): Promise<void> {
     onNetLive: (intervalMs, durationMs) => netLive.apply(intervalMs, durationMs),
     onDisconnect: () => netLive.stop(),
     collectLlm: async (detectOnly) =>
-      Promise.all(probes.all().map((probe) => probe.probe(detectOnly))),
+      // IRI-189/190: one LISTEN-table read per pass, then provenance (and,
+      // when the API would not say, the model from the listener's argv).
+      (async () => {
+        const raw = await Promise.all(probes.all().map((probe) => probe.probe(detectOnly)));
+        listeners.refresh();
+        return raw.map((snap) => withProvenance(snap, listeners, driver, process.pid, Date.now()));
+      })(),
     onLlmConfig: mergeLlmConfig,
     onJobRequest: (jobId, kind, params) => {
       if (!jobs.start(jobId, kind, params)) {
@@ -418,9 +427,29 @@ async function run(): Promise<void> {
       }
     },
     onBenchCancel: (runId) => benches.cancel(runId),
-    onSetupStart: (setupId, runId, scriptStart, scriptStop, env, modelPathName, capture, args) =>
-      driver.start(setupId, runId, scriptStart, scriptStop, env, modelPathName, capture, args),
+    onSetupStart: (setupId, runId, scriptStart, scriptStop, env, modelPathName, capture, args, servePort) =>
+      driver.start(setupId, runId, scriptStart, scriptStop, env, modelPathName, capture, args, servePort),
     onSetupStop: (setupId, gracefulMs) => driver.stop(setupId, gracefulMs),
+    // IRI-191: adopt the engine the hub saw on the serving port — refused when
+    // a different process holds the port by now.
+    onSetupAdopt: async (msg) => {
+      listeners.refresh();
+      const now = listeners.resolve(msg.servePort);
+      if (now === null) return { ok: false, error: `nothing listens on :${msg.servePort} any more` };
+      if (now.listener.pid !== msg.expect.pid || now.listener.startTime !== msg.expect.startTime) {
+        return { ok: false, error: `a different process now holds :${msg.servePort} — refresh and try again` };
+      }
+      return driver.adopt(
+        msg.setupId,
+        msg.runId,
+        msg.scriptStart,
+        msg.scriptStop,
+        msg.env,
+        { start: msg.scriptStartArgs, stop: msg.scriptStopArgs },
+        msg.servePort,
+        now.listener,
+      );
+    },
     onSetupStatus: (setupId) => driver.reportStatus(setupId),
     onSetupLogAttach: (setupId, lastSeq) => {
       for (const entry of driver.ring(setupId)) {

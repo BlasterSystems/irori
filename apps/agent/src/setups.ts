@@ -4,7 +4,8 @@ import { createServer, Socket } from "node:net";
 import { accessSync, appendFileSync, constants, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, existsSync, openSync, closeSync, readSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
-import type { BodyRetention, LogSource } from "@irori/core";
+import type { BodyRetention, EngineListener, LogSource } from "@irori/core";
+import { processStartTime, realProcFs, type ProvenanceRecord } from "./provenance.js";
 import { asCacheUser, CommandBuildError, type CacheUserCtx } from "./modelctl.js";
 import { runuserWrap } from "./cache-user.js";
 
@@ -175,12 +176,25 @@ interface DriverRecord {
   /** IR-149: next ring seq, persisted at every state write so seqs stay
    *  monotonic across agent restarts (the ServeView panel keys by seq). */
   nextSeq: number;
+  /** IRI-189: the setup's serving port as the hub sent it (absent on older
+   *  hubs and on records written before IRI-189). */
+  servePort?: number | null;
+  /** IRI-189: the process that came up on the serving port for this start —
+   *  how a daemonized or Docker engine (outside the scope) is still known to
+   *  be Irori's. Persisted so it survives agent restarts. */
+  listener?: EngineListener | null;
 }
 
 interface RingEntry {
   seq: number;
   line: string;
   ts: number;
+}
+
+/** IRI-189: the recorded listener process still runs (same pid AND start
+ *  time — a recycled pid is a different process). */
+function listenerAlive(listener: EngineListener): boolean {
+  return processStartTime(realProcFs, listener.pid) === listener.startTime;
 }
 
 /** Best-effort "is this process group alive" probe. */
@@ -374,6 +388,13 @@ export class SetupDriver {
         // tailing it from EOF and seed the seq counter monotonically.
         this.reattach(record);
         kept.push(record);
+      } else if (record.listener != null && listenerAlive(record.listener)) {
+        // IRI-189: a daemonized / Docker / adopted engine lives outside the
+        // recorded group. Its recorded listener still running is what makes it
+        // Irori's: keep the record (and so the provenance and the stop script)
+        // across the agent restart. Driver truth reports it stopped; the hub's
+        // probe truth keeps it running.
+        kept.push(record);
       } else {
         if (record.scopeUnit != null) scopeCandidates.push(record);
         else
@@ -517,6 +538,7 @@ export class SetupDriver {
     modelPathName: string | null,
     capture: { proxyPort: number; retention: BodyRetention | null } | null = null,
     args: { start: readonly string[]; stop: readonly string[] } = { start: [], stop: [] },
+    servePort: number | null = null,
   ): Promise<{ ok: boolean; error: string | null }> {
     const existing = this.records.get(setupId);
     if (existing && (this.children.has(setupId) || (existing.pgid !== null && groupAlive(existing.pgid)))) {
@@ -645,6 +667,8 @@ export class SetupDriver {
       runHome: wrap?.home ?? null,
       scopeUnit,
       nextSeq: 0,
+      servePort,
+      listener: null,
     };
     this.records.set(setupId, record);
     this.children.set(setupId, child);
@@ -1102,6 +1126,87 @@ export class SetupDriver {
     }
     void exitCode;
     void error;
+  }
+
+  /**
+   * IRI-191: take over an engine started outside Irori. Nothing is spawned:
+   * the record holds the setup's scripts (Stop runs the stop script) and the
+   * listener now on the serving port, so provenance reads it as this setup's.
+   */
+  adopt(
+    setupId: string,
+    runId: string,
+    scriptStart: string,
+    scriptStop: string,
+    env: Record<string, string>,
+    args: { start: readonly string[]; stop: readonly string[] },
+    servePort: number,
+    listener: EngineListener,
+  ): { ok: boolean; error: string | null } {
+    const existing = this.records.get(setupId);
+    if (existing && (this.children.has(setupId) || (existing.pgid !== null && groupAlive(existing.pgid)))) {
+      return { ok: false, error: "setup is already running" };
+    }
+    if (!isExecutable(scriptStop)) return { ok: false, error: `stop script is not executable: ${scriptStop} (test -x failed)` };
+    let wrap: ServeWrap | null = null;
+    try {
+      wrap = this.resolveServeWrap();
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+    this.mkLogDir();
+    const logPath = join(this.deps.stateDir, LOG_DIR, `${setupId}-${runId}.log`);
+    this.logPaths.set(setupId, logPath);
+    this.runIds.set(setupId, runId);
+    const record: DriverRecord = {
+      setupId,
+      runId,
+      scriptStart,
+      scriptStop,
+      scriptStartArgs: [...args.start],
+      scriptStopArgs: [...args.stop],
+      env: { ...env },
+      // Never a group to signal: the engine is not ours to kill by pgid.
+      pid: null,
+      pgid: null,
+      startedAt: Date.now(),
+      logPath,
+      proxyPort: null,
+      enginePort: null,
+      retention: null,
+      runUser: wrap?.user ?? null,
+      runHome: wrap?.home ?? null,
+      scopeUnit: null,
+      nextSeq: this.seqs.get(setupId) ?? 0,
+      servePort,
+      listener,
+    };
+    this.records.set(setupId, record);
+    if (!this.seqs.has(setupId)) this.seqs.set(setupId, 0);
+    this.persist([...this.records.values()]);
+    this.pushLog(setupId, `driver: adopted the engine on :${servePort} (pid ${listener.pid}), started outside Irori — Stop runs this setup's stop script`);
+    return { ok: true, error: null };
+  }
+
+  /** IRI-189: what provenance needs from every live driver record. */
+  provenanceRecords(): ProvenanceRecord[] {
+    return [...this.records.values()].map((r) => ({
+      setupId: r.setupId,
+      servePort: r.servePort ?? null,
+      proxyPort: r.proxyPort,
+      enginePort: r.enginePort,
+      scopeUnit: r.scopeUnit,
+      startedAt: r.startedAt,
+      listener: r.listener ?? null,
+    }));
+  }
+
+  /** IRI-189: remember the process that came up for this start. */
+  recordListener(setupId: string, listener: EngineListener): void {
+    const record = this.records.get(setupId);
+    if (record === undefined) return;
+    record.listener = listener;
+    this.persist([...this.records.values()]);
   }
 
   private persist(records: DriverRecord[]): void {

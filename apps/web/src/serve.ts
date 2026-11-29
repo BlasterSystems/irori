@@ -101,6 +101,14 @@ export async function startSetup(id: string, signal?: AbortSignal): Promise<Setu
   return parseSetup((body as { setup: unknown }).setup);
 }
 
+/** IRI-191: take over the engine started outside Irori on the setup's port. */
+export async function adoptSetup(id: string, signal?: AbortSignal): Promise<SetupInfo> {
+  const res = await fetch(`/api/v1/setups/${encodeURIComponent(id)}/adopt`, { method: "POST", signal });
+  const body: unknown = await res.json();
+  if (!res.ok) throw new Error(errorMessage(body) ?? `adopt failed: HTTP ${res.status}`);
+  return parseSetup((body as { setup: unknown }).setup);
+}
+
 export async function stopSetup(id: string, signal?: AbortSignal): Promise<SetupInfo> {
   const res = await fetch(`/api/v1/setups/${encodeURIComponent(id)}/stop`, { method: "POST", signal });
   const body: unknown = await res.json();
@@ -348,7 +356,19 @@ export interface RunningEngineRow {
   decodeTps: number | null;
   managedSetupId: string | null;
   managedName: string | null;
+  /** IRI-189: who started it, as the node's agent reports (`unknown` from
+   *  older agents). */
+  origin: EngineOriginView;
+  /** IRI-191: for an engine started outside Irori, the stopped setup on that
+   *  head port that declares its model — the one Adopt would take it over. */
+  adoptSetupId: string | null;
+  adoptName: string | null;
 }
+
+export type EngineOriginView = "irori" | "external" | "unknown";
+
+/** Probe fields provenance reads (absent on older payloads). */
+type ProbePortProvenance = { origin?: EngineOriginView; originSetupId?: string | null };
 
 /**
  * IR-152: the "Running now" section — every probe-detected engine on every
@@ -357,7 +377,7 @@ export interface RunningEngineRow {
  * hero for exactly the engines this lists.
  */
 export function runningEnginesFromProbes(
-  probes: Array<{ nodeId: string; ports: Array<{ port: number; detected: boolean; backend: string; model: string | null; decodeTps: number | null }> }>,
+  probes: Array<{ nodeId: string; ports: Array<{ port: number; detected: boolean; backend: string; model: string | null; decodeTps: number | null } & ProbePortProvenance> }>,
   nodes: Array<{ id: string; name: string }>,
   // IR-155: status/lastStartedAt are optional so callers that only know the
   // identity fields keep compiling; without them attribution falls back to the
@@ -380,7 +400,12 @@ export function runningEnginesFromProbes(
       const candidates = setups.filter((s) => s.headNodeId === probe.nodeId && s.port === p.port);
       // IRI-187: and the engine's model names its setup first — a hand-started
       // engine is never labelled with whichever setup ran on the port last.
-      const managed = pickPortOwner(candidates, p.model);
+      const managed = pickPortOwner(candidates, p.model, p);
+      const origin = p.origin ?? "unknown";
+      const adopt =
+        origin === "external"
+          ? candidates.find((c) => c.model !== undefined && (c.status === "stopped" || c.status === "failed") && modelIdMatches(p.model, c.model)) ?? null
+          : null;
       rows.push({
         key,
         nodeId: probe.nodeId,
@@ -391,6 +416,9 @@ export function runningEnginesFromProbes(
         decodeTps: p.decodeTps,
         managedSetupId: managed?.id ?? null,
         managedName: managed?.name ?? null,
+        origin,
+        adoptSetupId: adopt?.id ?? null,
+        adoptName: adopt?.name ?? null,
       });
     }
   }
@@ -562,6 +590,21 @@ export function setupSubline(setup: SetupInfo): string {
   return "";
 }
 
+/**
+ * IRI-191: a stopped setup whose port answers an engine started outside
+ * Irori that serves the setup's own model — the card says so and offers
+ * Adopt. null otherwise.
+ */
+export function externalEngineFor(
+  setup: Pick<SetupInfo, "headNodeId" | "port" | "model" | "status">,
+  headLlm: Map<string, { ports: Array<{ port: number; detected: boolean; model: string | null } & ProbePortProvenance> } | null>,
+): { model: string } | null {
+  if (setup.status !== "stopped" && setup.status !== "failed") return null;
+  const port = headLlm.get(setup.headNodeId)?.ports.find((p) => p.port === setup.port);
+  if (port === undefined || !port.detected || port.origin !== "external" || !modelIdMatches(port.model, setup.model)) return null;
+  return { model: port.model ?? setup.model };
+}
+
 /** A candidate row declaring an engine on a head port (subset of SetupInfo). */
 type PortCandidate = { id: string; name: string; headNodeId: string; port: number; status?: string; lastStartedAt?: string | null; model?: string };
 
@@ -573,8 +616,18 @@ type PortCandidate = { id: string; name: string; headNodeId: string; port: numbe
  * that pass identity fields only (no start evidence) name the first candidate,
  * as before.
  */
-function pickPortOwner(candidates: readonly PortCandidate[], probeModel: string | null): PortCandidate | null {
+function pickPortOwner(
+  candidates: readonly PortCandidate[],
+  probeModel: string | null,
+  provenance: ProbePortProvenance = {},
+): PortCandidate | null {
   if (candidates.length === 0) return null;
+  // IRI-191: the agent's word on who launched it comes first.
+  if (provenance.origin === "irori") {
+    const launched = candidates.find((c) => c.id === provenance.originSetupId);
+    if (launched !== undefined) return launched;
+  }
+  if (provenance.origin === "external") return null;
   const evidence = candidates.some((c) => c.lastStartedAt !== undefined || c.model !== undefined);
   if (!evidence) return candidates[0]!;
   return pickPortEngineOwner(probeModel, candidates, (c) => ({
@@ -716,7 +769,11 @@ export function ownsProbePort(
   setup: PortRow & { model?: string },
   setups: readonly (PortRow & { model?: string })[],
   probeModel?: string | null,
+  provenance: ProbePortProvenance = {},
 ): boolean {
+  // IRI-191: the agent's word on who launched it comes first.
+  if (provenance.origin === "irori" && provenance.originSetupId != null) return provenance.originSetupId === setup.id;
+  if (provenance.origin === "external") return false;
   if (probeModel === undefined) return portRival(setup, setups) === null;
   const onPort = setups.filter((s) => s.headNodeId === setup.headNodeId && s.port === setup.port);
   if (!onPort.some((s) => s.id === setup.id)) onPort.push(setup);

@@ -782,6 +782,22 @@ guarantees callers rely on, kept current when behavior changes. Last updated
   naming what answers. While its driver may be live, another engine on its
   port reads `health: "foreign"`. Start checks the probe only when its last
   pass is under 15 s old.
+- **Engine provenance and Adopt** (IRI-189/190/191, ADR-0028): each LLM port
+  snapshot (`GET /api/v1/nodes/:id/llm`, SSE `llm`) carries `listener`
+  (`{pid, startTime, inode, scope, container}` or null), `origin`
+  (`irori` | `external` | `unknown`) and `originSetupId`. Older agents report
+  `unknown`. With `irori` the named setup owns the engine whatever the model
+  ids say; an `external` engine belongs to no setup. When the engine's API
+  gives no model (a 401), the agent fills `model` from the listener's command
+  line; nothing else from the command line leaves the node.
+  `POST /api/v1/setups/:id/adopt` takes over an engine started outside Irori:
+  the setup must be stopped, its port must answer an `external` engine serving
+  its model in a pass under 15 s old, no sibling may be live there, and the
+  head's agent must report the `provenance` capability. Otherwise `409` with
+  the reason; `404` for an unknown setup. On success → `200 {setup}`, running
+  and healthy. Nothing is spawned; Stop then runs the setup's stop script.
+  Start refuses a port held by an external engine (`… started outside Irori —
+  adopt it from this setup, or stop it first`).
 - **Script arguments** (IRI-184): `POST /api/v1/setups` and
   `PATCH /api/v1/setups/:id` accept `scriptStartArgs` and `scriptStopArgs`,
   ordered string arrays passed to the script as separate arguments (default

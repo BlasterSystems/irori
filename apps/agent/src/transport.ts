@@ -1,6 +1,6 @@
 import { WebSocket } from "ws";
 import { serverMsgSchema } from "@irori/core";
-import type { AgentMsg, AgentServerMsg, BenchType, NetRatesMsg, BodyRetention, HardwareSnapshot, LlmEvent, LlmPortSnapshot, LogEvent, ServerMsg, UsageRequest } from "@irori/core";
+import type { AgentMsg, AgentServerMsg, BenchType, NetRatesMsg, BodyRetention, HardwareSnapshot, LlmEvent, LlmPortSnapshot, LogEvent, ServerMsg, SetupAdoptMsg, UsageRequest } from "@irori/core";
 
 /** Bound on snapshots queued while the connection is down (drop-oldest). */
 export const MAX_BUFFERED_SNAPSHOTS = 500;
@@ -81,8 +81,11 @@ export interface AgentTransportOptions {
     modelPathName: string | null,
     capture: { proxyPort: number; retention: BodyRetention | null } | null,
     args: { start: string[]; stop: string[] },
+    servePort: number | null,
   ) => Promise<{ ok: boolean; error: string | null }>;
   onSetupStop?: (setupId: string, gracefulMs: number) => Promise<{ ok: boolean; error: string | null }>;
+  /** IRI-191: take over an engine started outside Irori (resolves to an ack). */
+  onSetupAdopt?: (msg: SetupAdoptMsg) => Promise<{ ok: boolean; error: string | null }>;
   onSetupStatus?: (setupId: string) => void;
   onSetupLogAttach?: (setupId: string, lastSeq: number) => void;
   onSetupValidate?: (validateId: string, scripts: string[]) => void;
@@ -139,8 +142,10 @@ export class AgentTransport {
     modelPathName: string | null,
     capture: { proxyPort: number; retention: BodyRetention | null } | null,
     args: { start: string[]; stop: string[] },
+    servePort: number | null,
   ) => Promise<{ ok: boolean; error: string | null }>;
   private readonly onSetupStop?: (setupId: string, gracefulMs: number) => Promise<{ ok: boolean; error: string | null }>;
+  private readonly onSetupAdopt?: (msg: SetupAdoptMsg) => Promise<{ ok: boolean; error: string | null }>;
   private readonly onSetupStatus?: (setupId: string) => void;
   private readonly onSetupLogAttach?: (setupId: string, lastSeq: number) => void;
   private readonly onSetupValidate?: (validateId: string, scripts: string[]) => void;
@@ -210,6 +215,7 @@ export class AgentTransport {
     this.onBenchRun = options.onBenchRun;
     this.onBenchCancel = options.onBenchCancel;
     this.onSetupStart = options.onSetupStart;
+    this.onSetupAdopt = options.onSetupAdopt;
     this.onSetupStop = options.onSetupStop;
     this.onSetupStatus = options.onSetupStatus;
     this.onSetupLogAttach = options.onSetupLogAttach;
@@ -438,6 +444,8 @@ export class AgentTransport {
         ...(this.getScopeIsolation?.() ? { scopeIsolation: true } : {}),
         // IRI-184: this build passes script arguments to setup scripts.
         scriptArgs: true,
+        // IRI-189/191: snapshots carry provenance; setup-adopt is handled.
+        provenance: true,
         // IR-260: the running bundle's hash — absent on dev runs from
         // sources and on unreadable files; the hub then renders "unknown".
         ...(this.bundleSha256 !== null ? { bundleSha256: this.bundleSha256 } : {}),
@@ -511,12 +519,12 @@ export class AgentTransport {
         this.onBenchCancel?.(parsed.data.runId);
         break;
       case "setup-start": {
-        const { setupId, runId, scriptStart, scriptStop, scriptStartArgs, scriptStopArgs, env, modelPathName, capture } = parsed.data;
+        const { setupId, runId, scriptStart, scriptStop, scriptStartArgs, scriptStopArgs, env, modelPathName, capture, servePort } = parsed.data;
         if (this.onSetupStart === undefined) {
           this.sendAgentMsg({ type: "setup-ack", setupId, ok: false, error: "agent does not support setups" });
           break;
         }
-        void this.onSetupStart(setupId, runId, scriptStart, scriptStop, env, modelPathName, capture, { start: scriptStartArgs, stop: scriptStopArgs })
+        void this.onSetupStart(setupId, runId, scriptStart, scriptStop, env, modelPathName, capture, { start: scriptStartArgs, stop: scriptStopArgs }, servePort ?? null)
           .then((result) => this.sendAgentMsg({ type: "setup-ack", setupId, ok: result.ok, error: result.error }))
           .catch((err: unknown) =>
             this.sendAgentMsg({
@@ -525,6 +533,19 @@ export class AgentTransport {
               ok: false,
               error: err instanceof Error ? err.message : String(err),
             }),
+          );
+        break;
+      }
+      case "setup-adopt": {
+        const msg = parsed.data;
+        if (this.onSetupAdopt === undefined) {
+          this.sendAgentMsg({ type: "setup-ack", setupId: msg.setupId, ok: false, error: "agent does not support adopting engines" });
+          break;
+        }
+        void this.onSetupAdopt(msg)
+          .then((result) => this.sendAgentMsg({ type: "setup-ack", setupId: msg.setupId, ok: result.ok, error: result.error }))
+          .catch((err: unknown) =>
+            this.sendAgentMsg({ type: "setup-ack", setupId: msg.setupId, ok: false, error: err instanceof Error ? err.message : String(err) }),
           );
         break;
       }

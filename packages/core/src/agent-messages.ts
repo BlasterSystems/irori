@@ -6,7 +6,7 @@ import { IPV4_RE, NET_IFACE_RE } from "./network-topology.js";
 import { netLiveMsgSchema, netRatesMsgSchema } from "./network.js";
 import { engineApiKeySchema, llmMsgSchema } from "./llm.js";
 import { benchRunRequestMsgSchema, benchCancelRequestMsgSchema } from "./bench.js";
-import { jobRequestMsgSchema, jobCancelMsgSchema, catalogRequestMsgSchema, setupAckMsgSchema, setupStartMsgSchema, setupStopMsgSchema, setupStatusMsgSchema, setupLogAttachMsgSchema, setupValidateMsgSchema, clocksGetMsgSchema, clocksSetMsgSchema, nodeShutdownMsgSchema } from "./job-messages.js";
+import { jobRequestMsgSchema, jobCancelMsgSchema, catalogRequestMsgSchema, setupAckMsgSchema, setupStartMsgSchema, setupAdoptMsgSchema, setupStopMsgSchema, setupStatusMsgSchema, setupLogAttachMsgSchema, setupValidateMsgSchema, clocksGetMsgSchema, clocksSetMsgSchema, nodeShutdownMsgSchema } from "./job-messages.js";
 import { usageBatchAckMsgSchema } from "./usage.js";
 import { logBatchAckMsgSchema } from "./logs.js";
 
@@ -34,6 +34,10 @@ export const helloMsgSchema = z.object({
    *  scripts. Absent = not capable (old agents) — the hub refuses to start a
    *  setup with arguments there instead of running the script without them. */
   scriptArgs: z.boolean().optional(),
+  /** IRI-189/191: the agent reports engine provenance on its LLM snapshots
+   *  and handles `setup-adopt`. Absent = not capable: the hub refuses Adopt
+   *  there and keeps the IRI-187 ownership rule. */
+  provenance: z.boolean().optional(),
   /** IR-260: sha256 hex of the agent's own bundle file (argv[1]). Absent on
    *  pre-IR-260 agents and when the bundle cannot be located — the hub then
    *  reports the node's bundle state as unknown. */
@@ -138,6 +142,7 @@ export const serverMsgSchema = z.discriminatedUnion("type", [
   benchRunRequestMsgSchema,
   benchCancelRequestMsgSchema,
   setupStartMsgSchema,
+  setupAdoptMsgSchema,
   setupStopMsgSchema,
   setupStatusMsgSchema,
   setupLogAttachMsgSchema,

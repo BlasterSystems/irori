@@ -409,6 +409,49 @@ describe("SetupDriver", () => {
     expect(existsSync(join(dir, "pwned"))).toBe(false);
   });
 
+  it("adopts an engine started outside Irori: no spawn, its listener recorded, Stop runs the stop script (IRI-191)", async () => {
+    const { driver, dir } = makeHarness();
+    const stopped = join(dir, "stopped");
+    const stop = script(dir, "stop.sh", `touch "${stopped}"`);
+    const start = script(dir, "start.sh", `exit 0`);
+    const listener = { pid: 999_999, startTime: 1, inode: 5, scope: null, container: null };
+    // A missing stop script refuses.
+    expect(driver.adopt(ID, RUN, start, "/nonexistent/stop.sh", {}, { start: [], stop: [] }, 8081, listener).ok).toBe(false);
+    expect(driver.adopt(ID, RUN, start, stop, {}, { start: [], stop: [] }, 8081, listener)).toEqual({ ok: true, error: null });
+    expect(driver.provenanceRecords()).toEqual([expect.objectContaining({ setupId: ID, servePort: 8081, listener })]);
+    expect(driver.ring(ID).some((e) => e.line.includes("adopted the engine on :8081"))).toBe(true);
+    // Stop runs the setup's stop script and drops the record.
+    expect((await driver.stop(ID, 5000)).ok).toBe(true);
+    expect(existsSync(stopped)).toBe(true);
+    expect(driver.provenanceRecords()).toEqual([]);
+  });
+
+  it("keeps the serving port and the recorded listener across an agent restart (IRI-189)", async () => {
+    const dir = makeDir();
+    const service = script(dir, "service.sh", `if [ "$1" = start ]; then sleep 60; fi`);
+    const mk = (): SetupDriver => {
+      const driver = new SetupDriver({
+        scope: noScope,
+        stateDir: dir,
+        modelctlPath: "/nonexistent-modelctl",
+        events: { onEvent: () => {}, onLog: () => {} },
+        log: () => {},
+      });
+      driver.init();
+      return driver;
+    };
+    const first = mk();
+    expect((await first.start(ID, RUN, service, service, {}, null, null, { start: ["start"], stop: ["stop"] }, 8081)).ok).toBe(true);
+    expect(first.provenanceRecords()).toEqual([expect.objectContaining({ setupId: ID, servePort: 8081, listener: null })]);
+    const listener = { pid: 4242, startTime: 7, inode: 99, scope: null, container: "abc123def456" };
+    first.recordListener(ID, listener);
+    // A recordListener for a setup with no record is a no-op.
+    first.recordListener(UUID3, listener);
+    const second = mk();
+    expect(second.provenanceRecords()).toEqual([expect.objectContaining({ setupId: ID, servePort: 8081, listener })]);
+    expect((await second.stop(ID, 5000)).ok).toBe(true);
+  });
+
   it("a restarted agent stops a run with its recorded stop arguments; older records read as none (IRI-184)", async () => {
     const dir = makeDir();
     const seen = join(dir, "argv.log");
