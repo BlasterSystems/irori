@@ -50,9 +50,9 @@ Option 4.
 2. **Write-only.** Create and patch accept `apiKey` (a string replaces, `null` clears, absent keeps). Every read exposes only `apiKeySet`. The token is not in SSE events, the audit summary, job params or bench configs.
 3. **Shape.** Visible ASCII without spaces, at most 512 characters. It becomes an HTTP header value, so a space or a line break is refused at the contract.
 4. **Delivery.** `config-update.llmPorts[]` gains an optional `apiKey` per port. This follows the HF-token rule: secrets ride `config-update`, never a job or bench frame.
-5. **Which token a port gets.** The token of the setup that owns the port on that head: the one started most recently, or, when none on that port ever started, the one saved most recently. A port whose owner has no token gets none. The hub re-sends the config when a token is set, replaced, cleared, moved to another port, when its setup is removed, and when a setup on that port starts.
+5. **When a token is presented.** Only while its setup is live (starting, running or stopping). A stopped setup's token is withdrawn from the agent, so it is not offered to whatever binds the port next, and stopped setups that share a port never lend each other a token. The hub re-sends the head's config whenever a setup on a port that has a token moves into or out of a live status, and when a token is set, replaced or cleared or its setup changes port. Rows that predate the one-live-setup-per-port rule can share a port while live: the most recent start wins.
 6. **Agent.** A probe is built with its port's token and replaced when the token changes. Benchmarks take the token of their target port from the same table. The agent holds tokens in memory only.
-7. **Loopback only.** A token goes to the node's own engine. If the agent's environment redirects a port to another host, the token is dropped for that port, and a benchmark naming a non-loopback host gets none.
+7. **Loopback only.** A token goes to the node's own engine. The hub attaches a token only to an assignment whose host is loopback; the agent keeps it only while the final probe target is loopback (so an environment override to another host drops it); a benchmark naming a non-loopback host gets none.
 8. **Failure.** A token that cannot be decrypted (rotated hub key, damaged envelope) is skipped and logged without its envelope; the setup then behaves as if it had none until the operator re-enters it.
 
 Out of scope: Irori does not check tokens presented by clients at the capture proxy, and it does not export the token to the start and stop scripts. The engine's own configuration remains the source of the token.
@@ -74,7 +74,10 @@ Out of scope: Irori does not check tokens presented by clients at the capture pr
 ### Risks and mitigations
 
 - **The token crosses the agent WebSocket.** It is as exposed as the HF token and the agent's own token. Agents behind a TLS proxy use `wss://`; on the plain LAN link the homelab trust model of ADR-0002 applies.
-- **A token sent to the wrong engine.** The owner rule gives a port one token, and the hub re-sends the config whenever the owner changes. The loopback rule keeps it on the node.
+- **A token sent to the wrong engine.** A token is presented only while its own setup is live, and the loopback rule keeps it on the node. What remains: while the setup is live, anything that takes over its port on that node (the engine crashed and another local process bound the port) receives the header until the hub marks the setup stopped or failed.
+- **An engine started by hand.** A setup that Irori never started stays stopped, so its token is not presented and the engine is detected without its model. Start the engine through the setup.
+- **Usage rows.** A benchmark through the capture proxy records the sha256 of the presented token as the client key hash (IR-55), like any client's. The token itself is not stored.
+- **Benchmark errors.** A failed benchmark stores the first 200 characters of the engine's error body. An engine that echoes the presented credential in an error would put it there.
 - **An agent that predates the field** drops it. Its setups read as they do today, with no error.
 - **Probes through the capture proxy.** The proxy forwards the header unchanged to the loopback engine; captured requests store only a hash of a presented token (IR-55).
 - **Leak through logs.** The agent's change-detection key and log lines use `host:port` only. Tests assert the token is absent from setup reads and the stored row.
@@ -83,7 +86,7 @@ Out of scope: Irori does not check tokens presented by clients at the capture pr
 
 Implemented in IR-302 (IRI-185): migration `0033_setup_api_key`, `engineApiKeySchema` in core, `engineApiKeys` in the setups service, `getEngineApiKeys` in the hub, `LlmProbeSet` in the agent, and the wizard field.
 
-Evidence: unit tests for the contract, the encrypted row, the owner rule, the config-update frame, probe rebuild on change, and the loopback rule. Acceptance needs a token-protected engine on the fleet reaching `healthy` and completing a benchmark.
+Evidence: unit tests for the contract, the encrypted row, the live-only rule, the config-update frame, probe rebuild on change, and the loopback rule. Acceptance needs a token-protected engine on the fleet reaching `healthy` and completing a benchmark.
 
 ## Revisit triggers
 

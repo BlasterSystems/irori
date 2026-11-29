@@ -29,8 +29,9 @@ This branch carries the two stories of epic IR-300, one commit per ticket. Resea
 - The token is stored encrypted and is write-only: nothing the hub serves or records contains it.
 - It is not passed to the start and stop scripts, and Irori does not check tokens from clients. The engine's own configuration stays the source of the token.
 - Visible ASCII without spaces, up to 512 characters. Typing "Bearer " in front is refused with a hint.
-- When several setups describe one head port, the port presents the token of the setup started most recently, or saved most recently if none started.
-- The agent sends a token only to its own node's engine.
+- A token is presented only while its setup is live. Stopping the setup withdraws it, and an engine started by hand on that port does not receive it.
+- The agent sends a token only to its own node's engine; the hub attaches one only to a loopback target.
+- While editing, staging transfers saves the other fields early but never the token; the token changes only with the final Save.
 
 - Arguments are words split on whitespace. Single or double quotes keep a word together. Nothing else is special: no shell runs the script, so `$VAR`, `;` and `*` are passed as written.
 - At most 16 arguments per command, 256 characters each, no control characters.
@@ -66,13 +67,14 @@ This branch carries the two stories of epic IR-300, one commit per ticket. Resea
 ## Verification
 
 - `pnpm build`: passed.
-- `IRORI_TEST_DATABASE_URL=postgres://postgres@127.0.0.1:54347/postgres pnpm test` against a disposable Postgres 17: core 171, db 16, proxy 24, web 639, agent 424, server 590, all passed.
+- `IRORI_TEST_DATABASE_URL=postgres://postgres@127.0.0.1:54347/postgres pnpm test` against a disposable Postgres 17: core 171, db 16, proxy 24, web 639, agent 425, server 593, all passed.
 - Server tests read the stored row and every setup read path and find no token; the agent test asserts the bearer header on every probe request.
 - The agent test runs a real script with `start "two words" "$(touch pwned)" "*"` and reads back four untouched arguments; no `pwned` file appears.
 - `pnpm lint` fails on `main` with 71 existing errors; the changed files add none.
 
 ## Changelog
 
+- 2026-11-29: IR-302 / IRI-185 — review fixes: token presented only while its setup is live, config re-sent on every liveness change, loopback enforced on hub and agent, early edit save never touches the token.
 - 2026-11-29: IR-302 / IRI-185 — per-setup bearer token for Irori's probe and benchmarks (ADR-0026).
 - 2026-11-29: IR-301 / IRI-184 — review fixes: no save path sends a command that did not parse; wider control-character rule; hub and transport tests; rollback caveat.
 - 2026-11-29: IR-301 / IRI-184 — start and stop commands accept arguments.

@@ -80,6 +80,17 @@ describe("mergeProbeTargets (IRI-185)", () => {
       { host: "10.0.0.9", port: 8080 },
     ]);
   });
+
+  it("treats both loopback spellings as this node, and drops a token the hub assigned to another host", () => {
+    expect(mergeProbeTargets([{ host: "127.0.0.1", port: 8080, apiKey: "sk" }], [{ host: "localhost", port: 8080 }])).toEqual([
+      { host: "localhost", port: 8080, apiKey: "sk" },
+    ]);
+    expect(mergeProbeTargets([{ host: "10.0.0.9", port: 8080, apiKey: "sk" }], [])).toEqual([{ host: "10.0.0.9", port: 8080 }]);
+    // …even when the environment then points the port back at this node.
+    expect(mergeProbeTargets([{ host: "10.0.0.9", port: 8080, apiKey: "sk" }], [{ host: "127.0.0.1", port: 8080 }])).toEqual([
+      { host: "127.0.0.1", port: 8080 },
+    ]);
+  });
 });
 
 describe("benchApiKey (IRI-185)", () => {
@@ -88,7 +99,9 @@ describe("benchApiKey (IRI-185)", () => {
     expect(benchApiKey({ port: 8080, host: "127.0.0.1" }, probes)).toBe("sk");
     expect(benchApiKey({ port: 8080 }, probes)).toBe("sk");
     expect(benchApiKey({ port: 8081, host: "127.0.0.1" }, probes)).toBeNull();
+    expect(benchApiKey({ port: 8080, host: "localhost" }, probes)).toBe("sk");
     expect(benchApiKey({ port: 8080, host: "10.0.0.9" }, probes)).toBeNull();
+    expect(benchApiKey({ port: 8080, host: 127 }, probes)).toBeNull();
     expect(benchApiKey({ port: "8080" }, probes)).toBeNull();
   });
 });

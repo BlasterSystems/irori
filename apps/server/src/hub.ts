@@ -27,6 +27,7 @@ import { randomUUID } from "node:crypto";
 import type { NodeStore } from "@irori/db";
 import type { LlmStore } from "./llm-store.js";
 import { nodeLlmAssignments } from "./llm-store.js";
+import { isLoopbackHost } from "@irori/core";
 import type { LlmRingEntry, Rings } from "./rings.js";
 import type { SseHub } from "./sse.js";
 import { log } from "./logger.js";
@@ -223,7 +224,9 @@ export function createAgentHub(deps: AgentHubDeps): AgentHub {
       return new Map<number, string>();
     });
     return assignments.map((a) => {
-      const apiKey = keys.get(a.port);
+      // A token is for the node's own engine: an assignment that names any
+      // other host never carries one.
+      const apiKey = isLoopbackHost(a.host) ? keys.get(a.port) : undefined;
       return apiKey === undefined ? a : { ...a, apiKey };
     });
   };

@@ -567,6 +567,10 @@ function onCaptureToggle(): void {
 function closeWizard(): void {
   wizardOpen.value = false;
 }
+// IRI-185: a typed token does not outlive the wizard, however it closes.
+watch(wizardOpen, (open) => {
+  if (!open) wizard.value.apiKey = "";
+});
 
 const STEPS = ["Type", "Model", "Scripts", "Placement", "Review"];
 
@@ -800,7 +804,12 @@ async function ensureCreated(): Promise<SetupInfo> {
   if (wizard.value.editId !== null) {
     // Edit: transfers run against the EXISTING setup — patch it with the
     // wizard's values first so the plan matches what will be saved.
-    const patched = await patchSetup(wizard.value.editId, wizardInput());
+    // IRI-185 (review): never the token here. This patch happens before the
+    // operator confirms on Review, and a removed token cannot be read back —
+    // the token changes only with the final Save.
+    const { apiKey: _held, ...withoutToken } = wizardInput();
+    void _held;
+    const patched = await patchSetup(wizard.value.editId, withoutToken);
     created.value = patched;
     return patched;
   }

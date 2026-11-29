@@ -1,3 +1,4 @@
+import { isLoopbackHost } from "@irori/core";
 import { LlmPortProbe } from "./llm-probe.js";
 
 /** One port to probe, with the bearer token to present there (if any). */
@@ -65,22 +66,25 @@ export class LlmProbeSet {
 /**
  * Server assignment extended by the agent's own IRORI_LLM_TARGETS (the env
  * host wins per port). A token belongs to the hub's assignment for that port
- * and follows it only while the probe still targets this node itself: a port
- * the operator pointed at another host through the environment never
- * receives a token the hub issued for a local engine.
+ * and is kept only while the probe targets this node itself: a port the hub
+ * or the environment points at another host never carries a token issued for
+ * a local engine.
  */
 export function mergeProbeTargets(
   server: readonly ProbeTarget[],
   envTargets: ReadonlyArray<{ host: string; port: number }>,
 ): ProbeTarget[] {
-  const byPort = new Map<number, ProbeTarget>();
-  for (const p of server) byPort.set(p.port, p.apiKey === undefined ? { host: p.host, port: p.port } : { host: p.host, port: p.port, apiKey: p.apiKey });
-  for (const t of envTargets) {
-    const assigned = byPort.get(t.port);
-    const keep = assigned?.apiKey !== undefined && assigned.host === t.host;
-    byPort.set(t.port, keep ? { host: t.host, port: t.port, apiKey: assigned.apiKey } : { host: t.host, port: t.port });
+  const hostByPort = new Map<number, string>();
+  const keyByPort = new Map<number, string>();
+  for (const p of server) {
+    hostByPort.set(p.port, p.host);
+    if (p.apiKey !== undefined && isLoopbackHost(p.host)) keyByPort.set(p.port, p.apiKey);
   }
-  return [...byPort.values()];
+  for (const t of envTargets) hostByPort.set(t.port, t.host);
+  return [...hostByPort].map(([port, host]) => {
+    const apiKey = isLoopbackHost(host) ? keyByPort.get(port) : undefined;
+    return apiKey === undefined ? { host, port } : { host, port, apiKey };
+  });
 }
 
 /**
@@ -91,6 +95,6 @@ export function mergeProbeTargets(
  */
 export function benchApiKey(config: Record<string, unknown>, probes: Pick<LlmProbeSet, "apiKeyFor">): string | null {
   const host = config.host;
-  if (host !== undefined && host !== "127.0.0.1" && host !== "localhost") return null;
+  if (host !== undefined && (typeof host !== "string" || !isLoopbackHost(host))) return null;
   return typeof config.port === "number" ? probes.apiKeyFor(config.port) : null;
 }

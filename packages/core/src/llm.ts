@@ -90,6 +90,12 @@ export const engineApiKeySchema = z
   .max(MAX_ENGINE_API_KEY_LENGTH)
   .regex(/^[\x21-\x7e]+$/, "the token may only contain visible ASCII characters, without spaces");
 
+/** The node itself, as a probe or benchmark target. Engine bearer tokens are
+ *  sent to these hosts only (ADR-0026). */
+export function isLoopbackHost(host: string): boolean {
+  return host === "127.0.0.1" || host === "localhost" || host === "::1";
+}
+
 /** Per-port probe assignment delivered via config-update. */
 export const llmPortAssignmentSchema = z.object({
   port: z.number().int().positive(),

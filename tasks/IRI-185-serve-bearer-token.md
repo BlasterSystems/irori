@@ -52,7 +52,7 @@ Ticket: [IR-302](https://blastersystems.atlassian.net/browse/IR-302), epic [IR-3
 ### Key changes
 
 - Write-only secret, encrypted with the ADR-0002 helpers, delivered only in `config-update`.
-- One port presents the token of the setup that owns it (started most recently; else saved most recently).
+- A token is presented only while its setup is live.
 - The agent sends a token only to its own node's engine.
 
 ### Test approach
@@ -95,7 +95,7 @@ Ticket: [IR-302](https://blastersystems.atlassian.net/browse/IR-302), epic [IR-3
 ## Validation evidence
 
 - Configuration validation: process-check — see Review.
-- Tests: `IRORI_TEST_DATABASE_URL=… pnpm test` with a disposable Postgres 17 — core 171, db 16, proxy 24, web 639, agent 424, server 590, all passed.
+- Tests: `IRORI_TEST_DATABASE_URL=… pnpm test` with a disposable Postgres 17 — core 171, db 16, proxy 24, web 639, agent 425, server 593, all passed.
 - Build: `pnpm build` passed.
 - Lint: no findings in the changed files (`main` has 71 unrelated errors).
 - Documentation check: API, CONFIGURATION, ARCHITECTURE, SPEC, ADR index updated.
@@ -108,15 +108,21 @@ Ticket: [IR-302](https://blastersystems.atlassian.net/browse/IR-302), epic [IR-3
 - Compatibility and migrations: additive; old agents drop the field.
 - Tests: added in all four packages.
 - Documentation and ADRs: ADR-0026 Proposed.
-- Adversarial review (`quality-review` verdict; fresh context or self-review): pending.
-- Residual risks: not yet exercised against a real token-protected engine.
+- Adversarial review (`quality-review` verdict; fresh context or self-review): fresh read-only context on commit `1398035` — **approve with nits**, no BLOCK; the confidentiality claims survived. Three WARNs, all in the "which setup owns a port" rule, and five NITs. Fixed in the follow-up commit:
+  - WARN 1–2 (owner could change without a config re-send; ties broken on a column every status write bumps) and WARN 3 (token still presented after stop): the rule is now "only while the setup is live", and every status write that changes liveness re-sends the head's config.
+  - NIT 4–5: loopback is checked on the hub and the agent, with one shared definition.
+  - NIT 6: the early patch while editing never carries the token.
+  - NIT 8: a typed token is cleared when the wizard closes.
+  - Not fixed: NIT 7 (a token replacement shows `apiKeySet: true → true` in the audit trail). Follow-up.
+  - Reviewer's unverified points, recorded in ADR-0026: usage rows hold a hash of the token for benchmarks through the capture proxy; benchmark error text could echo a credential if an engine does. Not examined: ordering of two overlapping config-updates.
+- Residual risks: not yet exercised against a real token-protected engine. An engine started by hand does not get the token (by design after review).
 
 ## Completion summary
 
 - **Technical decisions:**
-  - The owner rule for a shared port, so a stopped sibling's token is never sent to another setup's engine.
+  - A token is presented only while its setup is live, so a stopped setup's token is never sent to another engine or to whatever binds the port next.
   - The agent drops a token when its environment redirects the port to another host, and benchmarks get one only for loopback.
   - The probe wiring moved out of `main.ts` into `LlmProbeSet` so it can be tested.
 - **Known limitations:** the operator enters the token in the engine's configuration and in the setup; a duplicated setup does not inherit it.
 - **Deployment notes:** update head agents; tokens take effect on the next config-update.
-- **Follow-ups:** client authentication at the capture proxy and token export to scripts, if wanted (ADR-0026 revisit triggers).
+- **Follow-ups:** a non-secret "token replaced" marker in the audit trail; client authentication at the capture proxy and token export to scripts, if wanted (ADR-0026 revisit triggers).

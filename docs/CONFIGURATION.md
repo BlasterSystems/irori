@@ -94,6 +94,9 @@ It is entered in the Serve wizard (Scripts step, "API bearer token") or with
 probe and benchmarks. Without it a token-protected engine is detected but its
 setup reads `foreign`, never `healthy`.
 
+The token is presented only while the setup is live: start the engine through
+the setup. An engine started by hand on that port does not receive it.
+
 It is stored encrypted under `ENCRYPTION_KEY`, is never returned by the API
 (reads say only `apiKeySet`), and is pushed to the head agent in
 `config-update`, where it stays in memory. It is not passed to the start and

@@ -93,10 +93,15 @@ it("learns the scriptArgs capability from each hello, and forgets it when a late
 
 it("puts each port's bearer token in the config-update, and only there (IRI-185)", async () => {
   const { url, created, fake } = await setup({
-    getEngineApiKeys: async (nodeId) => (nodeId === created.id ? new Map([[8080, "sk-pico"]]) : new Map()),
+    getEngineApiKeys: async (nodeId) => (nodeId === created.id ? new Map([[8080, "sk-pico"], [8082, "sk-elsewhere"]]) : new Map()),
   });
   // The row holds assignments as the real store writes them.
-  (await fake.store.get(created.id))!.llmPorts = [8080, 8081].map((port) => ({ port, host: "127.0.0.1" }));
+  (await fake.store.get(created.id))!.llmPorts = [
+    { port: 8080, host: "127.0.0.1" },
+    { port: 8081, host: "127.0.0.1" },
+    // A port pointed at another machine never carries a token.
+    { port: 8082, host: "10.0.0.9" },
+  ];
   const ws = new WebSocket(url);
   await opened(ws);
   ws.send(hello(created.token));
@@ -108,6 +113,7 @@ it("puts each port's bearer token in the config-update, and only there (IRI-185)
   expect(msg.llmPorts).toEqual([
     { port: 8080, host: "127.0.0.1", apiKey: "sk-pico" },
     { port: 8081, host: "127.0.0.1" },
+    { port: 8082, host: "10.0.0.9" },
   ]);
   ws.close();
 });

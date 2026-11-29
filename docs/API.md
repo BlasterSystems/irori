@@ -792,8 +792,10 @@ guarantees callers rely on, kept current when behavior changes. Last updated
   head agent in `config-update` (`llmPorts[].apiKey`), where the LLM probe and
   benchmarks present it as `Authorization: Bearer …` to the node's own engine.
   It is never part of a job, a `bench-run` frame or a stored bench config.
-  When several setups describe one head port, the port presents the token of
-  the setup started most recently (or saved most recently, if none started).
+  The token is presented only while its setup is live (starting, running or
+  stopping) and is withdrawn when it stops, so an engine Irori did not start
+  through that setup never receives it. It is sent to loopback targets only.
+  An early wizard save (staging transfers while editing) never changes it.
 - `POST /api/v1/setups/:id/start` refuses (409) when the setup resolves
   `MODEL_PATH` and the model is not staged on the head's local store — stage
   transfers first; the agent-side `modelctl path --local` refusal would only

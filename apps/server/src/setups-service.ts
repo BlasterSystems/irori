@@ -86,11 +86,11 @@ export interface SetupsService {
   recover(): Promise<void>;
   /**
    * IRI-185 (ADR-0026): the bearer token per probed port of a head node, for
-   * its config-update. One engine answers a port, so the token is the one of
-   * the setup that owns it: the setup started most recently, or, when none on
-   * that port ever started, the one saved most recently (an engine started by
-   * hand and then described by a setup). A port whose owner has no token is
-   * absent. A token that cannot be decrypted is skipped, never guessed.
+   * its config-update. A token is presented only while its setup is live
+   * (starting, running or stopping): a stopped setup's token is withdrawn, so
+   * it is never offered to whatever binds the port next, and an engine that
+   * Irori did not start for that setup never receives it. A token that cannot
+   * be decrypted is skipped, never guessed.
    */
   engineApiKeys(nodeId: string): Promise<Map<number, string>>;
 }
@@ -258,7 +258,31 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
     return row.status as SetupStatus;
   };
 
+  /** IRI-185: re-send the head's config when a setup on that port holds a
+   *  bearer token — the set of tokens the probe should present may have
+   *  changed. A failed push is not an error here: the next hello carries it. */
+  const refreshIfTokenOnPort = async (headNodeId: string, port: number): Promise<void> => {
+    const onPort = await deps.db
+      .select({ apiKeyEnc: setups.apiKeyEnc })
+      .from(setups)
+      .where(and(eq(setups.headNodeId, headNodeId), eq(setups.port, port)));
+    if (onPort.some((s) => s.apiKeyEnc !== null)) await deps.refreshNodeConfig(headNodeId).catch(() => false);
+  };
+
   const updateRow = async (id: string, patch: Partial<typeof setups.$inferInsert>): Promise<void> => {
+    // IRI-185 (ADR-0026): a token is presented only while its setup is live,
+    // so every write that moves a row into or out of a live status re-sends
+    // the head's config. All status writes pass through here.
+    const before =
+      patch.status === undefined
+        ? undefined
+        : (
+            await deps.db
+              .select({ status: setups.status, headNodeId: setups.headNodeId, port: setups.port })
+              .from(setups)
+              .where(eq(setups.id, id))
+              .limit(1)
+          )[0];
     if (patch.status !== undefined) {
       statusBySetup.set(id, patch.status);
       // IR-151: a settled stop arms the probe-truth grace (a pre-kill snapshot
@@ -267,6 +291,9 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
       else if (patch.status === "starting") stopSettledMs.delete(id);
     }
     await deps.db.update(setups).set({ ...patch, updatedAt: new Date() }).where(eq(setups.id, id));
+    if (before !== undefined && patch.status !== undefined && isLiveStatus(before.status) !== isLiveStatus(patch.status)) {
+      await refreshIfTokenOnPort(before.headNodeId, before.port);
+    }
   };
 
   // setupId → headNodeId cache. headNodeId is immutable post-create and setup
@@ -682,10 +709,9 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
       // port push so its config-update carries the new role.
       await applyDerivedRoles([row.headNodeId, ...toNodes(row.nodes).map((n) => n.nodeId)]);
       // The head's LLM probe must watch the script-defined port from now on.
-      const pushed = await ensurePortAssigned(row.headNodeId, row.port);
-      // IRI-185: a token must reach the probe even when the port was already
-      // assigned (an engine started by hand, a sibling setup on the port).
-      if (row.apiKeyEnc !== null && !pushed) await deps.refreshNodeConfig(row.headNodeId);
+      // (IRI-185: a new row is stopped, so its token is not presented yet —
+      // it goes out when the setup is started, through updateRow.)
+      await ensurePortAssigned(row.headNodeId, row.port);
       return toInfo(row);
     },
 
@@ -721,11 +747,13 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
       if (patch.port !== undefined && patch.port !== row.port) {
         pushed = await ensurePortAssigned(row.headNodeId, patch.port);
       }
-      // IRI-185: a changed token, or a token following its setup to another
-      // port, takes effect on the next probe — no agent restart.
-      const tokenChanged = patch.apiKey !== undefined && (patch.apiKey !== null || row.apiKeyEnc !== null);
-      const tokenMoved = row.apiKeyEnc !== null && patch.port !== undefined && patch.port !== row.port;
-      if ((tokenChanged || tokenMoved) && !pushed) await deps.refreshNodeConfig(row.headNodeId);
+      // IRI-185: a changed token, or a live setup moving between ports, takes
+      // effect on the next probe — no agent restart. Unconditional on purpose:
+      // which token a port presents depends on its siblings too, and a spare
+      // config-update costs nothing.
+      const tokenTouched = patch.apiKey !== undefined && (patch.apiKey !== null || row.apiKeyEnc !== null);
+      const portMoved = patch.port !== undefined && patch.port !== row.port;
+      if ((tokenTouched || portMoved) && !pushed) await deps.refreshNodeConfig(row.headNodeId);
       const [updated] = await deps.db.select().from(setups).where(eq(setups.id, id)).limit(1);
       return toInfoWithRun(updated!);
     },
@@ -738,8 +766,8 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
       }
       await deps.db.delete(setups).where(eq(setups.id, id));
       headBySetup.delete(id);
-      // IRI-185: the head must stop presenting a removed setup's token.
-      if (row.apiKeyEnc !== null) await deps.refreshNodeConfig(row.headNodeId);
+      // (IRI-185: only a stopped setup can be removed, and a stopped setup's
+      // token is not being presented — nothing to withdraw.)
       // IRI-050: freed members re-derive over the surviving setups — a node
       // still claimed elsewhere keeps its role (head-over-worker precedence).
       await applyDerivedRoles([row.headNodeId, ...toNodes(row.nodes).map((n) => n.nodeId)]);
@@ -843,13 +871,6 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
       }
       await updateRow(row.id, { status: "starting", health: "starting", lastError: null, lastStartedAt: new Date() });
       announce(row.id, "starting", "starting", null);
-      // IRI-185: this setup now owns its head port, so the probe must present
-      // its token (or stop presenting a sibling's).
-      const onPort = await deps.db
-        .select({ apiKeyEnc: setups.apiKeyEnc })
-        .from(setups)
-        .where(and(eq(setups.headNodeId, row.headNodeId), eq(setups.port, row.port)));
-      if (onPort.some((s) => s.apiKeyEnc !== null)) await deps.refreshNodeConfig(row.headNodeId);
       const [updated] = await deps.db.select().from(setups).where(eq(setups.id, id)).limit(1);
       return toInfoWithRun(updated!);
     },
@@ -1333,18 +1354,23 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
     async engineApiKeys(nodeId) {
       const keys = new Map<number, string>();
       if (typeof deps.encryptionKey !== "string" || deps.encryptionKey.length === 0) return keys;
-      const rows = await deps.db
-        .select({
-          id: setups.id,
-          port: setups.port,
-          apiKeyEnc: setups.apiKeyEnc,
-          lastStartedAt: setups.lastStartedAt,
-          updatedAt: setups.updatedAt,
-        })
-        .from(setups)
-        .where(eq(setups.headNodeId, nodeId));
+      const rows = (
+        await deps.db
+          .select({
+            id: setups.id,
+            port: setups.port,
+            status: setups.status,
+            apiKeyEnc: setups.apiKeyEnc,
+            lastStartedAt: setups.lastStartedAt,
+            createdAt: setups.createdAt,
+          })
+          .from(setups)
+          .where(eq(setups.headNodeId, nodeId))
+      ).filter((row) => isLiveStatus(row.status));
+      // One live setup per head port is the rule (IR-155). Rows that predate
+      // it can still share one: the most recent start wins, then the newest row.
       const owners = new Map<number, (typeof rows)[number]>();
-      const rank = (r: (typeof rows)[number]): [number, number] => [r.lastStartedAt?.getTime() ?? -1, r.updatedAt.getTime()];
+      const rank = (r: (typeof rows)[number]): [number, number] => [r.lastStartedAt?.getTime() ?? -1, r.createdAt.getTime()];
       for (const row of rows) {
         const current = owners.get(row.port);
         if (current === undefined) {
