@@ -6,8 +6,8 @@ Support is capability-specific. “Enabled” means the adapter was selected; it
 
 | Platform | Selection | Instructions | Skills | Skill invocation | Permissions | Rules | Subagents | Mcp | Agent hooks |
 |---|---|---|---|---|---|---|---|---|---|
-| Claude Code | Enabled | `AGENTS.md` (native, or `@AGENTS.md` in `CLAUDE.md`) | `.claude/skills` → `.agents/skills` | `/<skill>` | Not selected | `AGENTS.md` | `.claude/agents/*.md` | `.mcp.json` | `.claude/settings.json` Stop hook |
-| OhMyPi (omp) | Enabled | `AGENTS.md` | `.agents/skills` | `/skill:<skill>` | Not selected | `.omp/RULES.md` | `.omp/agents/*.md` | `.omp/mcp.json` | `.omp/hooks/post/refract-check.ts` (agent_end) |
+| Claude Code | Enabled | `AGENTS.md` (native, or `@AGENTS.md` in `CLAUDE.md`) | `.claude/skills` → `.agents/skills` | `/<skill>` | Not selected | `AGENTS.md` | `.claude/agents/*.md` | `.mcp.json` | Not selected — Claude Stop hook removed |
+| OhMyPi (omp) | Enabled | `AGENTS.md` | `.agents/skills` | `/skill:<skill>` | Not selected | `.omp/RULES.md` | `.omp/agents/*.md` | `.omp/mcp.json` | Not selected — omp `agent_end` hook removed (handler cap) |
 
 ## Portable Core
 
@@ -29,8 +29,8 @@ All generated configuration is project-scoped. Agents must not install skills, a
 
 | Surface | File | Behavior |
 |---|---|---|
-| Claude Code hook | `.claude/settings.json` | `Stop` hook runs `pnpm test` at turn end (120 s timeout, one fix round via the `stop_hook_active` guard). No permissions policy is installed, so `.env` reads are not blocked |
-| omp hook | `.omp/hooks/post/refract-check.ts` | `agent_end` hook runs `pnpm test` (120 s) |
+| Claude Code hook | `.claude/settings.json` | Not installed — `Stop` hook removed by the user |
+| omp hook | `.omp/hooks/post/refract-check.ts` | Not installed — `agent_end` hook removed by the user (2026-11-30, IRI-170): omp caps every extension handler at a hard-coded 30 000 ms with no settings key, so the full-suite `pnpm test` run could never complete |
 | omp settings | `.omp/settings.json` | `autolearn` disabled — sessions never mint user-level skills |
 | omp rules | `.omp/RULES.md` | Sticky invariants loaded every turn (credentials, refract-gated setup changes, review process) |
 | MCP | `.mcp.json`, `.omp/mcp.json` | context7 docs server; omp reads both files, so it is declared twice. serena lives only in `.mcp.json` |
