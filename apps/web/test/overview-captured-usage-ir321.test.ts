@@ -91,7 +91,7 @@ describe("live response to hero figures (IR-324)", () => {
 describe("hero values from captured requests (IR-321/324)", () => {
   it("fills decode and TTFT p95 for an engine with no metrics", () => {
     const h = heroWithCaptured(NO_METRICS, CAPTURED);
-    expect(h.decodeTps).toBe(101.7);
+    expect(h.decodeTps).toBe(110.2); // IR-327: the aggregate rate is primary
     expect(h.ttftP95Ms).toBe(450.4);
   });
 
@@ -115,11 +115,16 @@ describe("hero values from captured requests (IR-321/324)", () => {
   });
 
   it("does not claim captured values when the requests carry neither figure", () => {
-    expect(heroWithCaptured(NO_METRICS, { ...CAPTURED, decodeTpsPerStream: null, ttftP95Ms: null })).toBe(NO_METRICS);
+    expect(heroWithCaptured(NO_METRICS, { ...CAPTURED, decodeTpsTotal: null, decodeTpsPerStream: null, ttftP95Ms: null })).toBe(NO_METRICS);
+  });
+
+  it("falls back to the per-stream mean when no aggregate exists", () => {
+    const h = heroWithCaptured(NO_METRICS, { ...CAPTURED, decodeTpsTotal: null });
+    expect(h.decodeTps).toBe(101.7);
   });
 
   it("fills what the requests carry when only one figure is known", () => {
-    const h = heroWithCaptured(NO_METRICS, { ...CAPTURED, decodeTpsPerStream: null });
+    const h = heroWithCaptured(NO_METRICS, { ...CAPTURED, decodeTpsTotal: null, decodeTpsPerStream: null });
     expect([h.decodeTps, h.ttftP95Ms]).toEqual([null, 450.4]);
   });
 });
@@ -149,7 +154,7 @@ describe("captured sub-labels (IR-324)", () => {
 
 describe("no-metrics note with captured values (IR-321/324)", () => {
   it("names the source and the live window", () => {
-    expect(heroMetricsNote({ stale: false, detected: true, engineMetrics: false, captured: true })).toBe(
+    expect(heroMetricsNote({ stale: false, detected: true, engineMetrics: false, source: "captured" })).toBe(
       `no engine metrics · decode and TTFT from captured requests · ${HERO_CAPTURED_WINDOW_S} s window`,
     );
   });
@@ -206,7 +211,6 @@ describe("Overview wiring (IR-321/324)", () => {
   it("polls the live window and coalesces usage frames", () => {
     expect(OVERVIEW_SRC).toContain("setInterval(() => {");
     expect(OVERVIEW_SRC).toContain("capturedRefreshDue(lastCapturedFetchMs, Date.now())");
-    expect(OVERVIEW_SRC).toContain("capturedSubFor(p)");
-    expect(OVERVIEW_SRC).toContain("capturedTtftFor(p)");
+    expect(OVERVIEW_SRC).toContain("tilesFor(p)");
   });
 });

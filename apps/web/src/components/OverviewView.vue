@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import type { HardwareSnapshot, NodeInfo, SetupInfo } from "@irori/core";
-import { analyticsRangeMs, CURRENCY_SYMBOL, GB10_SYSTEM_ENVELOPE_W, type AnalyticsSeries, type Currency, type UsageRange } from "@irori/core";
+import { analyticsRangeMs, CURRENCY_SYMBOL, GB10_SYSTEM_ENVELOPE_W, type AnalyticsSeries, type Currency, type LlmLivePort, type UsageRange } from "@irori/core";
 import { live } from "../live";
 import { tier } from "../tiers";
 import HealthBanner from "./HealthBanner.vue";
@@ -41,6 +41,7 @@ import {
   heroMetricsNote,
   heroSpark,
   heroStateView,
+  heroTiles,
   hottestSourceLabel,
   OVERVIEW_RANGES,
   peakDecode,
@@ -54,6 +55,7 @@ import {
   type FleetPowerPoint,
   type HeroData,
   type HeroStateView,
+  type HeroTiles,
   type OverviewRange,
 } from "../overview";
 import { fmtBytes, fmtBucket, fmtTps, fmtWatts, type LensChart } from "../analytics";
@@ -139,6 +141,8 @@ interface HeroProcess {
   engineMetrics: boolean;
   /** IR-321: decode/TTFT on the card come from captured requests. */
   captured: boolean;
+  /** IR-327: the capture-proxy live block for this port, when one exists. */
+  live: LlmLivePort | null;
 }
 
 /** IR-321: captured-request figures per metrics-less hero (by process key),
@@ -197,6 +201,7 @@ const heroProcesses = computed<HeroProcess[]>(() => {
       setupStatus: s.status,
       detected: snap?.detected === true,
       engineMetrics: engineReportsMetrics(raw),
+      live: live.getLlmLive(s.headNodeId)?.ports.find((lp) => lp.port === s.port) ?? null,
     });
   }
   // Engines probed on some node but managed by no setup still serve traffic —
@@ -218,6 +223,7 @@ const heroProcesses = computed<HeroProcess[]>(() => {
         setupStatus: null,
         detected: true,
         engineMetrics: engineReportsMetrics(raw),
+        live: live.getLlmLive(node.id)?.ports.find((lp) => lp.port === p.port) ?? null,
       });
     }
   }
@@ -251,13 +257,50 @@ async function refreshCharts(): Promise<void> {
     if (seq !== chartSeq) return;
     for (const port of ports) {
       const points = series.find((s) => s.port === port)?.points;
-      if (points === undefined) continue;
       const process = heroProcesses.value.find((p) => p.nodeId === nodeId && p.hero.port === port);
       if (process === undefined) continue;
+      // IR-327: an engine without engine metrics has no probe history —
+      // chart the captured aggregate (Σ completion tokens / bucket) instead.
+      if (
+        (points === undefined || points.every((pt) => pt.decodeTps === null && pt.prefillTps === null)) &&
+        process.hero.model !== null
+      ) {
+        const capturedPoints = await capturedChartPoints(nodeId, process.hero.model);
+        if (capturedPoints === null || seq !== chartSeq) continue;
+        next.set(process.key, {
+          chart: heroSpark(capturedPoints, capturedRangeLabel(capturedUsageRange(range.value))),
+          peak: peakDecode(capturedPoints),
+          granularity: "hour",
+        });
+        continue;
+      }
+      if (points === undefined) continue;
       next.set(process.key, { chart: heroSpark(points, rangeLabel.value), peak: peakDecode(points), granularity });
     }
   }
   if (seq === chartSeq) charts.value = next;
+}
+
+/** IR-327: captured aggregate decode per bucket for one node+model, mapped
+ *  onto the hero chart's point shape. Null when the usage API has nothing. */
+async function capturedChartPoints(nodeId: string, model: string): Promise<LlmHistoryPoint[] | null> {
+  try {
+    const res = await fetchUsageOverview(capturedUsageRange(range.value), { nodeId, model });
+    if (res.series.length === 0) return null;
+    const bucketS = granularityMs(res.granularity) / 1000;
+    return res.series.map((p) => ({
+      t: Date.parse(p.t),
+      decodeTps: p.completionTokens > 0 ? p.completionTokens / bucketS : null,
+      prefillTps: null,
+      queueRunning: null,
+      queueWaiting: null,
+      kvCachePct: null,
+      ttftP95Ms: null,
+      samples: p.requests,
+    }));
+  } catch {
+    return null;
+  }
 }
 
 // ─── power + NAS store + token cards ────────────────────────────────────────
@@ -614,6 +657,11 @@ function ms(v: number | null | undefined): string {
   return typeof v === "number" ? `${Math.round(v)} ms` : "—";
 }
 
+/** IR-327: percent with the sign only when there is a value. */
+function fmtPct(v: number | null): string {
+  return v === null ? "—" : `${Math.round(v)}%`;
+}
+
 function powerBarPct(watts: number | null): number {
   return watts === null ? 0 : Math.min(100, (watts / GB10_SYSTEM_ENVELOPE_W) * 100);
 }
@@ -629,48 +677,52 @@ const refreshNoteText = computed(() => {
   return parts.join(" · ");
 });
 
-function showTtft(h: HeroData): boolean {
-  return h.ttftP95Ms !== null || h.e2eP95Ms !== null;
-}
-function showItl(h: HeroData): boolean {
-  return h.itlP95Ms !== null;
-}
-function heroGridClass(h: HeroData): string {
-  return showTtft(h) || showItl(h) ? "statgrid statgrid--6" : "statgrid";
+function heroGridClass(t: HeroTiles): string {
+  return t.showTtft || t.showItl ? "statgrid statgrid--6" : "statgrid";
 }
 /** IRI-159: the compact 4-tile hero splits internally (stats | sparkline);
  *  heroes with TTFT/ITL tiles keep the stacked body — six stat tiles need
  *  the full card width. */
-function heroSplitClass(h: HeroData): string {
-  return showTtft(h) || showItl(h) ? "card__body" : "card__body hero-split";
+function heroSplitClass(t: HeroTiles): string {
+  return t.showTtft || t.showItl ? "card__body" : "card__body hero-split";
 }
-function hasQueue(h: HeroData): boolean {
-  return h.queueRunning !== null || h.queueWaiting !== null;
-}
-/** "3 · 12" with null sides omitted (mirrors llm-data formatQueue). */
-function queueValue(h: HeroData): string {
-  if (!hasQueue(h)) return "—";
-  const parts: string[] = [];
-  if (h.queueRunning !== null) parts.push(num(h.queueRunning));
-  if (h.queueWaiting !== null) parts.push(num(h.queueWaiting));
-  return parts.join(" · ");
-}
-function queueSub(h: HeroData): string {
-  if (!hasQueue(h)) return "queue";
-  const parts: string[] = [];
-  if (h.queueRunning !== null) parts.push("running");
-  if (h.queueWaiting !== null) parts.push("waiting");
-  return parts.join(" · ");
-}
-/** IR-324: the Decode tile's captured sub-label (window, n, age). */
-function capturedSubFor(p: HeroProcess): string | null {
-  const c = capturedHeroes.value.get(p.key);
-  return c === undefined ? null : capturedSubLabel(c, Date.now());
-}
-/** IR-324: the TTFT tile's captured sub-label (p50/p95 + n). */
-function capturedTtftFor(p: HeroProcess): string | null {
-  const c = capturedHeroes.value.get(p.key);
-  return c === undefined ? null : capturedTtftSub(c);
+/** IR-327: the hero's tile view models — one pure function, one source per tile. */
+const EMPTY_TILES: HeroTiles = {
+  source: "none",
+  decode: null,
+  decodeSub: null,
+  prefill: null,
+  prefillSub: null,
+  queue: null,
+  queueSub: "queue",
+  kvPct: null,
+  ttft: null,
+  ttftSub: null,
+  showTtft: false,
+  itl: null,
+  showItl: false,
+};
+const heroTilesMap = computed(() => {
+  const map = new Map<string, HeroTiles>();
+  const now = Date.now();
+  for (const p of heroProcesses.value) {
+    const chart = charts.value.get(p.key) ?? null;
+    map.set(
+      p.key,
+      heroTiles({
+        hero: p.hero,
+        engineMetrics: p.engineMetrics,
+        live: p.live,
+        captured: capturedHeroes.value.get(p.key) ?? null,
+        peak: chart?.peak != null ? { granularity: chart.granularity, peak: chart.peak } : null,
+        nowMs: now,
+      }),
+    );
+  }
+  return map;
+});
+function tilesFor(p: HeroProcess): HeroTiles {
+  return heroTilesMap.value.get(p.key) ?? EMPTY_TILES;
 }
 
 // ─── power bar chart geometry (600×90 viewBox, 240 W envelope at the top) ───
@@ -742,7 +794,7 @@ function heroChip(p: HeroProcess): HeroStateView | null {
   return heroStateView({ stale: isProbeStale(p), setupStatus: p.setupStatus, detected: p.detected });
 }
 function heroNote(p: HeroProcess): string | null {
-  return heroMetricsNote({ stale: isProbeStale(p), detected: p.detected, engineMetrics: p.engineMetrics, captured: p.captured });
+  return heroMetricsNote({ stale: isProbeStale(p), detected: p.detected, engineMetrics: p.engineMetrics, source: tilesFor(p).source });
 }
 </script>
 
@@ -807,14 +859,14 @@ function heroNote(p: HeroProcess): string | null {
               <span v-if="heroChip(p) !== null" class="chip hero__state" :class="heroChip(p)!.cls"><span class="dot" :class="heroChip(p)!.dot" aria-hidden="true"></span> {{ heroChip(p)!.label }}</span>
             </div>
           </div>
-          <div :class="heroSplitClass(p.hero)">
-            <div :class="heroGridClass(p.hero)">
-              <div class="stat"><span class="stat__label">Decode</span><span class="stat__value">{{ fmtTps(p.hero.decodeTps) }}</span><span v-if="charts.get(p.key)?.peak != null" class="stat__sub">{{ peakSubLabel(charts.get(p.key)!.granularity, charts.get(p.key)!.peak!) }}</span><span v-else-if="p.captured" class="stat__sub">{{ capturedSubFor(p) }}</span></div>
-              <div class="stat"><span class="stat__label">Prefill</span><span class="stat__value">{{ fmtTps(p.hero.prefillTps) }}</span><span v-if="p.hero.cacheHitPct !== null" class="stat__sub">cache hit {{ Math.round(p.hero.cacheHitPct) }}%</span></div>
-              <div class="stat"><span class="stat__label">Queue</span><span class="stat__value">{{ queueValue(p.hero) }}</span><span class="stat__sub">{{ queueSub(p.hero) }}</span></div>
-              <div class="stat"><span class="stat__label">KV cache</span><span class="stat__value">{{ num(p.hero.kvCachePct === null ? null : Math.round(p.hero.kvCachePct)) }}<template v-if="p.hero.kvCachePct !== null">%</template></span><div v-if="p.hero.kvCachePct !== null" class="bar" style="margin-top: 6px;"><div class="bar__fill" :style="{ width: p.hero.kvCachePct + '%' }"></div></div></div>
-              <div v-if="showTtft(p.hero)" class="stat"><span class="stat__label">TTFT p95</span><span class="stat__value">{{ ms(p.hero.ttftP95Ms) }}</span><span v-if="p.hero.e2eP95Ms !== null" class="stat__sub">E2E {{ Math.round(p.hero.e2eP95Ms) }} ms</span><span v-else-if="p.captured && capturedTtftFor(p) !== null" class="stat__sub">{{ capturedTtftFor(p) }}</span></div>
-              <div v-if="showItl(p.hero)" class="stat"><span class="stat__label">ITL p95</span><span class="stat__value">{{ ms(p.hero.itlP95Ms) }}</span></div>
+          <div :class="heroSplitClass(tilesFor(p))">
+            <div :class="heroGridClass(tilesFor(p))">
+              <div class="stat"><span class="stat__label">Decode</span><span class="stat__value">{{ fmtTps(tilesFor(p).decode) }}</span><span v-if="tilesFor(p).decodeSub !== null" class="stat__sub">{{ tilesFor(p).decodeSub }}</span></div>
+              <div class="stat"><span class="stat__label">Prefill</span><span class="stat__value">{{ fmtTps(tilesFor(p).prefill) }}</span><span v-if="tilesFor(p).prefillSub !== null" class="stat__sub">{{ tilesFor(p).prefillSub }}</span></div>
+              <div class="stat"><span class="stat__label">Queue</span><span class="stat__value">{{ tilesFor(p).queue ?? "—" }}</span><span class="stat__sub">{{ tilesFor(p).queueSub }}</span></div>
+              <div class="stat"><span class="stat__label">KV cache</span><span class="stat__value">{{ fmtPct(tilesFor(p).kvPct) }}</span><div v-if="tilesFor(p).kvPct !== null" class="bar" style="margin-top: 6px;"><div class="bar__fill" :style="{ width: (tilesFor(p).kvPct ?? 0) + '%' }"></div></div></div>
+              <div v-if="tilesFor(p).showTtft" class="stat"><span class="stat__label">TTFT p95</span><span class="stat__value">{{ ms(tilesFor(p).ttft) }}</span><span v-if="tilesFor(p).ttftSub !== null" class="stat__sub">{{ tilesFor(p).ttftSub }}</span></div>
+              <div v-if="tilesFor(p).showItl" class="stat"><span class="stat__label">ITL p95</span><span class="stat__value">{{ ms(tilesFor(p).itl) }}</span></div>
             </div>
             <!-- IR-128: sparklines hidden ONLY on small — shown on medium and
                  full (owner final call). IR-220: v1.1 legend swatches. -->
