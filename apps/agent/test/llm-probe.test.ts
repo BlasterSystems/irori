@@ -678,6 +678,36 @@ it("detects ds4 from owned_by; counters are live, window gauges are fallback", a
   expect(gauged.prefillTps).toBe(197.78);
 });
 
+it("detects dsgb10 from owned_by and reports the health state (IR-328)", async () => {
+  const clock = makeClock();
+  const state = { healthStatus: 200, healthText: "ok\n" };
+  const srv = await startTracked({
+    "/v1/models": () => ({
+      json: { data: [{ id: "deepseek-v4.1-flash", owned_by: "dsgb10", max_model_len: 1048576 }] },
+    }),
+    "/health": () => ({ status: state.healthStatus, text: state.healthText }),
+  });
+  const probe = new LlmPortProbe({ port: srv.port, now: clock.now });
+
+  const seed = parseSnapshot(await probe.probe(false));
+  expect(seed.backend).toBe("dsgb10"); // not the vllm fallback
+  expect(seed.model).toBe("deepseek-v4.1-flash");
+  expect(seed.detected).toBe(true);
+  expect(seed.decodeTps).toBeNull(); // no metrics endpoint exists
+  expect(seed.engineMeta).toEqual({ engineConnected: true, contextLength: 1048576 });
+
+  clock.advance(2000);
+  state.healthStatus = 503;
+  state.healthText = "the ring is lent to a development job: requests wait up to 900 s\n";
+  const lent = parseSnapshot(await probe.probe(false));
+  expect(lent.engineMeta).toMatchObject({ ringLent: true, holdLimitS: 900, contextLength: 1048576 });
+
+  clock.advance(2000);
+  state.healthText = "engine not connected\n";
+  const disconnected = parseSnapshot(await probe.probe(false));
+  expect(disconnected.engineMeta).toMatchObject({ engineConnected: false });
+});
+
 it("never reports an earlier engine's model for the next engine on the port (IRI-187)", async () => {
   const clock = makeClock();
   const state = { locked: false };

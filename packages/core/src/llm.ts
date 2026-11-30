@@ -10,6 +10,8 @@ export const LLM_BACKENDS = [
   "lmstudio",
   "ollama",
   "ds4",
+  // IR-328: the pico-dgx-ds4 front-end (dsfront) — owned_by "dsgb10".
+  "dsgb10",
   "unknown",
 ] as const;
 

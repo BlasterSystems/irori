@@ -102,10 +102,18 @@ export interface HeroStateView {
  * whether or not it publishes metrics. `setupStatus` is null for an engine
  * no setup owns, which is a hero only once detected.
  */
-export function heroStateView(s: { stale: boolean; setupStatus: string | null; detected: boolean }): HeroStateView | null {
+export function heroStateView(s: { stale: boolean; setupStatus: string | null; detected: boolean; ringLent?: boolean }): HeroStateView | null {
   if (s.stale) return { cls: "chip--warn", dot: "dot--warn", label: "OFFLINE" };
   if (s.setupStatus === "starting" || !s.detected) return { cls: "", dot: "dot--run", label: "starting" };
+  // IR-328: dsgb10 lent its ring to a development job — a real serving state
+  // (requests queue up to the hold limit), not a probe failure.
+  if (s.ringLent === true) return { cls: "chip--warn", dot: "dot--warn", label: "ring lent" };
   return null;
+}
+
+/** IR-328: the dsgb10 ring-lent flag from a port snapshot's engineMeta. */
+export function ringLentFromMeta(meta: Record<string, unknown> | null | undefined): boolean {
+  return meta?.ringLent === true;
 }
 
 /** The backend word in the hero meta line. The probe's last detection step

@@ -48,6 +48,7 @@ import {
   peakSubLabel,
   powerBarSlot,
   relativeTime,
+  ringLentFromMeta,
   snapshotNodeWatts,
   TEMP_CRIT_C,
   TEMP_WARN_C,
@@ -143,6 +144,8 @@ interface HeroProcess {
   captured: boolean;
   /** IR-327: the capture-proxy live block for this port, when one exists. */
   live: LlmLivePort | null;
+  /** IR-328: the engine lent its ring (dsgb10 /health state). */
+  ringLent: boolean;
 }
 
 /** IR-321: captured-request figures per metrics-less hero (by process key),
@@ -202,6 +205,7 @@ const heroProcesses = computed<HeroProcess[]>(() => {
       detected: snap?.detected === true,
       engineMetrics: engineReportsMetrics(raw),
       live: live.getLlmLive(s.headNodeId)?.ports.find((lp) => lp.port === s.port) ?? null,
+      ringLent: ringLentFromMeta(snap?.engineMeta ?? null),
     });
   }
   // Engines probed on some node but managed by no setup still serve traffic —
@@ -224,6 +228,7 @@ const heroProcesses = computed<HeroProcess[]>(() => {
         detected: true,
         engineMetrics: engineReportsMetrics(raw),
         live: live.getLlmLive(node.id)?.ports.find((lp) => lp.port === p.port) ?? null,
+        ringLent: ringLentFromMeta(p.engineMeta ?? null),
       });
     }
   }
@@ -791,7 +796,7 @@ function isProbeStale(p: HeroProcess): boolean {
 /** IR-320: the chip follows the owning setup and probe detection, never an
  *  empty decode speed — an engine without metrics has none while serving. */
 function heroChip(p: HeroProcess): HeroStateView | null {
-  return heroStateView({ stale: isProbeStale(p), setupStatus: p.setupStatus, detected: p.detected });
+  return heroStateView({ stale: isProbeStale(p), setupStatus: p.setupStatus, detected: p.detected, ringLent: p.ringLent });
 }
 function heroNote(p: HeroProcess): string | null {
   return heroMetricsNote({ stale: isProbeStale(p), detected: p.detected, engineMetrics: p.engineMetrics, source: tilesFor(p).source });

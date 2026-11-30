@@ -294,7 +294,7 @@ function looksLikeSglangInfo(body: Record<string, unknown>): boolean {
 }
 
 function ownedByToBackend(ownedBy: string): LlmBackend | null {
-  const m = ownedBy.match(/ds4|sglang|exl3|q27|tensorfold/i);
+  const m = ownedBy.match(/ds4|dsgb10|sglang|exl3|q27|tensorfold/i);
   if (m) return m[0].toLowerCase() as LlmBackend;
   if (/^ollama$/i.test(ownedBy)) return "ollama";
   return null;
@@ -534,6 +534,8 @@ export class LlmPortProbe {
         return this.applyQ27Metrics();
       case "ds4":
         return this.applyDs4Metrics();
+      case "dsgb10":
+        return this.applyDsgb10Metrics();
       case "lmstudio":
       case "ollama":
       case "unknown":
@@ -1058,6 +1060,32 @@ export class LlmPortProbe {
     if (banks !== null) engineMeta.banksTotal = banks;
     const spec = promMax(series, "ds4_spec_accept_ratio");
     if (spec !== null) engineMeta.specAcceptRatio = spec;
+    if (Object.keys(engineMeta).length > 0) out.engineMeta = engineMeta;
+    return out;
+  }
+
+  /**
+   * IR-328: dsgb10 (dsfront) publishes no counters — its HTTP surface is
+   * /health, /v1/models and /v1/chat/completions. The health endpoint is
+   * text-only and unauthenticated: 200 "ok", or 503 with the reason, which
+   * is a real serving state (the ring lent to a development job, or the
+   * engine not connected) rather than a probe failure.
+   */
+  private async applyDsgb10Metrics(): Promise<LlmMetrics> {
+    const out: LlmMetrics = {};
+    const engineMeta: Record<string, unknown> = {};
+    const health = await this.getText("/health");
+    if (health !== null) {
+      if (health.status === 200) {
+        engineMeta.engineConnected = true;
+      } else if (/the ring is lent to a development job: requests wait up to (\d+) s/.exec(health.text) !== null) {
+        engineMeta.ringLent = true;
+        engineMeta.holdLimitS = Number(/requests wait up to (\d+) s/.exec(health.text)![1]);
+      } else if (/engine not connected/.test(health.text)) {
+        engineMeta.engineConnected = false;
+      }
+    }
+    if (this.contextLength !== null) engineMeta.contextLength = this.contextLength;
     if (Object.keys(engineMeta).length > 0) out.engineMeta = engineMeta;
     return out;
   }
