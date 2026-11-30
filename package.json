@@ -6,7 +6,7 @@
     "type": "git",
     "url": "git+https://github.com/BlasterSystems/irori.git"
   },
-  "version": "0.12.0",
+  "version": "0.12.1",
   "description": "Irori — AI fleet platform for DGX Spark homelabs",
   "packageManager": "pnpm@10.33.2",
   "pnpm": {

@@ -6,6 +6,16 @@ All notable changes to Irori are recorded here. Format follows
 
 ## [Unreleased]
 
+## [0.12.1] — 2026-11-30
+
+### Changed
+
+- **Repository hygiene for the public release** (PR #175): private working
+  notes (`tasks/`, `docs/research/`, `docs/branches/`, `mockups/`) are no
+  longer tracked, identifying infrastructure details in docs, deploy files
+  and test fixtures are replaced with placeholders, and a tracked `.pyc`
+  that embedded a local path is removed. No shipped behaviour changes.
+
 ## [0.12.0] — 2026-11-30
 
 ### Changed

@@ -38,3 +38,6 @@ mockups/
 # macOS resource forks and local agent worktrees
 ._*
 .claude/worktrees/
+
+# Python bytecode (a tracked .pyc once leaked the local path; IR-175 review).
+__pycache__/
