@@ -6,6 +6,18 @@ All notable changes to Irori are recorded here. Format follows
 
 ## [Unreleased]
 
+## [0.11.0] — 2026-11-30
+
+### Added
+
+- **Live DS4.1 engine metrics and a 60 s Overview chart** (IR-330: IR-331–IR-334).
+  The deployed pico-dgx-ds4 fork publishes a 13-series `tensorfold:` `/metrics`
+  endpoint; the probe reads decode, prefill, gate queue, token counters, mean
+  TTFT, TPOT and in-flight context at the 2 s cadence. The hero chart is a
+  labelled 60 s now series from the hub ring, with a shared tok/s scale and
+  source line. KV-pool usage, slots and p95 are not published by the engine
+  and stay `—`; the captured/live fallback remains for metrics-less engines.
+
 ## [0.10.0] — 2026-11-30
 
 ### Added

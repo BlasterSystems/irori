@@ -109,30 +109,35 @@ ds4_spec_accept_ratio 0.7736
 `;
 
 /** IR-329: the ADR-0029 contract as dsfront would publish it. */
-const DSGB10_METRICS = `# TYPE dsgb10_requests_running gauge
-dsgb10_requests_running 2
-# TYPE dsgb10_requests_waiting gauge
-dsgb10_requests_waiting 1
-# TYPE dsgb10_slots_total gauge
-dsgb10_slots_total 16
-# TYPE dsgb10_kv_used_bytes gauge
-dsgb10_kv_used_bytes 68719476736
-# TYPE dsgb10_kv_pool_bytes gauge
-dsgb10_kv_pool_bytes 137438953472
-# TYPE dsgb10_prefill_tokens_total counter
-dsgb10_prefill_tokens_total 100000
-# TYPE dsgb10_prefill_reused_tokens_total counter
-dsgb10_prefill_reused_tokens_total 80000
-# TYPE dsgb10_decode_tokens_total counter
-dsgb10_decode_tokens_total 5000
-# TYPE dsgb10_ring_lent gauge
-dsgb10_ring_lent 0
-# TYPE dsgb10_ttft_seconds histogram
-dsgb10_ttft_seconds_bucket{le="0.5"} 1
-dsgb10_ttft_seconds_bucket{le="1"} 2
-dsgb10_ttft_seconds_bucket{le="+Inf"} 2
-dsgb10_ttft_seconds_count 2
-dsgb10_ttft_seconds_sum 1.2
+const DSGB10_METRICS = `# TYPE tensorfold:requests_running gauge
+tensorfold:requests_running 2
+# TYPE tensorfold:requests_waiting gauge
+tensorfold:requests_waiting 1
+# TYPE tensorfold:generation_tokens_total counter
+tensorfold:generation_tokens_total 5000
+# TYPE tensorfold:prompt_tokens_total counter
+tensorfold:prompt_tokens_total 100000
+# TYPE tensorfold:prompt_tokens_cached_total counter
+tensorfold:prompt_tokens_cached_total 80000
+# TYPE tensorfold:time_to_first_token_seconds summary
+tensorfold:time_to_first_token_seconds_sum 1.2
+tensorfold:time_to_first_token_seconds_count 2
+# TYPE tensorfold:request_prefill_seconds summary
+tensorfold:request_prefill_seconds_sum 10
+tensorfold:request_prefill_seconds_count 2
+# TYPE tensorfold:request_queue_seconds summary
+tensorfold:request_queue_seconds_sum 0.4
+tensorfold:request_queue_seconds_count 2
+# TYPE tensorfold:request_decode_seconds summary
+tensorfold:request_decode_seconds_sum 8
+tensorfold:request_decode_seconds_count 2
+# TYPE tensorfold:request_time_per_output_token_seconds summary
+tensorfold:request_time_per_output_token_seconds_sum 8
+tensorfold:request_time_per_output_token_seconds_count 400
+# TYPE tensorfold:context_tokens gauge
+tensorfold:context_tokens 3000
+# TYPE tensorfold:max_context_tokens gauge
+tensorfold:max_context_tokens 1048576
 `;
 
 /** sparkControl LlmProbe.tensorfold.test.js — CUDA_MODELS (CUDA `tensorfold serve`). */
@@ -735,7 +740,7 @@ it("detects dsgb10 from owned_by and reports the health state (IR-328)", async (
   expect(disconnected.engineMeta).toMatchObject({ engineConnected: false });
 });
 
-it("reads the ADR-0029 /metrics contract when the engine publishes it (IR-329)", async () => {
+it("reads the deployed tensorfold: /metrics contract (IR-330)", async () => {
   const clock = makeClock();
   const state = { metrics: DSGB10_METRICS };
   const srv = await startTracked({
@@ -750,18 +755,72 @@ it("reads the ADR-0029 /metrics contract when the engine publishes it (IR-329)",
   expect(seed.queueRunning).toBe(2);
   expect(seed.queueWaiting).toBe(1);
   expect(seed.decodeTps).toBe(0); // counters seeded → rate 0
-  expect(seed.kvCachePct).toBe(50); // used / pool
-  expect(seed.engineMeta).toMatchObject({ engineConnected: true, slotsTotal: 16, contextLength: 1048576 });
+  expect(seed.kvCachePct).toBeNull(); // not published
+  expect(seed.ttftP95Ms).toBeNull(); // summary, not a histogram
+  expect(seed.ttftMeanMs).toBe(600); // 1.2 s / 2
+  expect(seed.tokens).toEqual({ generated: 5000, prompt: 100000, cached: 80000 });
+  expect(seed.engineMeta).toMatchObject({
+    engineConnected: true,
+    queueSource: "gate",
+    queueWaitMs: 200,
+    decodeMs: 4000,
+    tpotMs: 20,
+    completedDecodeTps: 50,
+    contextTokens: 3000,
+    maxContextTokens: 1048576,
+    contextLength: 1048576,
+  });
 
   clock.advance(2000);
-  state.metrics = DSGB10_METRICS.replace("dsgb10_decode_tokens_total 5000", "dsgb10_decode_tokens_total 5400")
-    .replace("dsgb10_prefill_tokens_total 100000", "dsgb10_prefill_tokens_total 110000")
-    .replace("dsgb10_prefill_reused_tokens_total 80000", "dsgb10_prefill_reused_tokens_total 86000");
+  state.metrics = DSGB10_METRICS.replace("tensorfold:generation_tokens_total 5000", "tensorfold:generation_tokens_total 5400")
+    .replace("tensorfold:prompt_tokens_total 100000", "tensorfold:prompt_tokens_total 110000")
+    .replace("tensorfold:prompt_tokens_cached_total 80000", "tensorfold:prompt_tokens_cached_total 86000")
+    .replace("tensorfold:request_prefill_seconds_sum 10", "tensorfold:request_prefill_seconds_sum 12")
+    .replace("tensorfold:time_to_first_token_seconds_sum 1.2", "tensorfold:time_to_first_token_seconds_sum 1.6")
+    .replace("tensorfold:time_to_first_token_seconds_count 2", "tensorfold:time_to_first_token_seconds_count 4")
+    .replace("tensorfold:request_queue_seconds_sum 0.4", "tensorfold:request_queue_seconds_sum 0.6")
+    .replace("tensorfold:request_queue_seconds_count 2", "tensorfold:request_queue_seconds_count 4")
+    .replace("tensorfold:request_decode_seconds_sum 8", "tensorfold:request_decode_seconds_sum 10")
+    .replace("tensorfold:request_decode_seconds_count 2", "tensorfold:request_decode_seconds_count 4")
+    .replace("tensorfold:request_time_per_output_token_seconds_sum 8", "tensorfold:request_time_per_output_token_seconds_sum 10")
+    .replace("tensorfold:request_time_per_output_token_seconds_count 400", "tensorfold:request_time_per_output_token_seconds_count 500");
   const live = parseSnapshot(await probe.probe(false));
   expect(live.decodeTps).toBe(200); // Δ400 / 2 s
-  expect(live.prefillTps).toBe(2000); // (Δ10000 − Δ6000 reused) / 2 s
+  expect(live.prefillTps).toBe(2000); // (Δ10000 − Δ6000 cached) / Δ2 s prefill
   expect(live.tokens).toEqual({ generated: 5400, prompt: 110000, cached: 86000 });
-  expect(live.ttftP95Ms).toBeCloseTo(950, 0); // interpolates the le=1 bucket
+  expect(live.ttftMeanMs).toBe(400); // 1.6 s / 4
+  expect(live.engineMeta).toMatchObject({ queueWaitMs: 150, decodeMs: 2500, tpotMs: 20, completedDecodeTps: 50 });
+});
+
+it("classifies a 401 /v1/models engine from its tensorfold: metrics (IR-330)", async () => {
+  const clock = makeClock();
+  const srv = await startTracked({
+    "/v1/models": () => ({ status: 401, json: { error: "invalid API key" } }),
+    "/health": () => ({ status: 200, text: "ok\n" }),
+    "/metrics": () => ({ text: DSGB10_METRICS }),
+  });
+  const probe = new LlmPortProbe({ port: srv.port, now: clock.now });
+  const seed = parseSnapshot(await probe.probe(false));
+  expect(seed.backend).toBe("dsgb10"); // not the vllm fallback
+  expect(seed.detected).toBe(true);
+  expect(seed.ttftMeanMs).toBe(600);
+});
+
+it("keeps a 12-series engine working when TPOT is absent (IR-330)", async () => {
+  const clock = makeClock();
+  const metrics = DSGB10_METRICS.replace(/# TYPE tensorfold:request_time_per_output_token_seconds summary[\s\S]*?tensorfold:request_time_per_output_token_seconds_count 400\n/, "");
+  const srv = await startTracked({
+    "/v1/models": () => ({ json: { data: [{ id: "deepseek-v4.1-flash", owned_by: "dsgb10", max_model_len: 1048576 }] } }),
+    "/health": () => ({ status: 200, text: "ok\n" }),
+    "/metrics": () => ({ text: metrics }),
+  });
+  const probe = new LlmPortProbe({ port: srv.port, now: clock.now });
+  const seed = parseSnapshot(await probe.probe(false));
+  expect(seed.backend).toBe("dsgb10");
+  expect(seed.ttftMeanMs).toBe(600);
+  expect(seed.engineMeta).toMatchObject({ queueWaitMs: 200, decodeMs: 4000 });
+  expect(seed.engineMeta).not.toHaveProperty("tpotMs");
+  expect(seed.engineMeta).not.toHaveProperty("completedDecodeTps");
 });
 
 it("never reports an earlier engine's model for the next engine on the port (IRI-187)", async () => {

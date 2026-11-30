@@ -749,6 +749,7 @@ function parseLlmPort(raw: unknown): LlmPortSnapshot {
     queueWaiting: nullableNumber(o, "queueWaiting"),
     kvCachePct: nullableNumber(o, "kvCachePct"),
     ttftP95Ms: nullableNumber(o, "ttftP95Ms"),
+    ttftMeanMs: nullableNumber(o, "ttftMeanMs"),
     e2eP95Ms: nullableNumber(o, "e2eP95Ms"),
     itlP95Ms: nullableNumber(o, "itlP95Ms"),
     engineMeta,
@@ -813,6 +814,51 @@ export async function fetchNodeLlm(
   }
   const body: unknown = await res.json();
   return parseLlmSnapshot(body);
+}
+
+/** IR-331: one in-memory probe pass from GET /nodes/:id/llm/recent. */
+export interface LlmRecentEntry {
+  serverTimeMs: number;
+  ports: LlmPortSnapshot[];
+}
+
+export function parseLlmRecentResponse(body: unknown): LlmRecentEntry[] {
+  if (typeof body !== "object" || body === null || Array.isArray(body)) {
+    throw new Error("llm recent: expected a JSON object");
+  }
+  const o = body as Record<string, unknown>;
+  if (!Array.isArray(o.entries)) {
+    throw new Error("llm recent: entries must be an array");
+  }
+  return o.entries.map((raw): LlmRecentEntry => {
+    if (typeof raw !== "object" || raw === null) {
+      throw new Error("llm recent: entry must be an object");
+    }
+    const e = raw as Record<string, unknown>;
+    if (typeof e.serverTimeMs !== "number" || !Number.isFinite(e.serverTimeMs)) {
+      throw new Error("llm recent: entry.serverTimeMs must be a number");
+    }
+    if (!Array.isArray(e.ports)) {
+      throw new Error("llm recent: entry.ports must be an array");
+    }
+    return { serverTimeMs: e.serverTimeMs, ports: e.ports.map(parseLlmPort) };
+  });
+}
+
+export async function fetchLlmRecent(
+  nodeId: string,
+  windowSec = 60,
+  signal?: AbortSignal,
+): Promise<LlmRecentEntry[]> {
+  const res = await fetch(
+    `/api/v1/nodes/${encodeURIComponent(nodeId)}/llm/recent?windowSec=${windowSec}`,
+    { headers: { accept: "application/json" }, signal },
+  );
+  if (!res.ok) {
+    throw new Error(`GET /api/v1/nodes/${nodeId}/llm/recent failed: HTTP ${res.status}`);
+  }
+  const body: unknown = await res.json();
+  return parseLlmRecentResponse(body);
 }
 
 /** One server-side per-port LLM history bucket, ascending by `t`. */

@@ -63,6 +63,7 @@ type LlmMetrics = Partial<
     | "queueWaiting"
     | "kvCachePct"
     | "ttftP95Ms"
+    | "ttftMeanMs"
     | "e2eP95Ms"
     | "itlP95Ms"
     | "engineMeta"
@@ -382,6 +383,7 @@ export class LlmPortProbe {
       queueWaiting: metrics.queueWaiting ?? null,
       kvCachePct: metrics.kvCachePct ?? null,
       ttftP95Ms: metrics.ttftP95Ms ?? null,
+      ttftMeanMs: metrics.ttftMeanMs ?? null,
       e2eP95Ms: metrics.e2eP95Ms ?? null,
       itlP95Ms: metrics.itlP95Ms ?? null,
       engineMeta: metrics.engineMeta ?? null,
@@ -511,6 +513,16 @@ export class LlmPortProbe {
     }
     if (metricsText !== null && Q27_METRICS_RE.test(metricsText.text)) {
       return { backend: "q27", detected: true, at: this.now() };
+    }
+    // DS4.1 (dsfront) and TensorFold native builds publish the same
+    // `tensorfold:` family. A token-protected /v1/models answers 401, so the
+    // owned_by classification never runs; the metrics family still identifies
+    // the engine and keeps the dsgb10 applier on the right series.
+    if (
+      metricsText !== null &&
+      /(?:^|\n)tensorfold:(?:generation_tokens_total|requests_running)(?:\{|\s)/.test(metricsText.text)
+    ) {
+      return { backend: "dsgb10", detected: true, at: this.now() };
     }
     if (openaiCompat) return { backend: "vllm", detected: true, at: this.now() };
     return { backend: "unknown", detected: false, at: this.now() };
@@ -1065,13 +1077,13 @@ export class LlmPortProbe {
   }
 
   /**
-   * IR-328/329: dsgb10 (dsfront) publishes no counters today — its HTTP
-   * surface is /health, /v1/models and /v1/chat/completions. /health is
-   * text-only and unauthenticated: 200 "ok", or 503 with the reason, which
-   * is a real serving state (the ring lent to a development job, or the
-   * engine not connected) rather than a probe failure. When the engine
-   * ships the ADR-0029 /metrics contract, the counters feed the same fields
-   * every other backend uses; until then everything stays null.
+   * IR-330: dsgb10 (dsfront) publishes the `tensorfold:` Prometheus family on
+   * the same loopback port as `/health`, `/v1/models` and the chat API. The
+   * deployed 13-series contract is the source for decode, prefill, queue,
+   * tokens, mean TTFT, queue/decode means, TPOT and the in-flight context
+   * gauges. KV-pool usage, slots and latency histograms are not published:
+   * those fields stay null. `/health` remains the engine-state surface
+   * (text-only 200 "ok", or 503 with ring-lent / disconnected reasons).
    */
   private async applyDsgb10Metrics(): Promise<LlmMetrics> {
     const out: LlmMetrics = {};
@@ -1091,43 +1103,83 @@ export class LlmPortProbe {
     const m = await this.getText("/metrics");
     if (m !== null) {
       const series = parsePromText(m.text);
-      const running = promSum(series, "dsgb10_requests_running");
+
+      const running = promSum(series, "tensorfold:requests_running");
+      const waiting = promSum(series, "tensorfold:requests_waiting");
       if (running !== null) out.queueRunning = Math.round(running);
-      const waiting = promSum(series, "dsgb10_requests_waiting");
       if (waiting !== null) out.queueWaiting = Math.round(waiting);
-      const kvUsed = promSum(series, "dsgb10_kv_used_bytes");
-      const kvPool = promSum(series, "dsgb10_kv_pool_bytes");
-      if (kvUsed !== null && kvPool !== null && kvPool > 0) {
-        out.kvCachePct = round2(Math.min(100, Math.max(0, (kvUsed / kvPool) * 100)));
-      }
-      const decodeCounter = promSum(series, "dsgb10_decode_tokens_total");
-      const prefillCounter = promSum(series, "dsgb10_prefill_tokens_total");
-      const decodeS = this.sample("dsgb10:decode", decodeCounter);
+      if (running !== null || waiting !== null) engineMeta.queueSource = "gate";
+
+      const genCounter = promSum(series, "tensorfold:generation_tokens_total");
+      const promptCounter = promSum(series, "tensorfold:prompt_tokens_total");
+      const cachedCounter = promSum(series, "tensorfold:prompt_tokens_cached_total");
+      const decodeS = this.sample("tf:gen", genCounter);
       if (decodeS !== null) out.decodeTps = decodeS.rate;
-      const prefillS = this.sample("dsgb10:prefill", prefillCounter);
-      const reusedS = this.sample("dsgb10:reused", promSum(series, "dsgb10_prefill_reused_tokens_total"));
-      if (prefillS !== null) {
-        // Prefill EXCLUDES reused tokens — a 95 % cache turn must not read as
-        // an absurd tok/s (the TensorFold rule).
-        if (reusedS !== null && !reusedS.seeded && reusedS.dtSec > 0 && prefillS.dtSec === reusedS.dtSec) {
-          out.prefillTps = round2(Math.max(0, (prefillS.delta - reusedS.delta) / prefillS.dtSec));
-        } else {
-          out.prefillTps = prefillS.rate;
+
+      const promptS = this.sample("tf:prompt", promptCounter);
+      const cachedS = this.sample("tf:cached", cachedCounter);
+      const prefillSecondsS = this.sample(
+        "tf:prefill_seconds",
+        promSum(series, "tensorfold:request_prefill_seconds_sum"),
+      );
+      if (promptS !== null) {
+        if (promptS.seeded) {
+          out.prefillTps = 0;
+        } else if (promptS.dtSec > 0) {
+          // Prefill EXCLUDES cached tokens — a 95 % cache turn must not read
+          // as an absurd tok/s (the TensorFold rule).
+          const cachedValid = cachedS !== null && !cachedS.seeded && cachedS.dtSec > 0;
+          const computed = cachedValid
+            ? Math.max(0, promptS.delta - cachedS.delta)
+            : Math.max(0, promptS.delta);
+          if (
+            prefillSecondsS !== null &&
+            !prefillSecondsS.seeded &&
+            prefillSecondsS.dtSec > 0 &&
+            prefillSecondsS.delta > 0
+          ) {
+            out.prefillTps = round2(computed / prefillSecondsS.delta);
+          } else {
+            out.prefillTps = round2(computed / promptS.dtSec);
+          }
         }
       }
-      if (decodeCounter !== null || prefillCounter !== null) {
-        out.tokens = { generated: decodeCounter, prompt: prefillCounter, cached: promSum(series, "dsgb10_prefill_reused_tokens_total") };
+
+      if (genCounter !== null || promptCounter !== null) {
+        out.tokens = { generated: genCounter, prompt: promptCounter, cached: cachedCounter };
       }
-      const ttft = this.vllmQuantile(series, "dsgb10_ttft_seconds");
-      if (ttft !== null) out.ttftP95Ms = ttft;
-      const e2e = this.vllmQuantile(series, "dsgb10_e2e_seconds");
-      if (e2e !== null) out.e2eP95Ms = e2e;
-      const itl = this.vllmQuantile(series, "dsgb10_itl_seconds");
-      if (itl !== null) out.itlP95Ms = itl;
-      const slots = promSum(series, "dsgb10_slots_total");
-      if (slots !== null) engineMeta.slotsTotal = Math.round(slots);
-      const ringLent = promSum(series, "dsgb10_ring_lent");
-      if (ringLent !== null) engineMeta.ringLent = ringLent > 0;
+
+      // The engine publishes summaries, not histograms: these are cumulative
+      // means over completed requests. p95 stays null (never fabricated).
+      const ttftSum = promSum(series, "tensorfold:time_to_first_token_seconds_sum");
+      const ttftCount = promSum(series, "tensorfold:time_to_first_token_seconds_count");
+      if (ttftSum !== null && ttftCount !== null && ttftCount > 0) {
+        out.ttftMeanMs = round2((ttftSum / ttftCount) * 1000);
+      }
+
+      const queueSum = promSum(series, "tensorfold:request_queue_seconds_sum");
+      const queueCount = promSum(series, "tensorfold:request_queue_seconds_count");
+      if (queueSum !== null && queueCount !== null && queueCount > 0) {
+        engineMeta.queueWaitMs = round2((queueSum / queueCount) * 1000);
+      }
+
+      const decodeSum = promSum(series, "tensorfold:request_decode_seconds_sum");
+      const decodeCount = promSum(series, "tensorfold:request_decode_seconds_count");
+      if (decodeSum !== null && decodeCount !== null && decodeCount > 0) {
+        engineMeta.decodeMs = round2((decodeSum / decodeCount) * 1000);
+      }
+
+      const tpotSum = promSum(series, "tensorfold:request_time_per_output_token_seconds_sum");
+      const tpotCount = promSum(series, "tensorfold:request_time_per_output_token_seconds_count");
+      if (tpotSum !== null && tpotCount !== null && tpotCount > 0 && tpotSum > 0) {
+        engineMeta.tpotMs = round2((tpotSum / tpotCount) * 1000);
+        engineMeta.completedDecodeTps = round2(tpotCount / tpotSum);
+      }
+
+      const context = promSum(series, "tensorfold:context_tokens");
+      if (context !== null) engineMeta.contextTokens = Math.round(context);
+      const maxContext = promSum(series, "tensorfold:max_context_tokens");
+      if (maxContext !== null) engineMeta.maxContextTokens = Math.round(maxContext);
     }
 
     if (this.contextLength !== null) engineMeta.contextLength = this.contextLength;

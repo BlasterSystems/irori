@@ -167,7 +167,7 @@ it("LlmPanel keeps the DS per-port panel vocabulary", () => {
   for (const cls of ['"chip--ok"', '"chip--muted"']) {
     expect(llmDataSource).toContain(cls);
   }
-  for (const text of ["no engine answered", "detection-only (worker)", "Probes continue on idle ports", "Decode", "Prefill", "Queue", "KV cache", "TTFT p95"]) {
+  for (const text of ["no engine answered", "detection-only (worker)", "Probes continue on idle ports", "Decode", "Prefill", "Queue", "KV cache", "port.ttftLabel"]) {
     expect(llmPanelSource).toContain(text);
   }
   expect(llmPanelSource).toContain("<Sparkline");

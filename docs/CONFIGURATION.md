@@ -75,7 +75,11 @@ endpoint's aggregate rate, with the per-stream mean and the observed
 in-flight count in the sub-label; for an engine behind a capture proxy the
 figures come from the agent's ephemeral `llm-live` frame at the probe
 cadence (IR-325/326). `dsgb10` (the pico-dgx-ds4 front-end) is probed as
-its own backend; a lent ring shows a "ring lent" chip (IR-328, ADR-0029).
+its own backend; the deployed fork publishes a 13-series `tensorfold:`
+`/metrics`, so the hero reads decode, prefill, gate queue, token counters,
+mean TTFT, TPOT and in-flight context at the 2 s cadence and draws a labelled
+60 s now chart. KV-pool usage, slots and p95 are not published and stay `—`.
+A lent ring shows a "ring lent" chip (IR-328, IR-330, ADR-0029).
 Token stats shows captured totals only while the token ledger has no tokens
 in range; the usage API's ranges are coarser, so 30m reads the last 1h and
 4h the last 24h, and the card's chip names the window used. Captured totals

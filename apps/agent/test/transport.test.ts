@@ -152,6 +152,7 @@ function fakeLlmPort(port: number, decodeTps: number): LlmPortSnapshot {
     queueWaiting: null,
     kvCachePct: null,
     ttftP95Ms: null,
+    ttftMeanMs: null,
     e2eP95Ms: null,
     itlP95Ms: null,
     engineMeta: null,
