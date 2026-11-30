@@ -1,8 +1,8 @@
 # ADR-0025: Push bulk data leaves ssh for a one-shot rsync daemon on the fabric
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-11-28
-- **Decision owners:** Owner. Direction chosen in the IR-293 research session of 2026-11-28 (option 3, "a transport without ssh"); acceptance of this record is pending.
+- **Decision owners:** Owner. Direction chosen in the IR-293 research session of 2026-11-28 (option 3, "a transport without ssh"); accepted on 2026-11-28 when the owner chose to enable the `rsyncd` transport on the dev hub, knowing the data is unencrypted on direct fabric cables. The fleet measurement is still outstanding (IR-296, IR-297).
 - **Scope:** Push data path, modelctl integration boundary, a listener on Sparks, network settings
 - **Tags:** network, roce, transfers, modelctl, security, jobs
 - **Supersedes:** None
@@ -18,7 +18,7 @@ ADR-0024 already guarantees that a push only travels on fabric addresses between
 
 This record changes the data path that ADR-0014 describes (one rsync over one ssh per stream) for pushes that opt in. ADR-0014's preflight, repair and key handling are untouched, and the ssh path stays the default.
 
-Measurements and their limits are in `tasks/research-push-source-nearest-and-remediation-display.md` ("Spike results"). Two things were **not** measured, because the implementing session had no shell on the nodes: per-core CPU during a push, and the NVMe write ceiling. This record is Proposed until the owner has those numbers or accepts the decision without them.
+Measurements and their limits are in `tasks/research-push-source-nearest-and-remediation-display.md` ("Spike results"). Two things were **not** measured, because the implementing session had no shell on the nodes: per-core CPU during a push, and the NVMe write ceiling. The owner accepted the decision without them on 2026-11-28; they remain open work on IR-296.
 
 ## Decision drivers
 

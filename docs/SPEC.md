@@ -314,7 +314,7 @@ never drawn or measured.
     `--host` per link, round-robin; refused without an up fabric path). The
     Models page asks for the stream count before each push (1–16, default 8,
     IRI-179); setup transfers use 8. Opt-in (`pushTransport: rsyncd`,
-    ADR-0025 Proposed): the bulk data leaves ssh for a one-shot rsync daemon
+    ADR-0025): the bulk data leaves ssh for a one-shot rsync daemon
     on the destination's fabric addresses, unencrypted; control and the
     final validation stay on ssh. Head pulls once, fans out to workers.
   - **doctor / repair / catalog refresh** surfaced with two-click armed apply.

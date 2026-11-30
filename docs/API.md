@@ -988,7 +988,7 @@ RoCE fabric between Sparks only; the NAS and the management LAN never appear.
   a hub restart the job reads as failed, as before. A setup transfer stage
   whose push is repaired moves to the re-run instead of failing; a transfer
   cancelled during the repair stops the re-run.
-- **Push data transport (IRI-181, ADR-0025 Proposed).** With the network
+- **Push data transport (IRI-181, ADR-0025).** With the network
   setting `pushTransport: "rsyncd"`, the hub adds `transport: "rsyncd"` to a
   push job that runs on a direct fabric link (never a switched subnet) and
   whose source reports modelctl 0.26.0 or newer for the user the push runs
