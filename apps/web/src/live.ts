@@ -21,6 +21,11 @@ import { fetchRecentJobs, jobLiveFromSummary, type JobLive } from "./jobs";
 /** Cap on the newest-first captured-request ring (M8). */
 const USAGE_LATEST_CAP = 50;
 
+/** IR-335: cap on the probe ring per node — 900 passes ≈ 30 min at the 2 s
+ *  cadence, matching the hub ring (RING_CAPACITY 900) and the hero's 30 m
+ *  tier. Slower cadences simply cover more wall time. */
+export const LLM_RING_CAPACITY = 900;
+
 /** Latest LLM probe per node (SSE llm events; REST seeds it on the detail page). */
 export interface LlmEntry {
   ports: LlmPortSnapshot[];
@@ -72,7 +77,7 @@ export interface LiveStore {
   snapshotAt: Map<string, number>;
   /** Latest LLM probe per node (id → entry), from SSE llm events. */
   llm: Map<string, LlmEntry>;
-  /** IR-331: bounded 60 s probe ring per node (oldest → newest). */
+  /** IR-331/IR-335: bounded 30 m probe ring per node (oldest → newest). */
   llmHistory: Map<string, LlmEntry[]>;
   /** IR-326: latest capture-derived live block per node (ephemeral SSE). */
   llmLive: Map<string, LlmLiveEntry>;
@@ -102,7 +107,7 @@ export interface LiveStore {
   refreshFindings(): Promise<void>;
   /** Latest LLM entry for a node, null when no probe has arrived yet. */
   getLlm(nodeId: string): LlmEntry | null;
-  /** IR-331: the bounded 60 s probe ring for a node (oldest → newest). */
+  /** IR-331/IR-335: the bounded 30 m probe ring for a node (oldest → newest). */
   getLlmHistory(nodeId: string): LlmEntry[];
   /** IR-331: merge server-ring entries into the client ring (dedup by time). */
   seedLlmHistory(nodeId: string, entries: LlmEntry[]): void;
@@ -142,7 +147,7 @@ export function createLiveStore(options: LiveStoreOptions = {}): LiveStore {
   const snapshots = reactive(new Map<string, HardwareSnapshot>());
   const snapshotAt = reactive(new Map<string, number>());
   const llm = reactive(new Map<string, LlmEntry>());
-  /** IR-331: 60 s probe ring per node (oldest → newest). */
+  /** IR-331/IR-335: 30 m probe ring per node (oldest → newest). */
   const llmHistory = reactive(new Map<string, LlmEntry[]>());
   /** IR-326: latest capture-derived live block per node (ephemeral). */
   const llmLive = reactive(new Map<string, LlmLiveEntry>());
@@ -193,7 +198,7 @@ export function createLiveStore(options: LiveStoreOptions = {}): LiveStore {
         updatedAt: new Date(llmEvt.data.serverTimeMs).toISOString(),
       };
       llm.set(llmEvt.data.nodeId, entry);
-      const ring = [...(llmHistory.get(llmEvt.data.nodeId) ?? []), entry].slice(-60);
+      const ring = [...(llmHistory.get(llmEvt.data.nodeId) ?? []), entry].slice(-LLM_RING_CAPACITY);
       llmHistory.set(llmEvt.data.nodeId, ring);
       return;
     }
@@ -483,7 +488,7 @@ export function createLiveStore(options: LiveStoreOptions = {}): LiveStore {
     for (const entry of entries) byTime.set(entry.serverTimeMs, entry);
     llmHistory.set(
       nodeId,
-      [...byTime.values()].sort((a, b) => a.serverTimeMs - b.serverTimeMs).slice(-60),
+      [...byTime.values()].sort((a, b) => a.serverTimeMs - b.serverTimeMs).slice(-LLM_RING_CAPACITY),
     );
   }
 

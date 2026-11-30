@@ -845,9 +845,12 @@ export function parseLlmRecentResponse(body: unknown): LlmRecentEntry[] {
   });
 }
 
+/** IR-331/IR-335: the hub's in-memory probe ring, oldest first — the web's
+ *  30 m hero tier seeds from it (windowSec up to 1800; older hubs cap at 300
+ *  and the call fails into the bucket chart). */
 export async function fetchLlmRecent(
   nodeId: string,
-  windowSec = 60,
+  windowSec = 1800,
   signal?: AbortSignal,
 ): Promise<LlmRecentEntry[]> {
   const res = await fetch(

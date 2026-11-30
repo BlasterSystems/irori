@@ -6,6 +6,20 @@ All notable changes to Irori are recorded here. Format follows
 
 ## [Unreleased]
 
+## [0.12.0] — 2026-11-30
+
+### Changed
+
+- **The Overview hero chart follows the menu range** (IR-335; revises ADR-0029
+  in place). An engine-reporting hero is no longer pinned to the last 60 s:
+  30m renders the 2 s probe ring over the last half hour (`GET
+  /api/v1/nodes/:id/llm/recent` now accepts `windowSec` up to 1800), 1h/4h
+  render probe minute buckets and 24h/week/month probe hour buckets, and a
+  metrics-less engine keeps the captured fallback at every range. Every tier
+  names its source and window (`tok/s · last 30 m · engine · 2 s samples`,
+  `… · captured`); the Decode/Prefill/Queue/KV/TTFT tiles stay 2 s live
+  values.
+
 ## [0.11.0] — 2026-11-30
 
 ### Added
