@@ -23,6 +23,7 @@ export const liveMock: {
   connected: { value: boolean };
   sortedNodes: { value: MockNode[] };
   getLlm: (nodeId: string) => unknown;
+  getLlmLive: (nodeId: string) => unknown;
   refreshNodes: () => Promise<void>;
   refreshJobs: () => Promise<void>;
   refreshFindings: () => Promise<void>;

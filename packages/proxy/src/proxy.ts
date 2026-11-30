@@ -63,8 +63,10 @@ export class CaptureProxy {
   private readonly sockets = new Set<Socket>();
   /** IR-325: completed captures in the live ring (bounded, pruned on read). */
   private readonly liveRecords: LiveRecord[] = [];
-  /** IR-325: start times of open captured requests (in-flight count). */
-  private readonly liveActive = new Set<number>();
+  /** IR-325: open captured requests by capture id → start time (in-flight
+   *  count). Keyed by id, not timestamp: two captures can start in the same
+   *  millisecond, and the first completion must not close the other's slot. */
+  private readonly liveActive = new Map<string, number>();
 
   constructor(options: CaptureProxyOptions) {
     this.opts = {
@@ -98,7 +100,7 @@ export class CaptureProxy {
   liveStats(windowMs = 60_000): LiveStats {
     const now = Date.now();
     pruneLiveRecords(this.liveRecords, now);
-    return computeLiveStats(this.liveRecords, windowMs, now, [...this.liveActive]);
+    return computeLiveStats(this.liveRecords, windowMs, now, [...this.liveActive.values()]);
   }
 
   /** Binds synchronously once the promise resolves; throws on EADDRINUSE. */
@@ -165,7 +167,7 @@ export class CaptureProxy {
           retry: parseIroriRetryHeader(req.headers["x-irori-retry"]),
         })
       : null;
-    if (capture !== null) this.liveActive.add(capture.startedAtMs);
+    if (capture !== null) this.liveActive.set(capture.id, capture.startedAtMs);
 
     const headers: Record<string, string | string[] | undefined> = {};
     for (const [key, value] of Object.entries(req.headers)) {
@@ -261,7 +263,7 @@ export class CaptureProxy {
   /** Fail-open: a throwing sink or parser never affects traffic. */
   private emit(capture: Capture | null, req: IncomingMessage): void {
     if (capture === null) return;
-    this.liveActive.delete(capture.startedAtMs);
+    this.liveActive.delete(capture.id);
     try {
       const event = capture.finish();
       if (event !== null) {

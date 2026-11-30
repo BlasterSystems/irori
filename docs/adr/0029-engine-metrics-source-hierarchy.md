@@ -51,7 +51,7 @@ dsfront gains a metrics endpoint (contract below). Irori's `dsgb10` applier (IR-
 3. **Durable short window:** `GET /api/v1/usage/live` (IR-323) answers true percentiles over raw `llm_requests` for 10–3600 s windows — the card's labels/chart and the fallback for capture-off setups and older agents.
 4. **dsgb10 stats contract** (the hand-off to the engine repo): a `GET /metrics` Prometheus endpoint on the front-end (no auth on loopback) exposing at least
    - `dsgb10_requests_running`, `dsgb10_requests_waiting` (held behind busy sessions), `dsgb10_slots_total`,
-   - `dsgb10_kv_used_bytes`, `dsgb10_kv_pool_bytes` (or a 0..1 ratio; the applier handles either),
+   - `dsgb10_kv_used_bytes`, `dsgb10_kv_pool_bytes` (the applier computes used/pool; a ratio form is not part of the contract),
    - `dsgb10_prefill_tokens_total`, `dsgb10_prefill_seconds_total`, `dsgb10_decode_tokens_total` (counters; prefill excludes reused tokens — report those separately, e.g. `dsgb10_prefill_reused_tokens_total`),
    - `dsgb10_ttft_seconds` / `dsgb10_e2e_seconds` / `dsgb10_itl_seconds` histograms,
    - `dsgb10_ring_lent` (0/1).
