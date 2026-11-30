@@ -1,6 +1,18 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { capturedRangeLabel, capturedUsageRange, heroMetricsNote, heroWithCaptured, type HeroData } from "../src/overview";
+import {
+  capturedHeroFromLive,
+  capturedRangeLabel,
+  capturedRefreshDue,
+  capturedSubLabel,
+  capturedTtftSub,
+  capturedUsageRange,
+  heroMetricsNote,
+  heroWithCaptured,
+  HERO_CAPTURED_WINDOW_S,
+  type CapturedHero,
+  type HeroData,
+} from "../src/overview";
 import { capturedTokenTotals, overviewTokenTiles, pickTokenSource } from "../src/tokens-data";
 
 const OVERVIEW_SRC = readFileSync(new URL("../src/components/OverviewView.vue", import.meta.url), "utf8");
@@ -20,8 +32,19 @@ const NO_METRICS: HeroData = {
   cacheHitPct: null,
 };
 
-// The 2026-11-29 22:00-23:00 hub reading for the DeepSeek setup.
-const CAPTURED = { model: "deepseek-v4.1-flash", requests: 29, decodeTps: 101.7, ttftP95Ms: 450.4 };
+const FETCHED_AT = 1_796_000_000_000;
+
+const CAPTURED: CapturedHero = {
+  model: "deepseek-v4.1-flash",
+  requests: 29,
+  timedRequests: 27,
+  windowSec: 60,
+  fetchedAtMs: FETCHED_AT,
+  decodeTpsPerStream: 101.7,
+  decodeTpsTotal: 110.2,
+  ttftP50Ms: 300,
+  ttftP95Ms: 450.4,
+};
 
 describe("captured usage range (IR-321)", () => {
   it("maps every Overview range to the narrowest usage range that covers it", () => {
@@ -41,7 +64,31 @@ describe("captured usage range (IR-321)", () => {
   });
 });
 
-describe("hero values from captured requests (IR-321)", () => {
+describe("live response to hero figures (IR-324)", () => {
+  it("carries both decode semantics, percentiles and the window", () => {
+    const c = capturedHeroFromLive(
+      {
+        windowSec: 60,
+        since: "2026-11-30T05:00:00.000Z",
+        requests: 29,
+        errors: 1,
+        timedRequests: 27,
+        ttftP50Ms: 300,
+        ttftP95Ms: 450.4,
+        decodeTpsPerStream: 101.7,
+        decodeTpsTotal: 110.2,
+        promptTokens: 1000,
+        completionTokens: 200,
+        cachedTokens: 400,
+      },
+      "deepseek-v4.1-flash",
+      FETCHED_AT,
+    );
+    expect(c).toEqual(CAPTURED);
+  });
+});
+
+describe("hero values from captured requests (IR-321/324)", () => {
   it("fills decode and TTFT p95 for an engine with no metrics", () => {
     const h = heroWithCaptured(NO_METRICS, CAPTURED);
     expect(h.decodeTps).toBe(101.7);
@@ -60,7 +107,7 @@ describe("hero values from captured requests (IR-321)", () => {
 
   it("is a no-op without captured requests", () => {
     expect(heroWithCaptured(NO_METRICS, null)).toBe(NO_METRICS);
-    expect(heroWithCaptured(NO_METRICS, { ...CAPTURED, requests: 0, decodeTps: null, ttftP95Ms: null })).toBe(NO_METRICS);
+    expect(heroWithCaptured(NO_METRICS, { ...CAPTURED, requests: 0, decodeTpsPerStream: null, ttftP95Ms: null })).toBe(NO_METRICS);
   });
 
   it("ignores figures fetched for another model (the engine swapped models)", () => {
@@ -68,19 +115,42 @@ describe("hero values from captured requests (IR-321)", () => {
   });
 
   it("does not claim captured values when the requests carry neither figure", () => {
-    expect(heroWithCaptured(NO_METRICS, { ...CAPTURED, decodeTps: null, ttftP95Ms: null })).toBe(NO_METRICS);
+    expect(heroWithCaptured(NO_METRICS, { ...CAPTURED, decodeTpsPerStream: null, ttftP95Ms: null })).toBe(NO_METRICS);
   });
 
   it("fills what the requests carry when only one figure is known", () => {
-    const h = heroWithCaptured(NO_METRICS, { ...CAPTURED, decodeTps: null });
+    const h = heroWithCaptured(NO_METRICS, { ...CAPTURED, decodeTpsPerStream: null });
     expect([h.decodeTps, h.ttftP95Ms]).toEqual([null, 450.4]);
   });
 });
 
-describe("no-metrics note with captured values (IR-321)", () => {
-  it("names the source when captured values fill the card", () => {
+describe("captured sub-labels (IR-324)", () => {
+  it("names the window and the request count", () => {
+    expect(capturedSubLabel(CAPTURED, FETCHED_AT + 5_000)).toBe("captured · 60 s · 29 req");
+  });
+
+  it("shows the age once the value is old enough to matter", () => {
+    expect(capturedSubLabel(CAPTURED, FETCHED_AT + 20_000)).toBe("captured · 60 s · 29 req · 20 s ago");
+  });
+
+  it("shows both TTFT percentiles with the sample size", () => {
+    expect(capturedTtftSub(CAPTURED)).toBe("p50 300 ms · p95 450 ms · n 27");
+  });
+
+  it("has no TTFT label without a sample", () => {
+    expect(capturedTtftSub({ ...CAPTURED, ttftP50Ms: null, ttftP95Ms: null, timedRequests: 0 })).toBeNull();
+  });
+
+  it("throttles refreshes to one per window", () => {
+    expect(capturedRefreshDue(1000, 2999)).toBe(false);
+    expect(capturedRefreshDue(1000, 3000)).toBe(true);
+  });
+});
+
+describe("no-metrics note with captured values (IR-321/324)", () => {
+  it("names the source and the live window", () => {
     expect(heroMetricsNote({ stale: false, detected: true, engineMetrics: false, captured: true })).toBe(
-      "no engine metrics · decode and TTFT p95 from captured requests, last 1h",
+      `no engine metrics · decode and TTFT from captured requests · ${HERO_CAPTURED_WINDOW_S} s window`,
     );
   });
 });
@@ -117,9 +187,9 @@ describe("token stats source (IR-321)", () => {
   });
 });
 
-describe("Overview wiring (IR-321)", () => {
-  it("fetches captured usage and names the token source in the chip", () => {
-    expect(OVERVIEW_SRC).toContain("fetchUsageOverview(");
+describe("Overview wiring (IR-321/324)", () => {
+  it("fetches the live window and names the token source in the chip", () => {
+    expect(OVERVIEW_SRC).toContain("fetchUsageLive(");
     expect(OVERVIEW_SRC).toContain("heroWithCaptured(");
     expect(OVERVIEW_SRC).toContain("pickTokenSource(");
     expect(OVERVIEW_SRC).toContain("captured · proxy requests");
@@ -131,5 +201,12 @@ describe("Overview wiring (IR-321)", () => {
 
   it("lets only the newest captured-hero refresh write its result", () => {
     expect(OVERVIEW_SRC).toContain("if (seq === capturedHeroSeq) capturedHeroes.value = next;");
+  });
+
+  it("polls the live window and coalesces usage frames", () => {
+    expect(OVERVIEW_SRC).toContain("setInterval(() => {");
+    expect(OVERVIEW_SRC).toContain("capturedRefreshDue(lastCapturedFetchMs, Date.now())");
+    expect(OVERVIEW_SRC).toContain("capturedSubFor(p)");
+    expect(OVERVIEW_SRC).toContain("capturedTtftFor(p)");
   });
 });

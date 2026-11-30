@@ -1,4 +1,4 @@
-import { DEFAULT_BASE_OVERHEAD_W, GB10_SYSTEM_ENVELOPE_W, type AnalyticsPoint, type AnalyticsSeries, type HardwareSnapshot, type LlmPortSnapshot, type SseEvent, type UsageRange } from "@irori/core";
+import { DEFAULT_BASE_OVERHEAD_W, GB10_SYSTEM_ENVELOPE_W, type AnalyticsPoint, type AnalyticsSeries, type HardwareSnapshot, type LlmPortSnapshot, type SseEvent, type UsageLiveResponse, type UsageRange } from "@irori/core";
 import { jobLabel } from "./jobs";
 import type { LlmHistoryPoint } from "./api";
 import { fmtBucket, lensChart, type LensChart } from "./analytics";
@@ -124,23 +124,45 @@ export function heroBackendLabel(backend: string, detected: boolean, engineMetri
 export function heroMetricsNote(s: { stale: boolean; detected: boolean; engineMetrics: boolean; captured?: boolean }): string | null {
   if (s.stale || !s.detected || s.engineMetrics) return null;
   return s.captured === true
-    ? `no engine metrics · decode and TTFT p95 from captured requests, last ${HERO_CAPTURED_RANGE}`
+    ? `no engine metrics · decode and TTFT from captured requests · ${HERO_CAPTURED_WINDOW_S} s window`
     : "no engine metrics";
 }
 
-// ─── IR-321: captured requests stand in for missing engine metrics ──────────
+// ─── IR-321/324: captured requests stand in for missing engine metrics ──────
 
-/** The hero's captured window: the shortest the usage API offers, so the
- *  stand-in for a live decode speed stays recent. */
-export const HERO_CAPTURED_RANGE: UsageRange = "1h";
+/** IR-324: the hero's live window — short enough to read as "now". */
+export const HERO_CAPTURED_WINDOW_S = 60;
 
 /** Captured-request figures a metrics-less hero can show, for the model they
  *  were fetched for. */
 export interface CapturedHero {
   model: string | null;
   requests: number;
-  decodeTps: number | null;
+  /** Requests that carried TTFT — the percentile denominator. */
+  timedRequests: number;
+  windowSec: number;
+  fetchedAtMs: number;
+  /** Token-weighted mean of per-request decode rates. */
+  decodeTpsPerStream: number | null;
+  /** Σ completion tokens / window — the endpoint's aggregate rate. */
+  decodeTpsTotal: number | null;
+  ttftP50Ms: number | null;
   ttftP95Ms: number | null;
+}
+
+/** IR-324: one `/usage/live` response → the hero's stand-in figures. */
+export function capturedHeroFromLive(res: UsageLiveResponse, model: string | null, fetchedAtMs: number): CapturedHero {
+  return {
+    model,
+    requests: res.requests,
+    timedRequests: res.timedRequests,
+    windowSec: res.windowSec,
+    fetchedAtMs,
+    decodeTpsPerStream: res.decodeTpsPerStream,
+    decodeTpsTotal: res.decodeTpsTotal,
+    ttftP50Ms: res.ttftP50Ms,
+    ttftP95Ms: res.ttftP95Ms,
+  };
 }
 
 /** The usage API's ranges are coarser than the Overview's: each Overview
@@ -165,16 +187,40 @@ export function capturedRangeLabel(r: UsageRange): string {
   return OVERVIEW_RANGES.find((o) => o.value === r)?.label ?? r;
 }
 
-/** Decode and TTFT p95 from captured requests for an engine that reports no
+/** Decode and TTFT from captured requests for an engine that reports no
  *  metrics of its own. Returned untouched when the engine has metrics (the
  *  probe always wins; the sources are never mixed), when the figures belong
  *  to another model (the engine swapped models), or when the captured
- *  requests carry neither figure. */
+ *  requests carry neither figure. IR-324 keeps IR-321's per-stream decode
+ *  until IR-327 switches the primary tile to the aggregate rate. */
 export function heroWithCaptured(h: HeroData, c: CapturedHero | null): HeroData {
   if (engineReportsMetrics(h) || c === null || c.requests === 0) return h;
   if (c.model !== h.model) return h;
-  if (c.decodeTps === null && c.ttftP95Ms === null) return h;
-  return { ...h, decodeTps: c.decodeTps, ttftP95Ms: c.ttftP95Ms };
+  if (c.decodeTpsPerStream === null && c.ttftP95Ms === null) return h;
+  return { ...h, decodeTps: c.decodeTpsPerStream, ttftP95Ms: c.ttftP95Ms };
+}
+
+/** IR-324: Decode tile sub-label for captured values: window, sample size
+ *  and age once it is old enough to matter. */
+export function capturedSubLabel(c: CapturedHero, nowMs: number): string {
+  const ageS = Math.max(0, Math.round((nowMs - c.fetchedAtMs) / 1000));
+  const age = ageS >= 15 ? ` · ${ageS} s ago` : "";
+  return `captured · ${c.windowSec} s · ${c.requests} req${age}`;
+}
+
+/** IR-324: TTFT tile sub-label — both percentiles and the sample size. */
+export function capturedTtftSub(c: CapturedHero): string | null {
+  if (c.ttftP50Ms === null && c.ttftP95Ms === null) return null;
+  const parts: string[] = [];
+  if (c.ttftP50Ms !== null) parts.push(`p50 ${Math.round(c.ttftP50Ms)} ms`);
+  if (c.ttftP95Ms !== null) parts.push(`p95 ${Math.round(c.ttftP95Ms)} ms`);
+  parts.push(`n ${c.timedRequests}`);
+  return parts.join(" · ");
+}
+
+/** IR-324: usage-SSE refreshes are throttled — at most one per `minMs`. */
+export function capturedRefreshDue(lastMs: number, nowMs: number, minMs = 2000): boolean {
+  return nowMs - lastMs >= minMs;
 }
 
 /** Highest decode tok/s in the window (the hero's "peak" sub-label). */

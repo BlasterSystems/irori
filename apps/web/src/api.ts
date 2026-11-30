@@ -34,6 +34,7 @@ import {
   usageClientsResponseSchema,
   usageErrorsResponseSchema,
   usageModelsResponseSchema,
+  usageLiveResponseSchema,
   usageOverviewResponseSchema,
   usageRequestRowSchema,
   usageRequestsResponseSchema,
@@ -59,6 +60,7 @@ import {
   type UsageClientsResponse,
   type UsageErrorsResponse,
   type UsageModelsResponse,
+  type UsageLiveResponse,
   type UsageOverviewResponse,
   type UsageRequestRow,
   type UsageRequestsResponse,
@@ -1116,6 +1118,26 @@ export async function fetchUsageOverview(
   const body: unknown = await res.json();
   const parsed = usageOverviewResponseSchema.safeParse(body);
   if (!parsed.success) throw new Error("GET /api/v1/usage/overview: unexpected shape");
+  return parsed.data;
+}
+
+/** IR-323/324: short-window live KPIs for the Overview hero. */
+export async function fetchUsageLive(
+  opts: { windowSec?: number; nodeId?: string; model?: string; signal?: AbortSignal } = {},
+): Promise<UsageLiveResponse> {
+  const query = new URLSearchParams();
+  if (opts.windowSec !== undefined) query.set("windowSec", String(opts.windowSec));
+  if (opts.nodeId !== undefined) query.set("nodeId", opts.nodeId);
+  if (opts.model !== undefined) query.set("model", opts.model);
+  const suffix = query.size > 0 ? `?${query.toString()}` : "";
+  const res = await fetch(`/api/v1/usage/live${suffix}`, {
+    headers: { accept: "application/json" },
+    signal: opts.signal,
+  });
+  if (!res.ok) throw new Error(`GET /api/v1/usage/live failed: HTTP ${res.status}`);
+  const body: unknown = await res.json();
+  const parsed = usageLiveResponseSchema.safeParse(body);
+  if (!parsed.success) throw new Error("GET /api/v1/usage/live: unexpected shape");
   return parsed.data;
 }
 

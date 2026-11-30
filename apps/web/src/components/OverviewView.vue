@@ -9,7 +9,7 @@ import NodeCard from "./NodeCard.vue";
 import NetworkCard from "./NetworkCard.vue";
 import Tip from "./Tip.vue";
 import LensChartVue from "./LensChart.vue";
-import { fetchAnalytics, fetchLlmHistory, fetchUpdates, fetchUsageOverview, setFleetClockCap, type FleetClockCapNode, type LlmHistoryPoint, type UpdatesResponse } from "../api";
+import { fetchAnalytics, fetchLlmHistory, fetchUpdates, fetchUsageLive, fetchUsageOverview, setFleetClockCap, type FleetClockCapNode, type LlmHistoryPoint, type UpdatesResponse } from "../api";
 import { capOptions, CPU_CLOCK_CAP_PRESETS, GPU_CLOCK_CAP_PRESETS } from "../detail-data";
 import { downloadBytesLine, downloadEntryEta, downloadProgressPct, downloadSpeedView, fetchDownloadQueue, fetchModelsPage, formatEta, type DownloadQueueEntry } from "../models";
 import { fetchSetups } from "../serve";
@@ -18,10 +18,14 @@ import { capturedTokenTotals, overviewTokenTiles, pickTokenSource, type Overview
 import { energyCost, tokenCost } from "../cost-settings";
 import {
   binFleetPower,
+  capturedHeroFromLive,
   capturedRangeLabel,
+  capturedRefreshDue,
+  capturedSubLabel,
+  capturedTtftSub,
   capturedUsageRange,
   computeNasData,
-  HERO_CAPTURED_RANGE,
+  HERO_CAPTURED_WINDOW_S,
   heroWithCaptured,
   type CapturedHero,
   computePower,
@@ -434,21 +438,25 @@ async function refreshCapturedTokens(): Promise<void> {
   }
 }
 
-/** IR-321: captured decode/TTFT for each detected hero whose engine reports
- *  no metrics, by head node and probe model over the last hour. */
+/** IR-321/324: captured decode/TTFT for each detected hero whose engine
+ *  reports no metrics, by head node and probe model over a 60 s window.
+ *  Probe values always win (`heroWithCaptured`); a failed fetch keeps the
+ *  last value, whose age the sub-label shows. */
 let capturedHeroSeq = 0;
+let lastCapturedFetchMs = 0;
 async function refreshCapturedHeroes(): Promise<void> {
-  // The cards timer and the hero watch can overlap: only the newest call
-  // writes, so a slow older call never overwrites a newer result.
+  // The 5 s timer, the cards timer and usage-SSE refreshes can overlap: only
+  // the newest call writes, so a slow older call never overwrites a newer one.
   const seq = ++capturedHeroSeq;
+  lastCapturedFetchMs = Date.now();
   const next = new Map(capturedHeroes.value);
   const wanted = heroProcesses.value.filter((p) => p.detected && !p.engineMetrics && p.hero.model !== null);
   for (const key of next.keys()) if (!wanted.some((p) => p.key === key)) next.delete(key);
   await Promise.all(
     wanted.map(async (p) => {
       try {
-        const res = await fetchUsageOverview(HERO_CAPTURED_RANGE, { nodeId: p.nodeId, model: p.hero.model ?? undefined });
-        next.set(p.key, { model: p.hero.model, requests: res.kpis.requests, decodeTps: res.kpis.decodeTps, ttftP95Ms: res.kpis.ttftP95Ms });
+        const res = await fetchUsageLive({ windowSec: HERO_CAPTURED_WINDOW_S, nodeId: p.nodeId, model: p.hero.model ?? undefined });
+        next.set(p.key, capturedHeroFromLive(res, p.hero.model, Date.now()));
       } catch {
         /* capture store unavailable — this hero keeps its last values */
       }
@@ -518,6 +526,10 @@ watch(feed, async () => {
 let processTimer: ReturnType<typeof setInterval> | null = null;
 let cardsTimer: ReturnType<typeof setInterval> | null = null;
 let downloadTimer: ReturnType<typeof setInterval> | null = null;
+/** IR-324: metrics-less heroes refresh on their own 5 s cadence. */
+let capturedTimer: ReturnType<typeof setInterval> | null = null;
+/** IR-324: coalesces usage-SSE bursts into one refresh at the 2 s boundary. */
+let capturedSseTimer: ReturnType<typeof setTimeout> | null = null;
 /** IRI-081: fleet update posture vs upstream baseline (informational). */
 const updateRows = ref<UpdatesResponse["nodes"]>([]);
 const updateBaseline = ref<UpdatesResponse["baseline"]>(null);
@@ -538,6 +550,10 @@ onMounted(() => {
   refreshUpdates();
   processTimer = setInterval(() => void refreshSetups(), 5_000);
   downloadTimer = setInterval(() => void refreshDownloads(), 10_000);
+  // IR-324: only while a metrics-less hero exists; the fetch itself no-ops.
+  capturedTimer = setInterval(() => {
+    if (heroProcesses.value.some((p) => p.detected && !p.engineMetrics && p.hero.model !== null)) void refreshCapturedHeroes();
+  }, 5_000);
   cardsTimer = setInterval(() => {
     void refreshCards();
     void refreshCharts();
@@ -549,6 +565,8 @@ onUnmounted(() => {
   if (processTimer !== null) clearInterval(processTimer);
   if (cardsTimer !== null) clearInterval(cardsTimer);
   if (downloadTimer !== null) clearInterval(downloadTimer);
+  if (capturedTimer !== null) clearInterval(capturedTimer);
+  if (capturedSseTimer !== null) clearTimeout(capturedSseTimer);
 });
 // New or removed processes appear as soon as the registry poll lands.
 watch(
@@ -564,6 +582,21 @@ watch(
       .map((p) => `${p.key}=${p.hero.model ?? ""}`)
       .join("|"),
   () => void refreshCapturedHeroes(),
+);
+// IR-324: new captured requests arrive as usage frames (batched by the agent).
+// Refresh on the first one and coalesce bursts into one call at the 2 s mark.
+watch(
+  () => live.usageLatest.value[0]?.request.id ?? "",
+  () => {
+    if (capturedRefreshDue(lastCapturedFetchMs, Date.now())) {
+      void refreshCapturedHeroes();
+    } else if (capturedSseTimer === null) {
+      capturedSseTimer = setTimeout(() => {
+        capturedSseTimer = null;
+        void refreshCapturedHeroes();
+      }, 2_000);
+    }
+  },
 );
 // The range filter re-fetches every card and chart.
 watch(range, () => {
@@ -628,6 +661,16 @@ function queueSub(h: HeroData): string {
   if (h.queueRunning !== null) parts.push("running");
   if (h.queueWaiting !== null) parts.push("waiting");
   return parts.join(" · ");
+}
+/** IR-324: the Decode tile's captured sub-label (window, n, age). */
+function capturedSubFor(p: HeroProcess): string | null {
+  const c = capturedHeroes.value.get(p.key);
+  return c === undefined ? null : capturedSubLabel(c, Date.now());
+}
+/** IR-324: the TTFT tile's captured sub-label (p50/p95 + n). */
+function capturedTtftFor(p: HeroProcess): string | null {
+  const c = capturedHeroes.value.get(p.key);
+  return c === undefined ? null : capturedTtftSub(c);
 }
 
 // ─── power bar chart geometry (600×90 viewBox, 240 W envelope at the top) ───
@@ -766,11 +809,11 @@ function heroNote(p: HeroProcess): string | null {
           </div>
           <div :class="heroSplitClass(p.hero)">
             <div :class="heroGridClass(p.hero)">
-              <div class="stat"><span class="stat__label">Decode</span><span class="stat__value">{{ fmtTps(p.hero.decodeTps) }}</span><span v-if="charts.get(p.key)?.peak != null" class="stat__sub">{{ peakSubLabel(charts.get(p.key)!.granularity, charts.get(p.key)!.peak!) }}</span><span v-else-if="p.captured" class="stat__sub">captured · last {{ HERO_CAPTURED_RANGE }}</span></div>
+              <div class="stat"><span class="stat__label">Decode</span><span class="stat__value">{{ fmtTps(p.hero.decodeTps) }}</span><span v-if="charts.get(p.key)?.peak != null" class="stat__sub">{{ peakSubLabel(charts.get(p.key)!.granularity, charts.get(p.key)!.peak!) }}</span><span v-else-if="p.captured" class="stat__sub">{{ capturedSubFor(p) }}</span></div>
               <div class="stat"><span class="stat__label">Prefill</span><span class="stat__value">{{ fmtTps(p.hero.prefillTps) }}</span><span v-if="p.hero.cacheHitPct !== null" class="stat__sub">cache hit {{ Math.round(p.hero.cacheHitPct) }}%</span></div>
               <div class="stat"><span class="stat__label">Queue</span><span class="stat__value">{{ queueValue(p.hero) }}</span><span class="stat__sub">{{ queueSub(p.hero) }}</span></div>
               <div class="stat"><span class="stat__label">KV cache</span><span class="stat__value">{{ num(p.hero.kvCachePct === null ? null : Math.round(p.hero.kvCachePct)) }}<template v-if="p.hero.kvCachePct !== null">%</template></span><div v-if="p.hero.kvCachePct !== null" class="bar" style="margin-top: 6px;"><div class="bar__fill" :style="{ width: p.hero.kvCachePct + '%' }"></div></div></div>
-              <div v-if="showTtft(p.hero)" class="stat"><span class="stat__label">TTFT p95</span><span class="stat__value">{{ ms(p.hero.ttftP95Ms) }}</span><span v-if="p.hero.e2eP95Ms !== null" class="stat__sub">E2E {{ Math.round(p.hero.e2eP95Ms) }} ms</span></div>
+              <div v-if="showTtft(p.hero)" class="stat"><span class="stat__label">TTFT p95</span><span class="stat__value">{{ ms(p.hero.ttftP95Ms) }}</span><span v-if="p.hero.e2eP95Ms !== null" class="stat__sub">E2E {{ Math.round(p.hero.e2eP95Ms) }} ms</span><span v-else-if="p.captured && capturedTtftFor(p) !== null" class="stat__sub">{{ capturedTtftFor(p) }}</span></div>
               <div v-if="showItl(p.hero)" class="stat"><span class="stat__label">ITL p95</span><span class="stat__value">{{ ms(p.hero.itlP95Ms) }}</span></div>
             </div>
             <!-- IR-128: sparklines hidden ONLY on small — shown on medium and

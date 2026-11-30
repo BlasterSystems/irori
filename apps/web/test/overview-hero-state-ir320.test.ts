@@ -73,7 +73,7 @@ describe("hero backend label (IR-320)", () => {
   });
 
   it("decides from the probe's own reading, so captured values cannot flip it back (IR-321)", () => {
-    const filled = heroWithCaptured(NO_METRICS, { model: NO_METRICS.model, requests: 29, decodeTps: 101.7, ttftP95Ms: 450.4 });
+    const filled = heroWithCaptured(NO_METRICS, { model: NO_METRICS.model, requests: 29, timedRequests: 27, windowSec: 60, fetchedAtMs: 0, decodeTpsPerStream: 101.7, decodeTpsTotal: 110.2, ttftP50Ms: 300, ttftP95Ms: 450.4 });
     expect(engineReportsMetrics(filled)).toBe(true);
     expect(heroBackendLabel(filled.backend, true, engineReportsMetrics(NO_METRICS))).toBe("openai-compatible");
   });
