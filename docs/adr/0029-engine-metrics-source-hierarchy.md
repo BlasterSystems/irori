@@ -97,5 +97,5 @@ dsfront publishes the `tensorfold:` family (contract below). Irori's `dsgb10` ap
 - `tasks/research-engine-metrics-realtime-overview.md` (evidence, measured baselines)
 - Epic IR-322 (stories IR-323…IR-329)
 - ADR-0008 (capture proxy), ADR-0021 (ephemeral SSE rule), ADR-0026/0027/0028 (probe ownership and provenance)
-- an operator fork of `Picom-code/pico-dgx-ds4` fork #1 (upstream #39 + #49) and #2 (TPOT), main `bcab037`; `ds41f-4xgx10-switchless/docs/operations.md` (the `tensorfold:` table), `frontend/src/server.rs` (the exposition).
+- Operator fork of `Picom-code/pico-dgx-ds4`: #1 (upstream #39 + #49) and #2 (TPOT), main `bcab037`; `ds41f-4xgx10-switchless/docs/operations.md` (the `tensorfold:` table), `frontend/src/server.rs` (the exposition).
 - Upstream `Picom-code/pico-dgx-ds4` #39/#49 remain open; the fork is the deployed contract until they merge.
