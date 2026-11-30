@@ -37,6 +37,7 @@ import {
   granularityMs,
   engineReportsMetrics,
   heroBackendLabel,
+  heroChartSourceLine,
   heroDataForPort,
   heroLiveSpark,
   heroMetricsNote,
@@ -48,6 +49,7 @@ import {
   peakDecode,
   peakSubLabel,
   powerBarSlot,
+  rangeWindowLabel,
   relativeTime,
   ringLentFromMeta,
   snapshotNodeWatts,
@@ -242,14 +244,20 @@ interface HeroChartEntry {
   chart: LensChart;
   peak: number | null;
   granularity: string;
+  /** IR-335: what built this chart — engine probe data or the captured aggregate. */
+  source: "engine" | "captured";
 }
 
 const charts = ref<Map<string, HeroChartEntry>>(new Map());
 let chartSeq = 0;
 
-/** IR-331: the engine's own last 60 s, built from the 2 s SSE ring. */
+/** IR-335: the 30 m ring tier — the engine's own 2 s probes over the last
+ *  half hour. Built only while the menu range is 30m (every other range
+ *  reads the probe bucket chart below), and empty when the ring holds fewer
+ *  than two passes so a short ring falls through to the buckets. */
 const liveCharts = computed<Map<string, HeroChartEntry>>(() => {
   const out = new Map<string, HeroChartEntry>();
+  if (range.value !== "30m") return out;
   for (const p of heroProcesses.value) {
     if (!p.engineMetrics) continue;
     const entries = live.getLlmHistory(p.nodeId);
@@ -258,7 +266,7 @@ const liveCharts = computed<Map<string, HeroChartEntry>>(() => {
     const newest = entries[entries.length - 1]?.serverTimeMs ?? 0;
     const points: LlmHistoryPoint[] = [];
     for (const entry of entries) {
-      if (entry.serverTimeMs < newest - 60_000) continue;
+      if (entry.serverTimeMs < newest - 1_800_000) continue;
       const port = entry.ports.find((x) => x.port === p.hero.port);
       if (port === undefined) continue;
       points.push({
@@ -274,14 +282,18 @@ const liveCharts = computed<Map<string, HeroChartEntry>>(() => {
     }
     if (points.length < 2) continue;
     out.set(p.key, {
-      chart: heroLiveSpark(points, "last 60 s"),
+      chart: heroLiveSpark(points, "last 30 m"),
       peak: peakDecode(points),
-      granularity: "60s",
+      granularity: "30m",
+      source: "engine",
     });
   }
   return out;
 });
 
+/** IR-335: the ring tier only exists at the 30m range (liveCharts is empty
+ *  otherwise); every other range reads the bucket chart — probe minute/hour
+ *  buckets, or the captured aggregate for a metrics-less engine. */
 function chartFor(p: HeroProcess): HeroChartEntry | undefined {
   return (p.engineMetrics ? liveCharts.value.get(p.key) : undefined) ?? charts.value.get(p.key);
 }
@@ -291,12 +303,21 @@ function chartSource(p: HeroProcess): "live" | "history" | null {
   return charts.value.has(p.key) ? "history" : null;
 }
 
-/** IR-331: seed the 60 s ring from the hub's in-memory ring on load. */
+/** IR-335: the card's source line — source and window named (ADR-0029). */
+function chartLineFor(p: HeroProcess): string {
+  const kind = chartSource(p);
+  const entry = chartFor(p);
+  if (kind === null || entry === undefined) return "";
+  return heroChartSourceLine(kind, entry.source, range.value, entry.granularity);
+}
+
+/** IR-331/IR-335: seed the 30 m ring from the hub's in-memory ring on load
+ *  and on entry to 30m; the SSE stream keeps appending either way. */
 async function seedLiveCharts(): Promise<void> {
   const nodeIds = new Set(heroProcesses.value.map((p) => p.nodeId));
   for (const nodeId of nodeIds) {
     try {
-      const entries = await fetchLlmRecent(nodeId, 60);
+      const entries = await fetchLlmRecent(nodeId, 1800);
       live.seedLlmHistory(
         nodeId,
         entries.map((e) => ({
@@ -306,7 +327,7 @@ async function seedLiveCharts(): Promise<void> {
         })),
       );
     } catch {
-      // Older hub / no ring yet — the SSE stream fills it at 2 s.
+      // Older hub (clamp still 300) / no ring yet — the SSE stream fills it.
     }
   }
 }
@@ -347,11 +368,12 @@ async function refreshCharts(): Promise<void> {
           chart: heroSpark(capturedPoints, capturedRangeLabel(capturedUsageRange(range.value))),
           peak: peakDecode(capturedPoints),
           granularity: "hour",
+          source: "captured",
         });
         continue;
       }
       if (points === undefined) continue;
-      next.set(process.key, { chart: heroSpark(points, rangeLabel.value), peak: peakDecode(points), granularity });
+      next.set(process.key, { chart: heroSpark(points, rangeLabel.value), peak: peakDecode(points), granularity, source: "engine" });
     }
   }
   if (seq === chartSeq) charts.value = next;
@@ -724,10 +746,12 @@ watch(
     }
   },
 );
-// The range filter re-fetches every card and chart.
+// The range filter re-fetches every card and chart. IR-335: entering 30m
+// re-seeds the ring so the 30 m tier shows the full window immediately.
 watch(range, () => {
   void refreshCards();
   void refreshCharts();
+  if (range.value === "30m") void seedLiveCharts();
 });
 
 // ─── formatting helpers ─────────────────────────────────────────────────────
@@ -966,10 +990,10 @@ function heroNote(p: HeroProcess): string | null {
                 :format="fmtTps"
                 labeled
                 :time-format="fmtChartTime"
-                :aria-label="`decode and prefill, ${chartSource(p) === 'live' ? 'last 60 s' : rangeLabel}`"
+                :aria-label="`decode and prefill, ${rangeWindowLabel(range)}`"
               />
               <p class="stat__sub" style="margin-top: 4px;">
-                {{ chartSource(p) === "live" ? "tok/s · last 60 s · engine · 2 s samples" : `tok/s · history · ${rangeLabel}` }}
+                {{ chartLineFor(p) }}
               </p>
             </div>
           </div>

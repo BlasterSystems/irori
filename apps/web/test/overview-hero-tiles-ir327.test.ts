@@ -102,8 +102,8 @@ describe("hero tile sources (IR-327)", () => {
     expect(t.showTtft).toBe(true);
   });
 
-  it("names a 60 s peak without calling it an hour", () => {
-    expect(peakSubLabel("60s", 168)).toBe("peak 60 s 168");
+  it("names a 30 m peak without calling it an hour", () => {
+    expect(peakSubLabel("30m", 168)).toBe("peak 30 m 168");
   });
 
   it("the live block drives the tiles with aggregate primary", () => {

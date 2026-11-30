@@ -1348,14 +1348,15 @@ export function createApp(deps: AppDeps): Express {
     res.status(404).json({ error: "no llm data available" });
   });
 
-  // IR-331: the last N seconds of probe passes for the hero's 60 s now chart.
-  // In-memory only; the durable history stays /llm/history.
+  // IR-331/IR-335: the last N seconds of probe passes for the hero's ring
+  // chart — the 30 m tier reads 1800. In-memory only; the durable history
+  // stays /llm/history.
   app.get("/api/v1/nodes/:id/llm/recent", async (req, res) => {
     const id = parseUuidParam(req);
     if (id === null) return res.status(400).json({ error: "invalid node id" });
     const windowSec = Number(req.query.windowSec ?? 60);
-    if (!Number.isFinite(windowSec) || windowSec < 5 || windowSec > 300) {
-      return res.status(400).json({ error: "windowSec must be between 5 and 300" });
+    if (!Number.isFinite(windowSec) || windowSec < 5 || windowSec > 1800) {
+      return res.status(400).json({ error: "windowSec must be between 5 and 1800" });
     }
     const store = requireStore(res);
     if (!store) return;

@@ -413,10 +413,11 @@ export function peakDecode(points: LlmHistoryPoint[]): number | null {
 
 /** IR-235: the hero peak sub-label names the bucket granularity the peak was
  *  computed over — an hour-bucket "peak" is a bucket average, never the
- *  instant hero value, so a bare "peak N" reads as a contradiction. */
+ *  instant hero value, so a bare "peak N" reads as a contradiction. IR-335:
+ *  the 30 m ring tier names its window too. */
 export function peakSubLabel(granularity: string, peak: number): string {
   const word =
-    granularity === "60s" ? "60 s" : granularity === "minute" ? "minute" : granularity === "day" ? "day" : "hour";
+    granularity === "30m" ? "30 m" : granularity === "minute" ? "minute" : granularity === "day" ? "day" : "hour";
   return `peak ${word} ${Math.round(peak)}`;
 }
 
@@ -470,8 +471,8 @@ export function heroSpark(
   );
 }
 
-/** IR-331: the 60 s now chart uses one tok/s scale so its y axis is truthful. */
-export function heroLiveSpark(points: LlmHistoryPoint[], label = "last 60 s", width = 600, height = 130): LensChart {
+/** IR-331: the ring chart uses one tok/s scale so its y axis is truthful. */
+export function heroLiveSpark(points: LlmHistoryPoint[], label: string, width = 600, height = 130): LensChart {
   return heroSpark(points, label, width, height, false);
 }
 
@@ -523,6 +524,43 @@ export const OVERVIEW_RANGES = [
   { value: "30d", label: "month" },
 ] as const;
 export type OverviewRange = (typeof OVERVIEW_RANGES)[number]["value"];
+
+/** IR-335: the chart window in words, for the hero chart's aria-label and
+ *  source line ("last 30 m", "last 24 h", "last week" — the menu's week and
+ *  month are the 7d/30d history ranges). */
+export function rangeWindowLabel(r: OverviewRange): string {
+  switch (r) {
+    case "30m":
+      return "last 30 m";
+    case "1h":
+      return "last 1 h";
+    case "4h":
+      return "last 4 h";
+    case "24h":
+      return "last 24 h";
+    case "7d":
+      return "last week";
+    case "30d":
+      return "last month";
+  }
+}
+
+/** IR-335: the hero chart's source line — source and window named per
+ *  ADR-0029. The 30 m ring tier is fixed engine/2 s samples; bucket tiers
+ *  name the probe bucket resolution; the captured aggregate names its
+ *  window and source (its bucket size is the usage API's, not the probe's). */
+export function heroChartSourceLine(
+  kind: "live" | "history",
+  source: "engine" | "captured",
+  range: OverviewRange,
+  granularity: string,
+): string {
+  if (kind === "live") return "tok/s · last 30 m · engine · 2 s samples";
+  const windowLabel = rangeWindowLabel(range);
+  if (source === "captured") return `tok/s · ${windowLabel} · captured`;
+  const samples = granularity === "minute" ? "1 m samples" : granularity === "day" ? "1 d samples" : "1 h samples";
+  return `tok/s · ${windowLabel} · engine · ${samples}`;
+}
 
 /** Bucket duration for an analytics granularity. */
 export function granularityMs(g: "minute" | "hour" | "day"): number {
