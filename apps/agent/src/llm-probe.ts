@@ -1065,11 +1065,13 @@ export class LlmPortProbe {
   }
 
   /**
-   * IR-328: dsgb10 (dsfront) publishes no counters — its HTTP surface is
-   * /health, /v1/models and /v1/chat/completions. The health endpoint is
+   * IR-328/329: dsgb10 (dsfront) publishes no counters today — its HTTP
+   * surface is /health, /v1/models and /v1/chat/completions. /health is
    * text-only and unauthenticated: 200 "ok", or 503 with the reason, which
    * is a real serving state (the ring lent to a development job, or the
-   * engine not connected) rather than a probe failure.
+   * engine not connected) rather than a probe failure. When the engine
+   * ships the ADR-0029 /metrics contract, the counters feed the same fields
+   * every other backend uses; until then everything stays null.
    */
   private async applyDsgb10Metrics(): Promise<LlmMetrics> {
     const out: LlmMetrics = {};
@@ -1085,6 +1087,49 @@ export class LlmPortProbe {
         engineMeta.engineConnected = false;
       }
     }
+
+    const m = await this.getText("/metrics");
+    if (m !== null) {
+      const series = parsePromText(m.text);
+      const running = promSum(series, "dsgb10_requests_running");
+      if (running !== null) out.queueRunning = Math.round(running);
+      const waiting = promSum(series, "dsgb10_requests_waiting");
+      if (waiting !== null) out.queueWaiting = Math.round(waiting);
+      const kvUsed = promSum(series, "dsgb10_kv_used_bytes");
+      const kvPool = promSum(series, "dsgb10_kv_pool_bytes");
+      if (kvUsed !== null && kvPool !== null && kvPool > 0) {
+        out.kvCachePct = round2(Math.min(100, Math.max(0, (kvUsed / kvPool) * 100)));
+      }
+      const decodeCounter = promSum(series, "dsgb10_decode_tokens_total");
+      const prefillCounter = promSum(series, "dsgb10_prefill_tokens_total");
+      const decodeS = this.sample("dsgb10:decode", decodeCounter);
+      if (decodeS !== null) out.decodeTps = decodeS.rate;
+      const prefillS = this.sample("dsgb10:prefill", prefillCounter);
+      const reusedS = this.sample("dsgb10:reused", promSum(series, "dsgb10_prefill_reused_tokens_total"));
+      if (prefillS !== null) {
+        // Prefill EXCLUDES reused tokens — a 95 % cache turn must not read as
+        // an absurd tok/s (the TensorFold rule).
+        if (reusedS !== null && !reusedS.seeded && reusedS.dtSec > 0 && prefillS.dtSec === reusedS.dtSec) {
+          out.prefillTps = round2(Math.max(0, (prefillS.delta - reusedS.delta) / prefillS.dtSec));
+        } else {
+          out.prefillTps = prefillS.rate;
+        }
+      }
+      if (decodeCounter !== null || prefillCounter !== null) {
+        out.tokens = { generated: decodeCounter, prompt: prefillCounter, cached: promSum(series, "dsgb10_prefill_reused_tokens_total") };
+      }
+      const ttft = this.vllmQuantile(series, "dsgb10_ttft_seconds");
+      if (ttft !== null) out.ttftP95Ms = ttft;
+      const e2e = this.vllmQuantile(series, "dsgb10_e2e_seconds");
+      if (e2e !== null) out.e2eP95Ms = e2e;
+      const itl = this.vllmQuantile(series, "dsgb10_itl_seconds");
+      if (itl !== null) out.itlP95Ms = itl;
+      const slots = promSum(series, "dsgb10_slots_total");
+      if (slots !== null) engineMeta.slotsTotal = Math.round(slots);
+      const ringLent = promSum(series, "dsgb10_ring_lent");
+      if (ringLent !== null) engineMeta.ringLent = ringLent > 0;
+    }
+
     if (this.contextLength !== null) engineMeta.contextLength = this.contextLength;
     if (Object.keys(engineMeta).length > 0) out.engineMeta = engineMeta;
     return out;

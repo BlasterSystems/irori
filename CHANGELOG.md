@@ -6,6 +6,27 @@ All notable changes to Irori are recorded here. Format follows
 
 ## [Unreleased]
 
+## [0.10.0] — 2026-11-30
+
+### Added
+
+- **Live engine metrics for metrics-less engines** (IR-322: IR-323–IR-329;
+  ADR-0029). The source hierarchy is engine metrics → capture-proxy live
+  block → captured history, one source per hero tile with the source and
+  window named.
+  - `GET /api/v1/usage/live`: true p50/p95 over raw captured requests for
+    10–3600 s windows, with per-stream and aggregate decode (IR-323).
+  - The Overview hero refreshes captured values every 5 s and on usage
+    events (IR-324); the Decode primary is the endpoint's aggregate rate and
+    the sub-labels carry the per-stream mean, observed in-flight count and
+    window (IR-327). The hero chart falls back to the captured series.
+  - The capture proxy computes per-port live stats (in-flight, rolling 60 s
+    decode/TTFT, uncontended prefill estimate) and ships them on a new
+    ephemeral `llm-live` SSE frame — never stored or rolled up (IR-325/326).
+  - `dsgb10` (the pico-dgx-ds4 front-end) is recognised as its own backend
+    with its `/health` ring-lent state (IR-328), plus an ADR-0029 `/metrics`
+    contract the probe reads once the engine ships it (IR-329).
+
 ## [0.9.0] — 2026-11-29
 
 ### Added

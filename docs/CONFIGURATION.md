@@ -68,11 +68,18 @@ serving heroes and the Token stats card; the power card is pinned to the
 24h window and the Fleet now surfaces read live snapshots.
 
 When an engine publishes no metrics (IR-320, IR-321), its hero says "no
-engine metrics" and shows Decode and TTFT p95 from the capture proxy's
-requests over the last hour, labelled "captured". Token stats shows captured
-totals only while the token ledger has no tokens in range; the usage API's
-ranges are coarser, so 30m reads the last 1h and 4h the last 24h, and the
-card's chip names the window used. Captured totals carry no deltas. The sidebar
+engine metrics" and shows Decode and TTFT from captured requests over a
+60 s window (IR-323/324), refreshed every 5 s and on usage events. Each
+tile names its source and window (IR-327): the Decode primary is the
+endpoint's aggregate rate, with the per-stream mean and the observed
+in-flight count in the sub-label; for an engine behind a capture proxy the
+figures come from the agent's ephemeral `llm-live` frame at the probe
+cadence (IR-325/326). `dsgb10` (the pico-dgx-ds4 front-end) is probed as
+its own backend; a lent ring shows a "ring lent" chip (IR-328, ADR-0029).
+Token stats shows captured totals only while the token ledger has no tokens
+in range; the usage API's ranges are coarser, so 30m reads the last 1h and
+4h the last 24h, and the card's chip names the window used. Captured totals
+carry no deltas. The sidebar
 collapse persists under `irori.sidebar.collapsed`. Neither is a server
 setting; both degrade to session-only when localStorage is unavailable.
 

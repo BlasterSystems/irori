@@ -108,6 +108,33 @@ ds4_banks_total 12
 ds4_spec_accept_ratio 0.7736
 `;
 
+/** IR-329: the ADR-0029 contract as dsfront would publish it. */
+const DSGB10_METRICS = `# TYPE dsgb10_requests_running gauge
+dsgb10_requests_running 2
+# TYPE dsgb10_requests_waiting gauge
+dsgb10_requests_waiting 1
+# TYPE dsgb10_slots_total gauge
+dsgb10_slots_total 16
+# TYPE dsgb10_kv_used_bytes gauge
+dsgb10_kv_used_bytes 68719476736
+# TYPE dsgb10_kv_pool_bytes gauge
+dsgb10_kv_pool_bytes 137438953472
+# TYPE dsgb10_prefill_tokens_total counter
+dsgb10_prefill_tokens_total 100000
+# TYPE dsgb10_prefill_reused_tokens_total counter
+dsgb10_prefill_reused_tokens_total 80000
+# TYPE dsgb10_decode_tokens_total counter
+dsgb10_decode_tokens_total 5000
+# TYPE dsgb10_ring_lent gauge
+dsgb10_ring_lent 0
+# TYPE dsgb10_ttft_seconds histogram
+dsgb10_ttft_seconds_bucket{le="0.5"} 1
+dsgb10_ttft_seconds_bucket{le="1"} 2
+dsgb10_ttft_seconds_bucket{le="+Inf"} 2
+dsgb10_ttft_seconds_count 2
+dsgb10_ttft_seconds_sum 1.2
+`;
+
 /** sparkControl LlmProbe.tensorfold.test.js — CUDA_MODELS (CUDA `tensorfold serve`). */
 const CUDA_MODELS = {
   object: "list",
@@ -706,6 +733,35 @@ it("detects dsgb10 from owned_by and reports the health state (IR-328)", async (
   state.healthText = "engine not connected\n";
   const disconnected = parseSnapshot(await probe.probe(false));
   expect(disconnected.engineMeta).toMatchObject({ engineConnected: false });
+});
+
+it("reads the ADR-0029 /metrics contract when the engine publishes it (IR-329)", async () => {
+  const clock = makeClock();
+  const state = { metrics: DSGB10_METRICS };
+  const srv = await startTracked({
+    "/v1/models": () => ({ json: { data: [{ id: "deepseek-v4.1-flash", owned_by: "dsgb10", max_model_len: 1048576 }] } }),
+    "/health": () => ({ status: 200, text: "ok\n" }),
+    "/metrics": () => ({ text: state.metrics }),
+  });
+  const probe = new LlmPortProbe({ port: srv.port, now: clock.now });
+
+  const seed = parseSnapshot(await probe.probe(false));
+  expect(seed.backend).toBe("dsgb10");
+  expect(seed.queueRunning).toBe(2);
+  expect(seed.queueWaiting).toBe(1);
+  expect(seed.decodeTps).toBe(0); // counters seeded → rate 0
+  expect(seed.kvCachePct).toBe(50); // used / pool
+  expect(seed.engineMeta).toMatchObject({ engineConnected: true, slotsTotal: 16, contextLength: 1048576 });
+
+  clock.advance(2000);
+  state.metrics = DSGB10_METRICS.replace("dsgb10_decode_tokens_total 5000", "dsgb10_decode_tokens_total 5400")
+    .replace("dsgb10_prefill_tokens_total 100000", "dsgb10_prefill_tokens_total 110000")
+    .replace("dsgb10_prefill_reused_tokens_total 80000", "dsgb10_prefill_reused_tokens_total 86000");
+  const live = parseSnapshot(await probe.probe(false));
+  expect(live.decodeTps).toBe(200); // Δ400 / 2 s
+  expect(live.prefillTps).toBe(2000); // (Δ10000 − Δ6000 reused) / 2 s
+  expect(live.tokens).toEqual({ generated: 5400, prompt: 110000, cached: 86000 });
+  expect(live.ttftP95Ms).toBeCloseTo(950, 0); // interpolates the le=1 bucket
 });
 
 it("never reports an earlier engine's model for the next engine on the port (IRI-187)", async () => {
