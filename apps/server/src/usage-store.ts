@@ -15,6 +15,7 @@ import {
   type UsageCostResponse,
   type UsageErrorsResponse,
   type UsageFilters,
+  type UsageLiveResponse,
   type UsageModelsResponse,
   type UsageOverviewResponse,
   type UsageRange,
@@ -152,6 +153,8 @@ export interface UsageStore {
   /** Inserts a batch; returns the number of NEW rows (duplicates skipped). */
   insertBatch(nodeId: string, events: UsageRequest[]): Promise<number>;
   overview(filters: UsageFilters): Promise<UsageOverviewResponse>;
+  /** IR-323: true short-window percentiles over raw rows (no buckets). */
+  live(query: { windowSec: number; nodeId?: string; model?: string }): Promise<UsageLiveResponse>;
   /** IRI-072: per-group cost rows (model|client|setup|day|node). */
   cost(query: UsageCostQuery): Promise<UsageCostResponse>;
   requests(
@@ -192,6 +195,31 @@ function rangeWindow(range: UsageRange): { granularity: "hour" | "day"; sinceIso
 function openBucketStart(granularity: "hour" | "day"): string {
   const alignedMs = granularity === "day" ? 86_400_000 : 3_600_000;
   return new Date(Math.floor(Date.now() / alignedMs) * alignedMs).toISOString();
+}
+
+/**
+ * IR-323: maps one aggregate row to the live response. Pure so the null/zero
+ * rules are unit-tested without a database: no sample → null, never 0.
+ */
+export function liveFromRow(row: Record<string, unknown>, windowSec: number, nowMs = Date.now()): UsageLiveResponse {
+  const num = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+  const nullable = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
+  const completionTokens = num(row.completion_tokens);
+  return {
+    windowSec,
+    since: new Date(nowMs - windowSec * 1000).toISOString(),
+    requests: num(row.requests),
+    errors: num(row.errors),
+    timedRequests: num(row.timed),
+    ttftP50Ms: nullable(row.ttft_p50),
+    ttftP95Ms: nullable(row.ttft_p95),
+    decodeTpsPerStream: nullable(row.decode_per_stream),
+    // Endpoint aggregate: the tokens the engine produced per second of window.
+    decodeTpsTotal: completionTokens > 0 ? Math.round((completionTokens / windowSec) * 100) / 100 : null,
+    promptTokens: num(row.prompt_tokens),
+    completionTokens,
+    cachedTokens: num(row.cached_tokens),
+  };
 }
 
 /** Additive/weighted aggregate over request groups (open-bucket merge). */
@@ -762,6 +790,29 @@ export function createUsageStore(db: Db, opts: UsageStoreOptions = {}): UsageSto
       const costMinor = series.reduce((s, p) => s + p.costMinor, 0);
       const pricing = opts.pricing === undefined ? null : await opts.pricing();
       return { range, granularity, kpis, series, tokenMix, rejected, costMinor, costCurrency: pricing?.currency ?? null };
+    },
+
+    async live({ windowSec, nodeId, model }) {
+      // Raw rows only: the bucket pipeline cannot answer a 60 s window, and
+      // the existing (node|model, received_at) indexes carry the filter.
+      const conds = [sql`received_at >= now() - make_interval(secs => ${windowSec}::int)`];
+      if (nodeId !== undefined) conds.push(sql`node_id = ${nodeId}`);
+      if (model !== undefined) conds.push(sql`model = ${model}`);
+      const rows = await db.execute(sql`
+        select count(*)::int as requests,
+               count(*) filter (where error is not null or status >= 400)::int as errors,
+               count(ttft_ms)::int as timed,
+               percentile_cont(0.5) within group (order by ttft_ms)::float8 as ttft_p50,
+               percentile_cont(0.95) within group (order by ttft_ms)::float8 as ttft_p95,
+               coalesce(sum(prompt_tokens), 0)::float8 as prompt_tokens,
+               coalesce(sum(completion_tokens), 0)::float8 as completion_tokens,
+               coalesce(sum(cached_tokens), 0)::float8 as cached_tokens,
+               (sum(completion_tokens * decode_tps)
+                 / nullif(sum(completion_tokens) filter (where decode_tps is not null), 0))::float8 as decode_per_stream
+        from llm_requests
+        where ${sql.join(conds, sql` and `)}
+      `);
+      return liveFromRow(rows[0] ?? {}, windowSec);
     },
 
     async requests({ range, nodeId, model, project, agentType, page, limit, errorOnly, sig, status }) {

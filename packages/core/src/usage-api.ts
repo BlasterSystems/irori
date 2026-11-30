@@ -105,6 +105,51 @@ export const usageOverviewResponseSchema = z.object({
 
 export type UsageOverviewResponse = z.infer<typeof usageOverviewResponseSchema>;
 
+/* ── IR-323: short-window live KPIs over raw rows ─────────────────────────── */
+
+/** Default live window: short enough to read as "now", long enough to smooth
+ *  a single request's decode rate. */
+export const USAGE_LIVE_DEFAULT_WINDOW_S = 60;
+export const USAGE_LIVE_MIN_WINDOW_S = 10;
+export const USAGE_LIVE_MAX_WINDOW_S = 3600;
+
+export const usageLiveQuerySchema = z.object({
+  windowSec: z.coerce
+    .number()
+    .int()
+    .min(USAGE_LIVE_MIN_WINDOW_S)
+    .max(USAGE_LIVE_MAX_WINDOW_S)
+    .default(USAGE_LIVE_DEFAULT_WINDOW_S),
+  nodeId: z.string().uuid().optional(),
+  model: z.string().min(1).max(300).optional(),
+});
+export type UsageLiveQuery = z.infer<typeof usageLiveQuerySchema>;
+
+/**
+ * IR-323: true percentiles over raw `llm_requests` for a short window (the
+ * bucket overview's p95 is a weighted mean of per-bucket p95s). Decode is
+ * reported in both semantics the UI needs: per-stream (token-weighted mean
+ * of per-request rates) and total (tokens the endpoint produced per second).
+ * Nulls mean "no sample", never zero.
+ */
+export const usageLiveResponseSchema = z.object({
+  windowSec: z.number().int().positive(),
+  /** Window start (ISO) — the card's label and age derive from it. */
+  since: z.string(),
+  requests: z.number().int(),
+  errors: z.number().int(),
+  /** Requests that carried TTFT — the percentile denominator. */
+  timedRequests: z.number().int(),
+  ttftP50Ms: nullableNumber,
+  ttftP95Ms: nullableNumber,
+  decodeTpsPerStream: nullableNumber,
+  decodeTpsTotal: nullableNumber,
+  promptTokens: z.number(),
+  completionTokens: z.number(),
+  cachedTokens: z.number(),
+});
+export type UsageLiveResponse = z.infer<typeof usageLiveResponseSchema>;
+
 export const usageRequestsResponseSchema = z.object({
   total: z.number().int(),
   rows: z.array(usageRequestRowSchema),
