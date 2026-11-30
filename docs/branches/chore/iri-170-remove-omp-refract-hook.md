@@ -10,6 +10,7 @@ Every omp session in this repo printed `handler timed out after 30000ms` at the 
 - `docs/PLATFORM_SUPPORT.md`: omp's Agent-hooks cell and the agent-tooling table row now record the removal and the reason instead of claiming a 120 s run that the 30 s cap makes unreachable.
 - `.refract.md`: records the hook removal, the reason, and a revisit trigger so a future refract repair does not silently restore the hook.
 - `.agentic/manifest.json`: re-hashed `docs/PLATFORM_SUPPORT.md` so the `.agentic/bin/validate` CI gate passes (same treatment as the 2026-11-19 run).
+- `docs/CONFIGURATION.md`: replaced the stale "end-of-turn test hooks fit the 120 s timeout" paragraph with the removal record, the omp 30 000 ms hard cap, and the revisit trigger.
 
 ## Business rules and constraints
 
@@ -18,7 +19,7 @@ Every omp session in this repo printed `handler timed out after 30000ms` at the 
 
 ## Edge cases handled
 
-- The Claude Code Stop hook is not restored — it was already removed by the user on 2026-11-19 (`.claude/settings.json` is `{}`); IRI-170's acceptance criteria predate that state and are corrected here.
+- The Claude Code Stop hook is not restored — it was already removed by the user on 2026-11-19 (`.claude/settings.json` is `{}`); the owner explicitly confirmed including that previously uncommitted removal in this PR on 2026-11-30 (approval prompt during preparation, restated on the record in the PR body). IRI-170's acceptance criteria predate that state and are corrected here.
 - A git worktree checkout of an unrelated feature branch still carries its own copy of the hook file; it is intentionally untouched.
 
 ## Integration impact
@@ -43,3 +44,4 @@ Every omp session in this repo printed `handler timed out after 30000ms` at the 
 ## Changelog
 
 - 2026-11-30: Removed the omp refract `agent_end` hook that could never fit omp's fixed 30 s extension-handler cap; aligned `.refract.md` and `docs/PLATFORM_SUPPORT.md`, re-hashed the agentic manifest (IRI-170).
+- 2026-11-30: `docs/CONFIGURATION.md` — replaced the stale 120 s hook paragraph with the removal record, the omp handler-cap facts, and the revisit trigger; recorded the owner's confirmation of the Stop-hook removal; restored the lost "no permissions policy, `.env` reads not blocked" caveat into the PLATFORM_SUPPORT Permissions cells.

@@ -7,7 +7,7 @@
     "pi",
     "opencode"
   ],
-  "updated_at": "2026-11-30T20:56:56+00:00",
+  "updated_at": "2026-11-30T21:53:14+00:00",
   "files": {
     ".agentic/bin/docs-check": {
       "sha256": "bb84a835599d8b9052231ffe59fae3b1ee29ea9d22345632143f9be03be16e9e",
@@ -125,7 +125,7 @@
       "mutable": true
     },
     "docs/PLATFORM_SUPPORT.md": {
-      "sha256": "14588403f73dac6246ee59f77bf3a1d6d03769f8ccf178db5aaac6d29ec55e69",
+      "sha256": "d3e5d8791597f84f458af0683f1e2570f8e6b8d2d8957f59bc5dec68fdb63e54",
       "executable": false,
       "mutable": false
     },

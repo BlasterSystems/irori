@@ -6,8 +6,8 @@ Support is capability-specific. “Enabled” means the adapter was selected; it
 
 | Platform | Selection | Instructions | Skills | Skill invocation | Permissions | Rules | Subagents | Mcp | Agent hooks |
 |---|---|---|---|---|---|---|---|---|---|
-| Claude Code | Enabled | `AGENTS.md` (native, or `@AGENTS.md` in `CLAUDE.md`) | `.claude/skills` → `.agents/skills` | `/<skill>` | Not selected | `AGENTS.md` | `.claude/agents/*.md` | `.mcp.json` | Not selected — Claude Stop hook removed |
-| OhMyPi (omp) | Enabled | `AGENTS.md` | `.agents/skills` | `/skill:<skill>` | Not selected | `.omp/RULES.md` | `.omp/agents/*.md` | `.omp/mcp.json` | Not selected — omp `agent_end` hook removed (handler cap) |
+| Claude Code | Enabled | `AGENTS.md` (native, or `@AGENTS.md` in `CLAUDE.md`) | `.claude/skills` → `.agents/skills` | `/<skill>` | Not selected — no policy installed, so `.env` reads are not blocked | `AGENTS.md` | `.claude/agents/*.md` | `.mcp.json` | Not selected — Claude Stop hook removed |
+| OhMyPi (omp) | Enabled | `AGENTS.md` | `.agents/skills` | `/skill:<skill>` | Not selected — no policy installed, so `.env` reads are not blocked | `.omp/RULES.md` | `.omp/agents/*.md` | `.omp/mcp.json` | Not selected — omp `agent_end` hook removed (handler cap) |
 
 ## Portable Core
 
