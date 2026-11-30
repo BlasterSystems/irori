@@ -26,3 +26,15 @@ deploy/.env
 
 # Local artifacts (IR-178/179 cleanup)
 coverage/
+
+# Private planning and working notes: kept locally, never published.
+# The task template stays tracked because the research/implement skills read it.
+tasks/*
+!tasks/task-template.md
+docs/research/
+docs/branches/
+mockups/
+
+# macOS resource forks and local agent worktrees
+._*
+.claude/worktrees/

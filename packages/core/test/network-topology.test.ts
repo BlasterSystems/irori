@@ -107,7 +107,7 @@ describe("deriveTopology on the real fleet capture (four-node ring)", () => {
   });
 
   it("flags that every registry host is on the management LAN", () => {
-    const t = deriveTopology({ ...realInput(), nodes: fixture.nodes.map((n) => ({ ...n, hostAddrs: [`10.0.10.${n.name.slice(-1)}`] })) });
+    const t = deriveTopology({ ...realInput(), nodes: fixture.nodes.map((n) => ({ ...n, hostAddrs: [`10.0.0.${n.name.slice(-1)}`] })) });
     expect(t.nodes.every((n) => n.hostOnFabric === false)).toBe(true);
     const w = t.warnings.find((x) => x.code === "push-not-on-fabric")!;
     expect(w.severity).toBe("info");

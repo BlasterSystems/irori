@@ -34,7 +34,7 @@ const hidden = Array.from({ length: 84 }, (_, i) => `m${i}`);
 
 describe("storeLinkNote (IRI-175)", () => {
   it("is a quiet note, not a warning, when the sync user's modelctl is 0.25.1+", () => {
-    const note = storeLinkNote(inv({ unlinked: hidden, warning: LINK_WARNING, versions: { root: "0.25.1", piresbruno: "0.25.1" } }), "piresbruno");
+    const note = storeLinkNote(inv({ unlinked: hidden, warning: LINK_WARNING, versions: { root: "0.25.1", alice: "0.25.1" } }), "alice");
     expect(note?.tone).toBe("note");
     expect(note?.text).toContain("84 of the store's links as directories");
     expect(note?.text).toContain("Syncing from the store works here: modelctl 0.25.1");
@@ -43,9 +43,9 @@ describe("storeLinkNote (IRI-175)", () => {
 
   it("recognises the link warning in the old and the new agent wording, and with no warning text at all", () => {
     for (const warning of [LINK_WARNING, NEW_LINK_WARNING, null]) {
-      const ok = storeLinkNote(inv({ unlinked: hidden, warning, versions: { piresbruno: "0.25.1" } }), "piresbruno");
+      const ok = storeLinkNote(inv({ unlinked: hidden, warning, versions: { alice: "0.25.1" } }), "alice");
       expect(ok?.tone, String(warning)).toBe("note");
-      const old = storeLinkNote(inv({ unlinked: hidden, warning, versions: { piresbruno: "0.25.0" } }), "piresbruno");
+      const old = storeLinkNote(inv({ unlinked: hidden, warning, versions: { alice: "0.25.0" } }), "alice");
       expect(old?.tone, String(warning)).toBe("warn");
       // The page's own sentence, never the agent's raw text.
       expect(old?.text).not.toContain("active entries are not visible");
@@ -53,15 +53,15 @@ describe("storeLinkNote (IRI-175)", () => {
   });
 
   it("stays a warning with the pin remedy when that modelctl is older", () => {
-    const note = storeLinkNote(inv({ unlinked: hidden, warning: LINK_WARNING, versions: { piresbruno: "0.25.0" } }), "piresbruno");
+    const note = storeLinkNote(inv({ unlinked: hidden, warning: LINK_WARNING, versions: { alice: "0.25.0" } }), "alice");
     expect(note?.tone).toBe("warn");
     expect(note?.text).toContain("will not work here with modelctl 0.25.0");
     expect(note?.text).toContain("modelctl pin to 0.25.1");
   });
 
   it("does not send the reader to the pin when the version is unknown", () => {
-    for (const versions of [{ piresbruno: null }, {}] as Array<Record<string, string | null>>) {
-      const note = storeLinkNote(inv({ unlinked: hidden, warning: LINK_WARNING, versions }), "piresbruno");
+    for (const versions of [{ alice: null }, {}] as Array<Record<string, string | null>>) {
+      const note = storeLinkNote(inv({ unlinked: hidden, warning: LINK_WARNING, versions }), "alice");
       expect(note?.tone).toBe("warn");
       expect(note?.text).toContain("modelctl version could not be read");
       expect(note?.text).toContain("Refresh the inventory");
@@ -70,8 +70,8 @@ describe("storeLinkNote (IRI-175)", () => {
   });
 
   it("judges the user the sync runs as, not another user on the node", () => {
-    const versions = { root: "0.25.1", piresbruno: "0.25.0" };
-    expect(storeLinkNote(inv({ unlinked: ["m"], warning: LINK_WARNING, versions }), "piresbruno")?.tone).toBe("warn");
+    const versions = { root: "0.25.1", alice: "0.25.0" };
+    expect(storeLinkNote(inv({ unlinked: ["m"], warning: LINK_WARNING, versions }), "alice")?.tone).toBe("warn");
     // no cache user: the agent user (root) runs the sync
     expect(storeLinkNote(inv({ unlinked: ["m"], warning: LINK_WARNING, versions }), null)?.tone).toBe("note");
     expect(storeLinkNote(inv({ unlinked: ["m"], warning: LINK_WARNING, versions }), null)?.text).toContain("1 of the store's links as a directory");

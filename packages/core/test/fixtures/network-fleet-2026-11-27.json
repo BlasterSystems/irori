@@ -27,14 +27,14 @@
    "id": "ce3a2638-1ae4-4882-8239-7bf17b8413fc",
    "name": "DGX-4",
    "kind": "spark",
-   "host": "10.0.10.7",
+   "host": "10.0.0.7",
    "online": true
   },
   {
    "id": "63a12a25-296f-4b89-b1ce-982ed5992aaf",
    "name": "NAS",
    "kind": "nas",
-   "host": "10.0.10.26",
+   "host": "10.0.0.26",
    "online": true
   }
  ],
@@ -47,7 +47,7 @@
     "speedMbps": 1000,
     "operState": "up",
     "addrs": [
-     "10.0.10.4",
+     "10.0.0.4",
      "fe80::93e:d88b:c9d6:667b"
     ]
    },
@@ -138,7 +138,7 @@
     "speedMbps": 1000,
     "operState": "up",
     "addrs": [
-     "10.0.10.5",
+     "10.0.0.5",
      "fe80::a8aa:6d9b:b973:b0b7"
     ]
    },
@@ -221,7 +221,7 @@
     "speedMbps": 1000,
     "operState": "up",
     "addrs": [
-     "10.0.10.6",
+     "10.0.0.6",
      "fe80::ef2c:444d:88e3:e019"
     ]
    },
@@ -304,7 +304,7 @@
     "speedMbps": 1000,
     "operState": "up",
     "addrs": [
-     "10.0.10.7",
+     "10.0.0.7",
      "fe80::bed4:911d:6ed1:2697"
     ]
    },

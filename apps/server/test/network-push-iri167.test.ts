@@ -34,14 +34,14 @@ describe("fabric push hosts", () => {
     expect(fabricHostsFor(topology, id("DGX-2"), id("DGX-1"))).toEqual(["10.100.112.2", "10.100.113.2"]);
     expect(fabricHostsFor(topology, id("DGX-1"), id("DGX-3"))).toEqual([]); // ring: two hops
     expect(nodeForFabricIp(topology, "10.100.113.1")).toBe(id("DGX-2"));
-    expect(nodeForFabricIp(topology, "10.0.10.5")).toBeNull();
+    expect(nodeForFabricIp(topology, "10.0.0.5")).toBeNull();
   });
 
   it("rewrites a direct push to per-lane fabric hosts, keeping the cache user and no LAN host", async () => {
-    const params = { name: "GLM-5.3", hosts: [`piresbruno@${host("DGX-2")}`], jobs: 4 };
+    const params = { name: "GLM-5.3", hosts: [`alice@${host("DGX-2")}`], jobs: 4 };
     expect(await rewritePushHosts(deps, id("DGX-1"), params)).toEqual({
       name: "GLM-5.3",
-      hosts: ["piresbruno@10.100.112.1", "piresbruno@10.100.113.1"],
+      hosts: ["alice@10.100.112.1", "alice@10.100.113.1"],
       jobs: 4,
       // IRI-182: the destination is resolved once, here, for the settle.
       _destNodeIds: [id("DGX-2")],
@@ -76,8 +76,8 @@ describe("fabric push hosts", () => {
 
   it("keeps a remediated re-push on the fabric addresses whose keys were pinned", async () => {
     // Review U2: the remediator pinned host keys for exactly these hosts.
-    const remediated = { name: "m", hosts: ["piresbruno@10.100.112.1", "piresbruno@10.100.113.1"], _remediated: true, _lanHosts: ["x"] };
-    expect(await rewritePushHosts(deps, id("DGX-1"), remediated)).toEqual({ name: "m", hosts: ["piresbruno@10.100.112.1", "piresbruno@10.100.113.1"], _remediated: true, _destNodeIds: [id("DGX-2")] });
+    const remediated = { name: "m", hosts: ["alice@10.100.112.1", "alice@10.100.113.1"], _remediated: true, _lanHosts: ["x"] };
+    expect(await rewritePushHosts(deps, id("DGX-1"), remediated)).toEqual({ name: "m", hosts: ["alice@10.100.112.1", "alice@10.100.113.1"], _remediated: true, _destNodeIds: [id("DGX-2")] });
     // A re-push given only one of the lanes stays on that lane.
     expect(await rewritePushHosts(deps, id("DGX-1"), { name: "m", hosts: ["10.100.113.1"], _remediated: true })).toMatchObject({ hosts: ["10.100.113.1"] });
   });
@@ -90,7 +90,7 @@ describe("fabric push hosts", () => {
 });
 
 describe("push remediation over the fabric", () => {
-  const nodes = fixture.nodes.map((n) => ({ id: n.id, host: n.host, cacheUser: "piresbruno" }));
+  const nodes = fixture.nodes.map((n) => ({ id: n.id, host: n.host, cacheUser: "alice" }));
   const resolveNodeId = (h: string) => nodeIdForHost(deps, h);
 
   function remediator() {
@@ -120,8 +120,8 @@ describe("push remediation over the fabric", () => {
     remediate({
       jobId: "j1",
       nodeId: id("DGX-1"),
-      params: { name: "m", hosts: ["piresbruno@10.100.112.1", "piresbruno@10.100.113.1"], jobs: 4, _lanHosts: [`piresbruno@${host("DGX-2")}`] },
-      output: [{ seq: 0, line: "IRORI_PREFLIGHT (piresbruno@10.100.112.1): unreachable — Connection timed out" }],
+      params: { name: "m", hosts: ["alice@10.100.112.1", "alice@10.100.113.1"], jobs: 4, _lanHosts: [`alice@${host("DGX-2")}`] },
+      output: [{ seq: 0, line: "IRORI_PREFLIGHT (alice@10.100.112.1): unreachable — Connection timed out" }],
     });
     await settle();
     expect(created).toEqual([]);
@@ -132,10 +132,10 @@ describe("push remediation over the fabric", () => {
     remediate({
       jobId: "j2",
       nodeId: id("DGX-1"),
-      params: { name: "m", hosts: ["piresbruno@10.100.112.1", "piresbruno@10.100.113.1"], jobs: 4, },
+      params: { name: "m", hosts: ["alice@10.100.112.1", "alice@10.100.113.1"], jobs: 4, },
       output: [
-        { seq: 0, line: "IRORI_PREFLIGHT (piresbruno@10.100.112.1): destination host key not pinned — the hub wires the pair automatically" },
-        { seq: 1, line: "IRORI_PREFLIGHT (piresbruno@10.100.113.1): destination host key not pinned — the hub wires the pair automatically" },
+        { seq: 0, line: "IRORI_PREFLIGHT (alice@10.100.112.1): destination host key not pinned — the hub wires the pair automatically" },
+        { seq: 1, line: "IRORI_PREFLIGHT (alice@10.100.113.1): destination host key not pinned — the hub wires the pair automatically" },
       ],
     });
     await settle();
@@ -150,7 +150,7 @@ describe("push remediation over the fabric", () => {
       ["10.100.112.1 ssh-ed25519 BBBB"],
       ["10.100.113.1 ssh-ed25519 BBBB"],
     ]);
-    expect(created.at(-1)!.params).toMatchObject({ hosts: ["piresbruno@10.100.112.1", "piresbruno@10.100.113.1"], _remediated: true });
+    expect(created.at(-1)!.params).toMatchObject({ hosts: ["alice@10.100.112.1", "alice@10.100.113.1"], _remediated: true });
   });
 });
 

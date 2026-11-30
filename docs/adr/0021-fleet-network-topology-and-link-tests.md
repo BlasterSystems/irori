@@ -22,7 +22,7 @@ as `packages/core/test/fixtures/network-fleet-2026-11-27.json`):
   DGX-4↔DGX-1. Each cable shows up as **two** 200 Gb/s netdevs per side
   (`enp1s0f*np*` and `enP2p1s0f*np*`, the two PCIe halves of one cage), each on
   its own point-to-point /24 (`10.100.112.0/24` … `10.100.119.0/24`).
-- Every node's registry `host` is a management-LAN name or address (10.0.10.x).
+- Every node's registry `host` is a management-LAN name or address (10.0.0.x).
   Model pushes dial `node.host`, so they have never used the fabric.
 - The NAS and the management LAN are out of scope by owner decision.
 

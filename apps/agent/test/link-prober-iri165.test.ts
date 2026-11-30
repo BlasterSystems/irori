@@ -41,11 +41,11 @@ describe("probeTargets", () => {
   it("takes hub peers then fabric neighbours, deduped, never LAN or invalid input", () => {
     const facts = new Map<string, LinkFacts>([
       ["enp1s0f0np0", fabric([{ ip: "10.100.112.1", mac: "x" }])],
-      ["enP7s7", { ...fabric([{ ip: "10.0.10.1", mac: "y" }]), kind: "lan" }],
+      ["enP7s7", { ...fabric([{ ip: "10.0.0.1", mac: "y" }]), kind: "lan" }],
     ]);
     const targets = probeTargets(facts, [
       { iface: "enp1s0f0np0", ip: "10.100.112.1" },
-      { iface: "enP7s7", ip: "10.0.10.1" }, // LAN: refused
+      { iface: "enP7s7", ip: "10.0.0.1" }, // LAN: refused
       { iface: "enp1s0f0np0; rm -rf /", ip: "10.100.112.9" }, // invalid iface
       { iface: "enp1s0f0np0", ip: "10.100.112.1 -f" }, // invalid ip
       { iface: "enp1s0f0np0", ip: "999.1.1.1" },

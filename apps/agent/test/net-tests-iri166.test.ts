@@ -37,9 +37,9 @@ describe("runNetTestServer", () => {
   it("refuses an address that is not on a local fabric interface", async () => {
     const run = vi.fn();
     const lines: string[] = [];
-    const out = await runNetTestServer({ bindIp: "10.0.10.4", port: 5201, runs: 2, timeoutS: 60 }, (l) => lines.push(l), signal(), deps(run as never));
+    const out = await runNetTestServer({ bindIp: "10.0.0.4", port: 5201, runs: 2, timeoutS: 60 }, (l) => lines.push(l), signal(), deps(run as never));
     expect(out.ok).toBe(false);
-    expect(lines[0]).toContain("10.0.10.4 is not an address of a fabric interface");
+    expect(lines[0]).toContain("10.0.0.4 is not an address of a fabric interface");
     expect(run).not.toHaveBeenCalled();
   });
 
@@ -103,9 +103,9 @@ describe("runNetTestClient", () => {
 
   it("refuses a target outside the bind interface's subnet (no flood tool)", async () => {
     const lines: string[] = [];
-    const out = await runNetTestClient({ ...params, targetIp: "10.0.10.1" }, (l) => lines.push(l), signal(), deps(vi.fn()));
+    const out = await runNetTestClient({ ...params, targetIp: "10.0.0.1" }, (l) => lines.push(l), signal(), deps(vi.fn()));
     expect(out.ok).toBe(false);
-    expect(lines[0]).toBe("error: target 10.0.10.1 is not a peer inside 10.100.112.0/24");
+    expect(lines[0]).toBe("error: target 10.0.0.1 is not a peer inside 10.100.112.0/24");
     expect((await runNetTestClient({ ...params, durationS: 300 }, () => {}, signal(), deps(vi.fn()))).ok).toBe(false);
     expect((await runNetTestClient({ ...params, streams: 64 }, () => {}, signal(), deps(vi.fn()))).ok).toBe(false);
   });
@@ -164,7 +164,7 @@ describe("parsers and fabric addresses", () => {
   it("lists only fabric IPv4 addresses", () => {
     const detail = new Map([
       ["enp1s0f0np0", { cidrs: ["10.100.112.2/24", "fe80::1/64"] }],
-      ["enP7s7", { cidrs: ["10.0.10.4/24"] }],
+      ["enP7s7", { cidrs: ["10.0.0.4/24"] }],
     ]);
     const facts = new Map([
       ["enp1s0f0np0", { kind: "fabric" }],

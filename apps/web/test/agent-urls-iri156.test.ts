@@ -12,7 +12,7 @@ describe("agentWsUrl", () => {
   });
 
   it("keeps ws:// on plain-http LAN pages, port included", () => {
-    expect(agentWsUrl({ protocol: "http:", host: "10.0.10.9:3947" })).toBe("ws://10.0.10.9:3947/agent-ws");
+    expect(agentWsUrl({ protocol: "http:", host: "10.0.0.9:3947" })).toBe("ws://10.0.0.9:3947/agent-ws");
   });
 
   it("falls back to a placeholder without a location", () => {
@@ -23,7 +23,7 @@ describe("agentWsUrl", () => {
 describe("hubHttpBase", () => {
   it("mirrors the page scheme and host", () => {
     expect(hubHttpBase({ protocol: "https:", host: "irori.example.com" })).toBe("https://irori.example.com");
-    expect(hubHttpBase({ protocol: "http:", host: "10.0.10.9:3947" })).toBe("http://10.0.10.9:3947");
+    expect(hubHttpBase({ protocol: "http:", host: "10.0.0.9:3947" })).toBe("http://10.0.0.9:3947");
   });
 
   it("falls back to a placeholder without a location", () => {

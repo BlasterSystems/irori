@@ -699,7 +699,7 @@ intentional behavior changes to call out:**
   sitting below the fold behind the category rows.
 - **CI/CD moved to the self-hosted runner** (PR #75): GitHub-hosted build
   minutes are exhausted, so the verify/docs-check/test gate runs on
-  `iroiri-dev-vm` (LXC 110) with a throwaway per-job Postgres cluster; the
+  `iroiri-dev-vm` with a throwaway per-job Postgres cluster; the
   deploy job and rollback path are unchanged.
 
 ### Fixed
