@@ -1348,6 +1348,22 @@ export function createApp(deps: AppDeps): Express {
     res.status(404).json({ error: "no llm data available" });
   });
 
+  // IR-331: the last N seconds of probe passes for the hero's 60 s now chart.
+  // In-memory only; the durable history stays /llm/history.
+  app.get("/api/v1/nodes/:id/llm/recent", async (req, res) => {
+    const id = parseUuidParam(req);
+    if (id === null) return res.status(400).json({ error: "invalid node id" });
+    const windowSec = Number(req.query.windowSec ?? 60);
+    if (!Number.isFinite(windowSec) || windowSec < 5 || windowSec > 300) {
+      return res.status(400).json({ error: "windowSec must be between 5 and 300" });
+    }
+    const store = requireStore(res);
+    if (!store) return;
+    if ((await store.get(id)) === null) return res.status(404).json({ error: "node not found" });
+    const since = Date.now() - Math.round(windowSec * 1000);
+    res.json({ entries: deps.rings.recentLlm(id, since) });
+  });
+
   app.get("/api/v1/nodes/:id/llm/history", async (req, res) => {
     const id = parseUuidParam(req);
     if (id === null) return res.status(400).json({ error: "invalid node id" });

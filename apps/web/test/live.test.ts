@@ -304,6 +304,19 @@ describe("createLiveStore", () => {
     store.stop();
   });
 
+  it("keeps a bounded llm ring and seeds it (IR-331)", async () => {
+    const { store, es } = await startedStore([nodeFixture()]);
+    for (const t of [1000, 2000]) {
+      es.emit(JSON.stringify({ type: "llm", serverTimeMs: t, nodeId: nodeFixture().id, ports: [] }));
+    }
+    expect(store.getLlmHistory(nodeFixture().id).map((e) => e.serverTimeMs)).toEqual([1000, 2000]);
+    store.seedLlmHistory(nodeFixture().id, [
+      { serverTimeMs: 3000, ports: [], updatedAt: new Date(3000).toISOString() },
+    ]);
+    expect(store.getLlmHistory(nodeFixture().id).map((e) => e.serverTimeMs)).toEqual([1000, 2000, 3000]);
+    store.stop();
+  });
+
   it("keeps the previous llm entry when a frame is malformed", async () => {
     const { store, es } = await startedStore([nodeFixture()]);
     es.emit(JSON.stringify({

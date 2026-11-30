@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { heroMetricsNote, heroTiles, type CapturedHero, type HeroData, type HeroTilesInput } from "../src/overview";
+import { heroMetricsNote, heroTiles, peakSubLabel, type CapturedHero, type HeroData, type HeroTilesInput } from "../src/overview";
 import type { LlmLivePort } from "@irori/core";
 
 /** IR-327: one source per hero tile, with the source and window named. */
@@ -81,6 +81,29 @@ describe("hero tile sources (IR-327)", () => {
     expect(t.ttftSub).toBe("E2E 900 ms");
     expect(t.showItl).toBe(true);
     expect(t.prefillSub).toBe("cache hit 40%");
+  });
+
+  it("labels a summary-only TTFT as mean and the gate queue", () => {
+    const t = tiles({
+      hero: {
+        ...ENGINE_HERO,
+        ttftP95Ms: null,
+        e2eP95Ms: null,
+        ttftMeanMs: 24430,
+        queueSource: "gate",
+        queueWaitMs: 490,
+      },
+      engineMetrics: true,
+    });
+    expect(t.ttft).toBe(24430);
+    expect(t.ttftLabel).toBe("TTFT mean");
+    expect(t.ttftSub).toBe("mean · engine");
+    expect(t.queueSub).toBe("running · waiting · gate · wait 490 ms");
+    expect(t.showTtft).toBe(true);
+  });
+
+  it("names a 60 s peak without calling it an hour", () => {
+    expect(peakSubLabel("60s", 168)).toBe("peak 60 s 168");
   });
 
   it("the live block drives the tiles with aggregate primary", () => {

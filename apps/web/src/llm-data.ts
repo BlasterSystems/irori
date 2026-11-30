@@ -115,6 +115,8 @@ export interface LlmPortView {
   kvBarPct: number | null;
   kvLine: string;
   ttftLine: string;
+  /** "TTFT p95" or "TTFT mean" — never a mean under a p95 label. */
+  ttftLabel: string;
   engineMetaRows: EngineMetaRow[];
 }
 
@@ -144,7 +146,13 @@ export function shapeLlmPort(
     queueLine: formatQueue(s?.queueRunning ?? null, s?.queueWaiting ?? null),
     kvBarPct: kvBarPct(kv),
     kvLine: formatKvPct(kv),
-    ttftLine: formatMs(s?.ttftP95Ms ?? null),
+    ttftLine: formatMs(s?.ttftP95Ms ?? s?.ttftMeanMs ?? null),
+    ttftLabel:
+      s?.ttftP95Ms !== null && s?.ttftP95Ms !== undefined
+        ? "TTFT p95"
+        : s?.ttftMeanMs !== null && s?.ttftMeanMs !== undefined
+          ? "TTFT mean"
+          : "TTFT",
     engineMetaRows: engineMetaRows(s?.engineMeta ?? null),
   };
 }

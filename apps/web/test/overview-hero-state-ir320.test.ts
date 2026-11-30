@@ -25,7 +25,7 @@ describe("engine metrics presence (IR-320)", () => {
   });
 
   it("is true when any single metric is present, an idle zero included", () => {
-    for (const key of ["decodeTps", "prefillTps", "queueRunning", "queueWaiting", "kvCachePct", "ttftP95Ms", "e2eP95Ms", "itlP95Ms", "cacheHitPct"] as const) {
+    for (const key of ["decodeTps", "prefillTps", "queueRunning", "queueWaiting", "kvCachePct", "ttftP95Ms", "ttftMeanMs", "e2eP95Ms", "itlP95Ms", "cacheHitPct"] as const) {
       expect(engineReportsMetrics({ ...NO_METRICS, [key]: 0 })).toBe(true);
     }
   });

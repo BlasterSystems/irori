@@ -29,6 +29,19 @@ class CapacityRing<T> {
     return ring.buf[idx];
   }
 
+  /** Oldest → newest, for a bounded now-window read. */
+  values(nodeId: string): T[] {
+    const ring = this.rings.get(nodeId);
+    if (!ring || ring.count === 0) return [];
+    const out: T[] = [];
+    for (let i = 0; i < ring.count; i++) {
+      const idx = (ring.head - ring.count + i + this.capacity) % this.capacity;
+      const value = ring.buf[idx];
+      if (value !== undefined) out.push(value);
+    }
+    return out;
+  }
+
   remove(nodeId: string): void {
     this.rings.delete(nodeId);
   }
@@ -53,6 +66,8 @@ export interface Rings {
   latest(nodeId: string): HardwareSnapshot | undefined;
   pushLlm(nodeId: string, entry: LlmRingEntry): void;
   latestLlm(nodeId: string): LlmRingEntry | undefined;
+  /** Probe passes at or after `sinceMs`, oldest first (IR-331 now chart). */
+  recentLlm(nodeId: string, sinceMs: number): LlmRingEntry[];
   remove(nodeId: string): void;
 }
 
@@ -72,6 +87,9 @@ export function createRings(capacity: number = RING_CAPACITY): Rings {
     },
     latestLlm(nodeId) {
       return llm.latest(nodeId);
+    },
+    recentLlm(nodeId, sinceMs) {
+      return llm.values(nodeId).filter((entry) => entry.serverTimeMs >= sinceMs);
     },
     remove(nodeId) {
       snapshots.remove(nodeId);

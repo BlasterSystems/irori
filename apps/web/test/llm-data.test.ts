@@ -27,6 +27,7 @@ function portFixture(overrides: Partial<LlmPortSnapshot> = {}): LlmPortSnapshot 
     queueWaiting: 12,
     kvCachePct: 78.4,
     ttftP95Ms: 84.2,
+    ttftMeanMs: null,
     e2eP95Ms: 1240,
     itlP95Ms: 18.4,
     engineMeta: null,
@@ -150,6 +151,12 @@ describe("shapeLlmPort", () => {
       engineMetaRows: [],
       detectOnly: false,
     });
+  });
+
+  it("labels a summary TTFT as mean", () => {
+    const view = shapeLlmPort(portFixture({ ttftP95Ms: null, ttftMeanMs: 24430 }), 8000);
+    expect(view.ttftLine).toBe("24430 ms");
+    expect(view.ttftLabel).toBe("TTFT mean");
   });
 
   it("shapes an idle port with muted chip and em dashes", () => {

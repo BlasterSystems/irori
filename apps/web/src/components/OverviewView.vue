@@ -9,7 +9,7 @@ import NodeCard from "./NodeCard.vue";
 import NetworkCard from "./NetworkCard.vue";
 import Tip from "./Tip.vue";
 import LensChartVue from "./LensChart.vue";
-import { fetchAnalytics, fetchLlmHistory, fetchUpdates, fetchUsageLive, fetchUsageOverview, setFleetClockCap, type FleetClockCapNode, type LlmHistoryPoint, type UpdatesResponse } from "../api";
+import { fetchAnalytics, fetchLlmHistory, fetchLlmRecent, fetchUpdates, fetchUsageLive, fetchUsageOverview, setFleetClockCap, type FleetClockCapNode, type LlmHistoryPoint, type UpdatesResponse } from "../api";
 import { capOptions, CPU_CLOCK_CAP_PRESETS, GPU_CLOCK_CAP_PRESETS } from "../detail-data";
 import { downloadBytesLine, downloadEntryEta, downloadProgressPct, downloadSpeedView, fetchDownloadQueue, fetchModelsPage, formatEta, type DownloadQueueEntry } from "../models";
 import { fetchSetups } from "../serve";
@@ -38,6 +38,7 @@ import {
   engineReportsMetrics,
   heroBackendLabel,
   heroDataForPort,
+  heroLiveSpark,
   heroMetricsNote,
   heroSpark,
   heroStateView,
@@ -237,8 +238,78 @@ const heroProcesses = computed<HeroProcess[]>(() => {
 
 // ─── per-process 30m charts (one history fetch per distinct serving node) ────
 
-const charts = ref<Map<string, { chart: LensChart; peak: number | null; granularity: string }>>(new Map());
+interface HeroChartEntry {
+  chart: LensChart;
+  peak: number | null;
+  granularity: string;
+}
+
+const charts = ref<Map<string, HeroChartEntry>>(new Map());
 let chartSeq = 0;
+
+/** IR-331: the engine's own last 60 s, built from the 2 s SSE ring. */
+const liveCharts = computed<Map<string, HeroChartEntry>>(() => {
+  const out = new Map<string, HeroChartEntry>();
+  for (const p of heroProcesses.value) {
+    if (!p.engineMetrics) continue;
+    const entries = live.getLlmHistory(p.nodeId);
+    // Window against the newest probe's server time, not the browser clock:
+    // a skewed workstation clock must not empty the chart.
+    const newest = entries[entries.length - 1]?.serverTimeMs ?? 0;
+    const points: LlmHistoryPoint[] = [];
+    for (const entry of entries) {
+      if (entry.serverTimeMs < newest - 60_000) continue;
+      const port = entry.ports.find((x) => x.port === p.hero.port);
+      if (port === undefined) continue;
+      points.push({
+        t: entry.serverTimeMs,
+        decodeTps: port.decodeTps,
+        prefillTps: port.prefillTps,
+        queueRunning: port.queueRunning,
+        queueWaiting: port.queueWaiting,
+        kvCachePct: port.kvCachePct,
+        ttftP95Ms: port.ttftP95Ms,
+        samples: 1,
+      });
+    }
+    if (points.length < 2) continue;
+    out.set(p.key, {
+      chart: heroLiveSpark(points, "last 60 s"),
+      peak: peakDecode(points),
+      granularity: "60s",
+    });
+  }
+  return out;
+});
+
+function chartFor(p: HeroProcess): HeroChartEntry | undefined {
+  return (p.engineMetrics ? liveCharts.value.get(p.key) : undefined) ?? charts.value.get(p.key);
+}
+
+function chartSource(p: HeroProcess): "live" | "history" | null {
+  if (p.engineMetrics && liveCharts.value.has(p.key)) return "live";
+  return charts.value.has(p.key) ? "history" : null;
+}
+
+/** IR-331: seed the 60 s ring from the hub's in-memory ring on load. */
+async function seedLiveCharts(): Promise<void> {
+  const nodeIds = new Set(heroProcesses.value.map((p) => p.nodeId));
+  for (const nodeId of nodeIds) {
+    try {
+      const entries = await fetchLlmRecent(nodeId, 60);
+      live.seedLlmHistory(
+        nodeId,
+        entries.map((e) => ({
+          serverTimeMs: e.serverTimeMs,
+          ports: e.ports,
+          updatedAt: new Date(e.serverTimeMs).toISOString(),
+        })),
+      );
+    } catch {
+      // Older hub / no ring yet — the SSE stream fills it at 2 s.
+    }
+  }
+}
 
 async function refreshCharts(): Promise<void> {
   const seq = ++chartSeq;
@@ -592,8 +663,12 @@ const refreshUpdates = (): void => {
 };
 onMounted(() => {
   void refreshCards();
-  void refreshSetups().then(() => void refreshCharts());
+  void refreshSetups().then(() => {
+    void refreshCharts();
+    void seedLiveCharts();
+  });
   void refreshCharts();
+  void seedLiveCharts();
   void refreshDownloads();
   refreshUpdates();
   processTimer = setInterval(() => void refreshSetups(), 5_000);
@@ -619,7 +694,10 @@ onUnmounted(() => {
 // New or removed processes appear as soon as the registry poll lands.
 watch(
   () => heroProcesses.value.map((p) => p.key).join("|"),
-  () => void refreshCharts(),
+  () => {
+    void refreshCharts();
+    void seedLiveCharts();
+  },
 );
 // IR-321: a hero that turns out to have no engine metrics gets its captured
 // figures at once, not on the next 60 s card tick.
@@ -662,6 +740,11 @@ function ms(v: number | null | undefined): string {
   return typeof v === "number" ? `${Math.round(v)} ms` : "—";
 }
 
+function fmtChartTime(t: number): string {
+  const d = new Date(t);
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}`;
+}
+
 /** IR-327: percent with the sign only when there is a value. */
 function fmtPct(v: number | null): string {
   return v === null ? "—" : `${Math.round(v)}%`;
@@ -702,6 +785,7 @@ const EMPTY_TILES: HeroTiles = {
   queueSub: "queue",
   kvPct: null,
   ttft: null,
+  ttftLabel: "TTFT",
   ttftSub: null,
   showTtft: false,
   itl: null,
@@ -711,7 +795,7 @@ const heroTilesMap = computed(() => {
   const map = new Map<string, HeroTiles>();
   const now = Date.now();
   for (const p of heroProcesses.value) {
-    const chart = charts.value.get(p.key) ?? null;
+    const chart = chartFor(p) ?? null;
     map.set(
       p.key,
       heroTiles({
@@ -870,17 +954,23 @@ function heroNote(p: HeroProcess): string | null {
               <div class="stat"><span class="stat__label">Prefill</span><span class="stat__value">{{ fmtTps(tilesFor(p).prefill) }}</span><span v-if="tilesFor(p).prefillSub !== null" class="stat__sub">{{ tilesFor(p).prefillSub }}</span></div>
               <div class="stat"><span class="stat__label">Queue</span><span class="stat__value">{{ tilesFor(p).queue ?? "—" }}</span><span class="stat__sub">{{ tilesFor(p).queueSub }}</span></div>
               <div class="stat"><span class="stat__label">KV cache</span><span class="stat__value">{{ fmtPct(tilesFor(p).kvPct) }}</span><div v-if="tilesFor(p).kvPct !== null" class="bar" style="margin-top: 6px;"><div class="bar__fill" :style="{ width: (tilesFor(p).kvPct ?? 0) + '%' }"></div></div></div>
-              <div v-if="tilesFor(p).showTtft" class="stat"><span class="stat__label">TTFT p95</span><span class="stat__value">{{ ms(tilesFor(p).ttft) }}</span><span v-if="tilesFor(p).ttftSub !== null" class="stat__sub">{{ tilesFor(p).ttftSub }}</span></div>
+              <div v-if="tilesFor(p).showTtft" class="stat"><span class="stat__label">{{ tilesFor(p).ttftLabel }}</span><span class="stat__value">{{ ms(tilesFor(p).ttft) }}</span><span v-if="tilesFor(p).ttftSub !== null" class="stat__sub">{{ tilesFor(p).ttftSub }}</span></div>
               <div v-if="tilesFor(p).showItl" class="stat"><span class="stat__label">ITL p95</span><span class="stat__value">{{ ms(tilesFor(p).itl) }}</span></div>
             </div>
             <!-- IR-128: sparklines hidden ONLY on small — shown on medium and
                  full (owner final call). IR-220: v1.1 legend swatches. -->
-            <div v-if="tier !== 'small' && charts.get(p.key) !== undefined" class="hero-chart">
-              <LensChartVue :chart="charts.get(p.key)!.chart" unit="tok/s" :format="fmtTps" :aria-label="`decode and prefill, ${rangeLabel}`" />
-              <div class="bs-legend" aria-hidden="true" style="margin-top: 8px;">
-                <span><svg width="14" height="8" viewBox="0 0 14 8"><path d="M0 6 L14 2" stroke="var(--thread)" stroke-width="1.5" fill="none"/></svg>decode</span>
-                <span><svg width="14" height="8" viewBox="0 0 14 8"><path d="M0 6 L14 2" stroke="var(--ink-2)" stroke-width="1.5" fill="none"/></svg>prefill</span>
-              </div>
+            <div v-if="tier !== 'small' && chartSource(p) !== null" class="hero-chart">
+              <LensChartVue
+                :chart="chartFor(p)!.chart"
+                unit="tok/s"
+                :format="fmtTps"
+                labeled
+                :time-format="fmtChartTime"
+                :aria-label="`decode and prefill, ${chartSource(p) === 'live' ? 'last 60 s' : rangeLabel}`"
+              />
+              <p class="stat__sub" style="margin-top: 4px;">
+                {{ chartSource(p) === "live" ? "tok/s · last 60 s · engine · 2 s samples" : `tok/s · history · ${rangeLabel}` }}
+              </p>
             </div>
           </div>
           <p v-if="heroNote(p) !== null" class="hero__note">{{ heroNote(p) }}</p>

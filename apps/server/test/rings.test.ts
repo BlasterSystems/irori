@@ -33,6 +33,15 @@ describe("rings", () => {
     expect(rings.latest("node-a")).toBe(last);
   });
 
+  it("returns the llm passes since a timestamp, oldest first", () => {
+    const rings = createRings();
+    rings.pushLlm("node-a", { serverTimeMs: 1000, ports: [] });
+    rings.pushLlm("node-a", { serverTimeMs: 3000, ports: [] });
+    rings.pushLlm("node-a", { serverTimeMs: 5000, ports: [] });
+    expect(rings.recentLlm("node-a", 2500).map((e) => e.serverTimeMs)).toEqual([3000, 5000]);
+    expect(rings.recentLlm("node-b", 0)).toEqual([]);
+  });
+
   it("drops state on remove", () => {
     const rings = createRings();
     rings.push("node-a", makeSnapshot());

@@ -462,6 +462,11 @@ guarantees callers rely on, kept current when behavior changes. Last updated
   then the latest persisted pass; `{ports, updatedAt}`. `404` when nothing is
   known yet — except for a `kind: nas` node, which has no LLM surface at all
   and answers `200 {ports: [], updatedAt: null}` (IR-192).
+- `GET /api/v1/nodes/:id/llm/recent?windowSec=60` — the in-memory probe
+  passes in the last 5–300 s (`windowSec`, default 60), oldest first:
+  `{entries: [{serverTimeMs, ports}]}`. The Overview's 60 s now chart seeds
+  from it and appends the 2 s `llm` SSE frames; it is never persisted
+  (IR-331).
 
 ## Cost (IRI-072)
 

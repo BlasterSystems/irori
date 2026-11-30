@@ -39,6 +39,7 @@ function port(overrides: Partial<LlmPortSnapshot> = {}): LlmPortSnapshot {
     queueWaiting: null,
     kvCachePct: null,
     ttftP95Ms: null,
+    ttftMeanMs: null,
     e2eP95Ms: null,
     itlP95Ms: null,
     engineMeta: null,
@@ -371,7 +372,7 @@ describe("OverviewView source pins", () => {
     // Fleet now + per-node barrows read live snapshots, never range buckets.
     expect(OVERVIEW_SRC).toContain("snapshotNodeWatts");
     expect(OVERVIEW_SRC).toContain("liveFleetNow");
-    expect(OVERVIEW_SRC).toContain("tier !== 'small' && charts.get(p.key) !== undefined");
+    expect(OVERVIEW_SRC).toContain("tier !== 'small' && chartSource(p) !== null");
     expect(OVERVIEW_SRC).toContain('html[data-tier="small"] .hero-grid');
     expect(OVERVIEW_SRC).not.toContain("@media (max-width: 900px)"); // superseded by the tier store
   });

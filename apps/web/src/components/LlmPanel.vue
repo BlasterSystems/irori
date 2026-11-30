@@ -57,7 +57,7 @@ const props = defineProps<{
         <span v-else></span>
         <span class="val">{{ port.kvLine }}</span>
       </div>
-      <div class="barrow"><span>TTFT p95</span><span></span><span class="val">{{ port.ttftLine }}</span></div>
+      <div class="barrow"><span>{{ port.ttftLabel }}</span><span></span><span class="val">{{ port.ttftLine }}</span></div>
 
       <dl v-if="port.engineMetaRows.length > 0" class="kv" style="margin-top: 14px;">
         <template v-for="row in port.engineMetaRows" :key="row.key">

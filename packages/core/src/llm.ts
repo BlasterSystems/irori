@@ -59,6 +59,9 @@ export const llmPortSnapshotSchema = z.object({
   queueWaiting: z.number().int().nonnegative().nullable().default(null),
   kvCachePct: z.number().min(0).max(100).nullable().default(null),
   ttftP95Ms: z.number().nonnegative().nullable().default(null),
+  /** TTFT mean from an engine summary (no histogram); null when the engine
+   *  publishes p95 instead, or publishes neither. */
+  ttftMeanMs: z.number().nonnegative().nullable().default(null),
   e2eP95Ms: z.number().nonnegative().nullable().default(null),
   itlP95Ms: z.number().nonnegative().nullable().default(null),
   /** Engine-specific extras (e.g. TensorFold prefill/decode split), verbatim. */

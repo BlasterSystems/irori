@@ -20,8 +20,14 @@ export interface HeroData {
   queueWaiting: number | null;
   kvCachePct: number | null;
   ttftP95Ms: number | null;
+  /** Engine summary mean; p95 stays null for summary-only engines. */
+  ttftMeanMs?: number | null;
   e2eP95Ms: number | null;
   itlP95Ms: number | null;
+  /** "gate" when the queue gauges are the front-end gate, not the scheduler. */
+  queueSource?: string | null;
+  /** Engine wait mean from request_queue_seconds (slot/earlier turn). */
+  queueWaitMs?: number | null;
   /** cached / prompt for the current probe pass; null when counters absent. */
   cacheHitPct: number | null;
 }
@@ -54,6 +60,7 @@ export function heroDataForPort(p: LlmPortSnapshot): HeroData {
     tokens !== null && tokens.prompt !== null && tokens.prompt > 0 && tokens.cached !== null
       ? (tokens.cached / tokens.prompt) * 100
       : null;
+  const meta = p.engineMeta ?? null;
   return {
     port: p.port,
     backend: p.backend,
@@ -64,8 +71,11 @@ export function heroDataForPort(p: LlmPortSnapshot): HeroData {
     queueWaiting: p.queueWaiting,
     kvCachePct: p.kvCachePct,
     ttftP95Ms: p.ttftP95Ms,
+    ttftMeanMs: p.ttftMeanMs,
     e2eP95Ms: p.e2eP95Ms,
     itlP95Ms: p.itlP95Ms,
+    queueSource: meta !== null && meta.queueSource === "gate" ? "gate" : null,
+    queueWaitMs: meta !== null && typeof meta.queueWaitMs === "number" ? meta.queueWaitMs : null,
     cacheHitPct,
   };
 }
@@ -83,6 +93,7 @@ export function engineReportsMetrics(h: HeroData): boolean {
     h.queueWaiting !== null ||
     h.kvCachePct !== null ||
     h.ttftP95Ms !== null ||
+    (h.ttftMeanMs ?? null) !== null ||
     h.e2eP95Ms !== null ||
     h.itlP95Ms !== null ||
     h.cacheHitPct !== null
@@ -252,6 +263,8 @@ export interface HeroTiles {
   queueSub: string;
   kvPct: number | null;
   ttft: number | null;
+  /** "TTFT p95" or "TTFT mean" — the tile never mixes the two semantics. */
+  ttftLabel: string;
   ttftSub: string | null;
   showTtft: boolean;
   itl: number | null;
@@ -302,6 +315,7 @@ export function heroTiles(input: HeroTilesInput): HeroTiles {
   let queueSub = "queue";
   let kvPct: number | null = null;
   let ttft: number | null = null;
+  let ttftLabel = "TTFT p95";
   let ttftSub: string | null = null;
   let itl: number | null = null;
 
@@ -315,8 +329,16 @@ export function heroTiles(input: HeroTilesInput): HeroTiles {
       queueSub = queueSubLabel(hero);
     }
     kvPct = hero.kvCachePct;
-    ttft = hero.ttftP95Ms;
-    ttftSub = hero.e2eP95Ms !== null ? `E2E ${Math.round(hero.e2eP95Ms)} ms` : null;
+    const ttftP95 = hero.ttftP95Ms;
+    const ttftMean = hero.ttftMeanMs ?? null;
+    ttft = ttftP95 ?? ttftMean;
+    ttftLabel = ttftP95 !== null ? "TTFT p95" : ttftMean !== null ? "TTFT mean" : "TTFT";
+    ttftSub =
+      hero.e2eP95Ms !== null
+        ? `E2E ${Math.round(hero.e2eP95Ms)} ms`
+        : ttftP95 === null && ttftMean !== null
+          ? "mean · engine"
+          : null;
     itl = hero.itlP95Ms;
   } else if (source === "live") {
     // Aggregate endpoint rate primary (the probe's own semantics); the
@@ -353,6 +375,7 @@ export function heroTiles(input: HeroTilesInput): HeroTiles {
     queueSub,
     kvPct,
     ttft,
+    ttftLabel,
     ttftSub,
     showTtft: ttft !== null || (source === "engine" && hero.e2eP95Ms !== null),
     itl,
@@ -375,6 +398,10 @@ function queueSubLabel(h: HeroData): string {
   const parts: string[] = [];
   if (h.queueRunning !== null) parts.push("running");
   if (h.queueWaiting !== null) parts.push("waiting");
+  if (h.queueSource === "gate") parts.push("gate");
+  if (h.queueWaitMs !== null && h.queueWaitMs !== undefined) {
+    parts.push(`wait ${Math.round(h.queueWaitMs)} ms`);
+  }
   return parts.join(" · ");
 }
 
@@ -388,7 +415,8 @@ export function peakDecode(points: LlmHistoryPoint[]): number | null {
  *  computed over — an hour-bucket "peak" is a bucket average, never the
  *  instant hero value, so a bare "peak N" reads as a contradiction. */
 export function peakSubLabel(granularity: string, peak: number): string {
-  const word = granularity === "minute" ? "minute" : granularity === "day" ? "day" : "hour";
+  const word =
+    granularity === "60s" ? "60 s" : granularity === "minute" ? "minute" : granularity === "day" ? "day" : "hour";
   return `peak ${word} ${Math.round(peak)}`;
 }
 
@@ -423,7 +451,13 @@ function heroPoint(t: number, patch: Partial<AnalyticsPoint>): AnalyticsPoint {
 
 /** Decode+prefill chart for one port's history over `label` (per-series
  *  scales, two lines — a quiet prefill stays legible next to spiky decode). */
-export function heroSpark(points: LlmHistoryPoint[], label: string, width = 600, height = 130): LensChart {
+export function heroSpark(
+  points: LlmHistoryPoint[],
+  label: string,
+  width = 600,
+  height = 130,
+  perSeriesScale = true,
+): LensChart {
   return lensChart(
     [
       { key: "decode", label: `decode ${label}`, points: points.map((p) => heroPoint(p.t, { decodeTps: p.decodeTps })) },
@@ -432,8 +466,13 @@ export function heroSpark(points: LlmHistoryPoint[], label: string, width = 600,
     "decodeTps",
     width,
     height,
-    { valueKeys: ["decodeTps", "prefillTps"], floorZero: true, perSeriesScale: true },
+    { valueKeys: ["decodeTps", "prefillTps"], floorZero: true, perSeriesScale },
   );
+}
+
+/** IR-331: the 60 s now chart uses one tok/s scale so its y axis is truthful. */
+export function heroLiveSpark(points: LlmHistoryPoint[], label = "last 60 s", width = 600, height = 130): LensChart {
+  return heroSpark(points, label, width, height, false);
 }
 
 // ─── power card ─────────────────────────────────────────────────────────────
