@@ -184,5 +184,13 @@ SHA-256 for every file refract wrote). Re-run or upgrade it through the
 per-platform files (hooks, settings, MCP, subagents) are tabulated in
 [PLATFORM_SUPPORT.md](PLATFORM_SUPPORT.md#agent-tooling-configuration-refract-v040).
 
-The end-of-turn test hooks fit the current suite (~90 s locally) inside the
-120 s timeout; raise the timeout or remove the hook if the suite outgrows it.
+Turn-end test hooks (Claude Code `Stop`, omp `agent_end`) are removed
+(IRI-170, 2026-11-30). omp caps every extension event handler at a
+hard-coded 30 000 ms with no settings key (`EXTENSION_HANDLER_TIMEOUT_MS` in
+the extension runner; only `tool_call` has a tunable budget), so an omp hook
+running the full suite could never complete and every turn ended in
+`handler timed out after 30000ms`. Full-suite `pnpm test` enforcement stays
+with CI and the local validation workflow (`DEVELOPMENT_PROCESS.md` §5); no
+per-turn hook runs it. Revisit trigger: reintroduce a synchronous omp hook
+only if omp exposes a configurable event-handler timeout (see
+`.refract.md`).
