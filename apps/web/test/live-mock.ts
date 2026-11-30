@@ -13,6 +13,7 @@ export const liveMock: {
   snapshotAt: Map<string, number>;
   jobs: Map<string, unknown>;
   llm: Map<string, unknown>;
+  llmLive: Map<string, unknown>;
   netRates: Map<string, unknown>;
   netTestPulse: { value: unknown };
   events: { value: unknown[] };
@@ -22,6 +23,7 @@ export const liveMock: {
   connected: { value: boolean };
   sortedNodes: { value: MockNode[] };
   getLlm: (nodeId: string) => unknown;
+  getLlmLive: (nodeId: string) => unknown;
   refreshNodes: () => Promise<void>;
   refreshJobs: () => Promise<void>;
   refreshFindings: () => Promise<void>;
@@ -34,6 +36,7 @@ export const liveMock: {
   snapshotAt: reactive(new Map()),
   jobs: reactive(new Map()),
   llm: reactive(new Map()),
+  llmLive: reactive(new Map()),
   netRates: reactive(new Map()),
   netTestPulse: ref(null),
   events: ref([]),
@@ -47,6 +50,7 @@ export const liveMock: {
       .sort((a, b) => a.name.localeCompare(b.name)),
   ),
   getLlm: (nodeId: string) => liveMock.llm.get(nodeId),
+  getLlmLive: (nodeId: string) => liveMock.llmLive.get(nodeId),
   refreshNodes: async () => {},
   refreshJobs: async () => {},
   refreshFindings: async () => {},

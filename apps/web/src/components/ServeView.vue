@@ -35,10 +35,17 @@ import {
   stageVal,
   startSetup,
   stopSetup,
+  adoptSetup,
+  externalEngineFor,
   validateScripts,
   workerCapHint,
   composeScriptPath,
   splitRecipePaths,
+  parseCommand,
+  formatCommand,
+  apiKeyError,
+  apiKeyPayload,
+  apiKeyReviewText,
   type RunningEngineRow,
   type SetupCreateInput,
   type SetupInfo,
@@ -89,7 +96,11 @@ const summaryLine = computed(() => (setups.value.length === 0 ? "" : setupSummar
  * port to a later start) must not read "serving :PORT" off someone else's engine.
  */
 function probeSees(setup: SetupInfo): boolean {
-  return ownsProbePort(setup, setups.value) && probeSeesEngine(setup, probes.value);
+  if (!probeSeesEngine(setup, probes.value)) return false;
+  // IRI-187: the engine's model decides which row owns it — after IRI-191's
+  // provenance (who launched it), when the node's agent reports it.
+  const port = probes.value.get(setup.headNodeId)?.ports.find((p) => p.port === setup.port);
+  return ownsProbePort(setup, setups.value, port?.model ?? null, { origin: port?.origin, originSetupId: port?.originSetupId ?? null });
 }
 
 /**
@@ -222,6 +233,40 @@ async function onStart(setup: SetupInfo): Promise<void> {
   } finally {
     startingId.value = null;
   }
+}
+
+/**
+ * IRI-191: Adopt an engine started outside Irori into an existing setup. Armed
+ * like Stop: the confirm click says what adoption means — the setup's bearer
+ * token is then sent to that engine, and Stop runs the setup's stop script.
+ */
+const armedAdopt = ref<string | null>(null);
+const adoptingId = ref<string | null>(null);
+let armedAdoptTimer: ReturnType<typeof setTimeout> | undefined;
+
+async function onArmAdopt(setupId: string): Promise<void> {
+  if (armedAdopt.value !== setupId) {
+    armedAdopt.value = setupId;
+    clearTimeout(armedAdoptTimer);
+    armedAdoptTimer = setTimeout(() => (armedAdopt.value = null), 6000);
+    return;
+  }
+  armedAdopt.value = null;
+  if (adoptingId.value !== null) return;
+  adoptingId.value = setupId;
+  actionError.value = null;
+  try {
+    await adoptSetup(setupId);
+    await load();
+  } catch (err) {
+    actionError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    adoptingId.value = null;
+  }
+}
+
+function externalEngine(setup: SetupInfo): { model: string } | null {
+  return externalEngineFor(setup, probes.value);
 }
 
 /** Armed stop: first click arms, second within 4 s confirms. */
@@ -360,6 +405,9 @@ function onDuplicate(setup: SetupInfo): void {
   openWizard(setup);
   wizard.value.name = `${setup.name} (copy)`;
   wizard.value.editId = null;
+  // IRI-185: a stored token is write-only, so a copy starts without one.
+  wizard.value.apiKeyStored = false;
+  wizard.value.apiKeyNotCopied = setup.apiKeySet === true;
 }
 
 async function onRemove(setup: SetupInfo): Promise<void> {
@@ -404,7 +452,9 @@ interface WizardState {
   workerIds: string[];
   model: string;
   /** IRI-051: scripts are entered as a recipe folder plus start/stop names;
-   *  the stored full paths are composed on submit (composeScriptPath). */
+   *  the stored full paths are composed on submit (composeScriptPath).
+   *  IRI-184: each name field holds a command — the script, then optional
+   *  arguments (`service.sh start`), split by parseCommand. */
   recipeFolder: string;
   startName: string;
   stopName: string;
@@ -417,6 +467,13 @@ interface WizardState {
   capture: boolean;
   /** IR-52: store deduped request/response bodies (needs capture). */
   retain: boolean;
+  /** IRI-185: bearer token typed now (never prefilled — the browser does not
+   *  receive a stored one), whether the edited setup holds one, the "remove
+   *  it" tick, and whether a duplicate's source had one that was not copied. */
+  apiKey: string;
+  apiKeyStored: boolean;
+  apiKeyClear: boolean;
+  apiKeyNotCopied: boolean;
 }
 
 const wizard = ref<WizardState>({
@@ -436,11 +493,18 @@ const wizard = ref<WizardState>({
   envModelPath: true,
   capture: false,
   retain: false,
+  apiKey: "",
+  apiKeyStored: false,
+  apiKeyClear: false,
+  apiKeyNotCopied: false,
 });
 
+/** IRI-184: each command field split into its script and arguments. */
+const startCommand = computed(() => parseCommand(wizard.value.startName));
+const stopCommand = computed(() => parseCommand(wizard.value.stopName));
 /** IRI-051: the stored full paths, composed from the recipe folder + names. */
-const composedStart = computed(() => composeScriptPath(wizard.value.recipeFolder, wizard.value.startName));
-const composedStop = computed(() => composeScriptPath(wizard.value.recipeFolder, wizard.value.stopName));
+const composedStart = computed(() => composeScriptPath(wizard.value.recipeFolder, startCommand.value.script));
+const composedStop = computed(() => composeScriptPath(wizard.value.recipeFolder, stopCommand.value.script));
 
 /** IRI-051: id → name for the review step; a short-id fallback keeps the row
  *  readable when the registry is unavailable or an id is stale. */
@@ -498,8 +562,14 @@ function openWizard(from?: SetupInfo): void {
   // back to full paths in the name fields (compose passes them verbatim).
   const split = splitRecipePaths(from?.scriptStart ?? "", from?.scriptStop ?? "");
   w.recipeFolder = split.folder;
-  w.startName = split.startName;
-  w.stopName = split.stopName;
+  // IRI-184: the fields are commands, so stored arguments are re-joined (and
+  // a path with a space is quoted so it parses back to one word).
+  w.apiKey = "";
+  w.apiKeyStored = from?.apiKeySet === true;
+  w.apiKeyClear = false;
+  w.apiKeyNotCopied = false;
+  w.startName = formatCommand(split.startName, from?.scriptStartArgs ?? []);
+  w.stopName = formatCommand(split.stopName, from?.scriptStopArgs ?? []);
   if (from) {
     w.envModelName = from.env.modelName;
     w.envPort = from.env.port;
@@ -537,17 +607,28 @@ function onCaptureToggle(): void {
 function closeWizard(): void {
   wizardOpen.value = false;
 }
+// IRI-185: a typed token does not outlive the wizard, however it closes.
+watch(wizardOpen, (open) => {
+  if (!open) wizard.value.apiKey = "";
+});
 
 const STEPS = ["Type", "Model", "Scripts", "Placement", "Review"];
 
 /** IR-152: field-level messages for typed-but-invalid paths (the error
  *  banner alone left the owner guessing which box was wrong). Empty paths are
  *  "required" errors surfaced by Next, not inline noise on untouched fields. */
-const startPathError = computed(() => (composedStart.value === "" ? null : scriptPathError(composedStart.value)));
-const stopPathError = computed(() => (composedStop.value === "" ? null : scriptPathError(composedStop.value)));
+const startPathError = computed(
+  () => startCommand.value.error ?? (composedStart.value === "" ? null : scriptPathError(composedStart.value)),
+);
+const stopPathError = computed(
+  () => stopCommand.value.error ?? (composedStop.value === "" ? null : scriptPathError(composedStop.value)),
+);
 /** A non-empty folder must itself be absolute; when the folder is empty the
  *  name fields carry full paths and compose passes them verbatim. */
 const folderPathError = computed(() => (wizard.value.recipeFolder.trim() === "" ? null : scriptPathError(wizard.value.recipeFolder.trim())));
+/** IRI-185: the bearer-token field's message, and its review-step wording. */
+const apiKeyDraft = computed(() => ({ typed: wizard.value.apiKey, stored: wizard.value.apiKeyStored, clear: wizard.value.apiKeyClear }));
+const apiKeyFieldError = computed(() => apiKeyError(wizard.value.apiKey));
 const workerHint = computed(() => workerCapHint(wizard.value.workerIds.length, wizard.value.kind));
 const workerCap = MAX_SETUP_NODES - 1;
 
@@ -574,12 +655,18 @@ async function nextStep(): Promise<void> {
     return;
   }
   if (step.value === 3) {
-    if (composedStart.value === "" || composedStop.value === "") {
-      wizardError.value = "both a start and a stop script are required";
-      return;
-    }
+    // Command errors first: an unclosed quote can leave the script empty, and
+    // "required" would then name the wrong problem.
     if (startPathError.value !== null || stopPathError.value !== null) {
       wizardError.value = startPathError.value ?? stopPathError.value;
+      return;
+    }
+    if (composedStart.value === "" || composedStop.value === "") {
+      wizardError.value = "both a start and a stop command are required";
+      return;
+    }
+    if (apiKeyFieldError.value !== null) {
+      wizardError.value = apiKeyFieldError.value;
       return;
     }
     // Re-validate whenever the head or either path changed since the last
@@ -720,9 +807,15 @@ function targetIds(): string[] {
   return wizard.value.kind === "cluster" ? [wizard.value.headNodeId, ...wizard.value.workerIds] : [wizard.value.headNodeId];
 }
 
-/** The setup payload from the wizard's current state. */
+/** The setup payload from the wizard's current state. Throws on a command
+ *  that did not parse (IRI-184 review): the step chips can return to Review
+ *  past an edited Scripts step, and a half-quoted command still yields a
+ *  schema-valid argument list the server could not tell from an intended one.
+ *  Every save path builds its payload here, inside its own try/catch. */
 function wizardInput(): SetupCreateInput {
   const w = wizard.value;
+  const commandError = startCommand.value.error ?? stopCommand.value.error;
+  if (commandError !== null) throw new Error(`fix the ${startCommand.value.error !== null ? "start" : "stop"} command on the Scripts step: ${commandError}`);
   return {
     name: w.name.trim() || w.model,
     kind: w.kind,
@@ -732,6 +825,8 @@ function wizardInput(): SetupCreateInput {
     nodes: w.kind === "cluster" ? cleanWorkerIds(w.workerIds, w.headNodeId).map((nodeId) => ({ nodeId, role: "worker" as const })) : [],
     scriptStart: composedStart.value,
     scriptStop: composedStop.value,
+    scriptStartArgs: startCommand.value.args,
+    scriptStopArgs: stopCommand.value.args,
     env: {
       modelName: w.envModelName,
       port: w.envPort,
@@ -740,6 +835,7 @@ function wizardInput(): SetupCreateInput {
     },
     captureProxy: w.capture,
     bodyRetention: w.retain,
+    ...apiKeyPayload(apiKeyDraft.value),
   };
 }
 
@@ -748,7 +844,12 @@ async function ensureCreated(): Promise<SetupInfo> {
   if (wizard.value.editId !== null) {
     // Edit: transfers run against the EXISTING setup — patch it with the
     // wizard's values first so the plan matches what will be saved.
-    const patched = await patchSetup(wizard.value.editId, wizardInput());
+    // IRI-185 (review): never the token here. This patch happens before the
+    // operator confirms on Review, and a removed token cannot be read back —
+    // the token changes only with the final Save.
+    const { apiKey: _held, ...withoutToken } = wizardInput();
+    void _held;
+    const patched = await patchSetup(wizard.value.editId, withoutToken);
     created.value = patched;
     return patched;
   }
@@ -935,10 +1036,21 @@ function fmtGiB(bytes: number | null): string {
           <span class="chip">{{ row.backend }}</span>
           <span class="chip">{{ row.nodeName }}</span>
           <span v-if="row.decodeTps !== null" class="chip chip--ok">{{ row.decodeTps.toFixed(1) }} tok/s</span>
+          <!-- IRI-191: the node's agent says who launched it. -->
+          <span v-if="row.origin === 'external'" class="chip chip--warn" title="The process on this port was not launched by Irori">started outside Irori</span>
           <span class="grow"></span>
           <div class="row">
             <template v-if="row.managedSetupId !== null">
               <button class="bs-link" @click="openManaged(row)">managed · {{ row.managedName }}</button>
+            </template>
+            <template v-else-if="row.adoptSetupId !== null">
+              <button
+                class="btn btn--secondary btn--sm"
+                :disabled="adoptingId !== null"
+                @click="onArmAdopt(row.adoptSetupId)"
+              >
+                {{ adoptingId === row.adoptSetupId ? "Adopting…" : armedAdopt === row.adoptSetupId ? `Confirm — ${row.adoptName}'s token and stop script will apply` : `Adopt into ${row.adoptName}…` }}
+              </button>
             </template>
             <template v-else>
               <span class="chip chip--muted">unmanaged</span>
@@ -974,6 +1086,14 @@ function fmtGiB(bytes: number | null): string {
               @click="onStart(setup)"
             >
               {{ startingId === setup.id ? "Starting…" : "Start" }}
+            </button>
+            <button
+              v-if="externalEngine(setup) !== null"
+              class="btn btn--secondary btn--sm"
+              :disabled="adoptingId !== null"
+              @click="onArmAdopt(setup.id)"
+            >
+              {{ adoptingId === setup.id ? "Adopting…" : armedAdopt === setup.id ? "Confirm — this setup's token and stop script will apply" : "Adopt…" }}
             </button>
             <button
               v-if="setup.status === 'starting' || setup.status === 'running' || canStop(setup)"
@@ -1018,6 +1138,11 @@ function fmtGiB(bytes: number | null): string {
           <div v-if="setup.health === 'foreign'" class="banner banner--warn setup__alert">
             <span class="dot dot--warn" aria-hidden="true"></span>
             <span>{{ setupSubline(setup) }}</span>
+          </div>
+          <!-- IRI-191: its model is being served, but not by an engine Irori started. -->
+          <div v-if="externalEngine(setup) !== null" class="banner banner--warn setup__alert">
+            <span class="dot dot--warn" aria-hidden="true"></span>
+            <span>external engine serving {{ externalEngine(setup)!.model }} on :{{ setup.port }} — started outside Irori. Adopt it to manage it here.</span>
           </div>
           <p v-if="setupSubline(setup) !== '' && setup.status !== 'failed' && setup.health !== 'foreign'" class="stat__sub" style="margin-top: 8px">{{ setupSubline(setup) }}</p>
         </div>
@@ -1072,7 +1197,8 @@ function fmtGiB(bytes: number | null): string {
           <dl class="kv">
             <dt>model</dt><dd class="mono">{{ selected.model }}</dd>
             <dt>nodes</dt><dd>{{ setupNodeLines(selected, nodes, { probeSees: probeSees(selected) }).map((l) => l.label).join(" · ") }}</dd>
-            <dt>scripts</dt><dd class="mono" style="overflow-wrap: anywhere;">{{ selected.scriptStart }} <span class="faint">start</span> · {{ selected.scriptStop }} <span class="faint">stop</span></dd>
+            <dt>scripts</dt><dd class="mono" style="overflow-wrap: anywhere;">{{ formatCommand(selected.scriptStart, selected.scriptStartArgs) }} <span class="faint">start</span> · {{ formatCommand(selected.scriptStop, selected.scriptStopArgs) }} <span class="faint">stop</span></dd>
+            <dt>bearer token</dt><dd>{{ selected.apiKeySet ? "set" : "none" }} <span class="faint">· for Irori’s probe and benchmarks</span></dd>
             <dt>env</dt><dd>{{ [selected.env.modelName ? "MODEL_NAME" : null, selected.env.port && !selected.captureProxy ? "PORT" : null, selected.env.extraArgs !== "" ? "EXTRA_ARGS" : null, selected.env.modelPath ? "MODEL_PATH" : null].filter(Boolean).join(" · ") || "none" }}{{ selected.captureProxy ? " · capture on" : "" }}{{ selected.bodyRetention ? " · bodies kept" : "" }}</dd>
           </dl>
 
@@ -1179,8 +1305,9 @@ function fmtGiB(bytes: number | null): string {
             </div>
             <div class="bs-field bs-field--mono">
               <label class="bs-field__label">Serving port (script-defined; probed for health)</label>
-              <div class="bs-field__box" :class="{ 'is-invalid': portClash !== null }"><input v-model.number="wizardPort" class="bs-field__input" type="number" min="1" max="65535" /></div>
-              <p v-if="portClash !== null" class="bs-field__hint field-error">{{ portClash }}</p>
+              <div class="bs-field__box"><input v-model.number="wizardPort" class="bs-field__input" type="number" min="1" max="65535" /></div>
+              <!-- IRI-186: a note, not an error — saving is never port-blocked; only Start is. -->
+              <p v-if="portClash !== null" class="bs-field__hint">{{ portClash }}</p>
             </div>
           </div>
         </section>
@@ -1196,13 +1323,13 @@ function fmtGiB(bytes: number | null): string {
             </div>
             <div class="cols cols-2" style="gap: 10px">
               <div class="bs-field bs-field--mono">
-                <label class="bs-field__label">Start script</label>
-                <div class="bs-field__box" :class="{ 'is-invalid': startPathError !== null }"><input v-model="wizard.startName" class="bs-field__input" placeholder="start-tp3.sh" /></div>
+                <label class="bs-field__label">Start command</label>
+                <div class="bs-field__box" :class="{ 'is-invalid': startPathError !== null }"><input v-model="wizard.startName" class="bs-field__input" placeholder="start.sh · or · engine/server/service.sh start" /></div>
                 <p v-if="startPathError !== null" class="bs-field__hint field-error">{{ startPathError }}</p>
               </div>
               <div class="bs-field bs-field--mono">
-                <label class="bs-field__label">Stop script — required</label>
-                <div class="bs-field__box" :class="{ 'is-invalid': stopPathError !== null }"><input v-model="wizard.stopName" class="bs-field__input" placeholder="stop.sh" /></div>
+                <label class="bs-field__label">Stop command — required</label>
+                <div class="bs-field__box" :class="{ 'is-invalid': stopPathError !== null }"><input v-model="wizard.stopName" class="bs-field__input" placeholder="stop.sh · or · engine/server/service.sh stop" /></div>
                 <p v-if="stopPathError !== null" class="bs-field__hint field-error">{{ stopPathError }}</p>
               </div>
             </div>
@@ -1229,6 +1356,16 @@ function fmtGiB(bytes: number | null): string {
               </div>
               <label class="pick" :class="{ 'is-on': wizard.capture }" style="margin-top: 6px"><input v-model="wizard.capture" type="checkbox" @change="onCaptureToggle" /> Capture usage <span class="stat__sub">agent proxies the LAN port, records per-request usage; the start script must honor $PORT.</span></label>
               <label v-if="wizard.capture" class="pick" :class="{ 'is-on': wizard.retain }" style="margin-top: 6px"><input v-model="wizard.retain" type="checkbox" /> Keep bodies <span class="stat__sub">stores deduped request/response bodies for chat reconstruction (capped).</span></label>
+            </div>
+            <!-- IRI-185 (ADR-0026): write-only. The field is never prefilled;
+                 a stored token is only reported as present. -->
+            <div class="bs-field bs-field--mono">
+              <label class="bs-field__label" for="wizard-api-key">API bearer token — optional</label>
+              <div class="bs-field__box" :class="{ 'is-invalid': apiKeyFieldError !== null }"><input id="wizard-api-key" v-model="wizard.apiKey" class="bs-field__input" type="password" autocomplete="new-password" spellcheck="false" :placeholder="wizard.apiKeyStored ? 'a token is stored — type a new one to replace it' : 'only if the engine’s API requires one'" /></div>
+              <p v-if="apiKeyFieldError !== null" class="bs-field__hint field-error">{{ apiKeyFieldError }}</p>
+              <p v-else class="bs-field__hint">Irori sends it as <span class="mono">Authorization: Bearer …</span> on its own calls to this engine: the health probe and benchmarks. Stored encrypted and never shown again. It is not passed to the scripts, and your own clients still send theirs.</p>
+              <p v-if="wizard.apiKeyNotCopied" class="bs-field__hint">The original setup’s token is not copied — enter it again if this copy needs one.</p>
+              <label v-if="wizard.apiKeyStored && wizard.apiKey.trim() === ''" class="pick" :class="{ 'is-on': wizard.apiKeyClear }" style="margin-top: 6px"><input v-model="wizard.apiKeyClear" type="checkbox" /> Remove the stored token</label>
             </div>
           </div>
         </section>
@@ -1294,13 +1431,15 @@ function fmtGiB(bytes: number | null): string {
               <p class="stat__sub" style="margin: 0 0 4px"><strong>Port and health</strong></p>
               <dl class="kv">
                 <dt>port</dt><dd>{{ wizardPort }} <span class="faint">· probed for health</span></dd>
+                <dt>bearer token</dt><dd>{{ apiKeyReviewText(apiKeyDraft) }}</dd>
               </dl>
+              <p v-if="portClash !== null" class="stat__sub faint" style="margin: 4px 0 0">{{ portClash }}</p>
             </div>
             <div>
               <p class="stat__sub" style="margin: 0 0 4px"><strong>Scripts</strong></p>
               <dl class="kv">
-                <dt>start</dt><dd class="mono" style="overflow-wrap: anywhere;">{{ composedStart }}</dd>
-                <dt>stop</dt><dd class="mono" style="overflow-wrap: anywhere;">{{ composedStop }} <span class="faint">(re-checked at every start)</span></dd>
+                <dt>start</dt><dd class="mono" style="overflow-wrap: anywhere;">{{ composedStart }}<template v-if="startCommand.args.length > 0"> <span class="faint">with {{ startCommand.args.length === 1 ? "argument" : "arguments" }}</span> <span v-for="(arg, i) in startCommand.args" :key="i" class="chip">{{ arg }}</span></template></dd>
+                <dt>stop</dt><dd class="mono" style="overflow-wrap: anywhere;">{{ composedStop }}<template v-if="stopCommand.args.length > 0"> <span class="faint">with {{ stopCommand.args.length === 1 ? "argument" : "arguments" }}</span> <span v-for="(arg, i) in stopCommand.args" :key="i" class="chip">{{ arg }}</span></template> <span class="faint">(re-checked at every start)</span></dd>
               </dl>
             </div>
             <div>

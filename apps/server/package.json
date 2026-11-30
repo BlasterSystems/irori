@@ -1,6 +1,6 @@
 {
   "name": "@irori/server",
-  "version": "0.7.0",
+  "version": "0.10.0",
   "private": true,
   "license": "Apache-2.0",
   "repository": {
@@ -22,7 +22,7 @@
     "@opentelemetry/api": "^1.10.0",
     "@opentelemetry/api-logs": "^0.223.0",
     "@opentelemetry/core": "^3.0.0",
-    "@opentelemetry/exporter-logs-otlp-http": "^0.300.0",
+    "@opentelemetry/exporter-logs-otlp-http": "^0.301.2",
     "@opentelemetry/exporter-trace-otlp-http": "^0.300.0",
     "@opentelemetry/resources": "^3.0.0",
     "@opentelemetry/sdk-logs": "^3.0.0",
@@ -30,14 +30,14 @@
     "drizzle-orm": "^0.45.2",
     "express": "^5.1.0",
     "pino": "^10.4.0",
-    "ws": "^8.18.3"
+    "ws": "^8.23.0"
   },
   "devDependencies": {
     "@irori/proxy": "workspace:*",
     "@types/express": "^5.0.3",
-    "@types/supertest": "^6.0.3",
+    "@types/supertest": "^7.2.1",
     "@types/ws": "^8.18.1",
-    "supertest": "^7.1.4",
+    "supertest": "^7.3.2",
     "typescript": "^5.9.2",
     "vitest": "^4.1.12"
   }

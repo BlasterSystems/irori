@@ -7,11 +7,13 @@ import {
   envExportsSchema,
   modelIdMatches,
   parseTransferProgress,
+  pickPortEngineOwner,
   pickStoreNode,
   PUSH_STREAMS_DEFAULT,
   rankPushSources,
   setupInfoSchema,
   setupNodeSchema,
+  scriptArgsSchema,
   transferStageSchema,
   type SetupAckMsg,
   type SetupCreateInput,
@@ -30,7 +32,7 @@ import {
   type InventoryStore,
   type Topology,
 } from "@irori/core";
-import { nodes, setupRuns, setups, setupTransfers, type Db, type NodeRecord } from "@irori/db";
+import { decryptSecret, encryptSecret, nodes, setupRuns, setups, setupTransfers, type Db, type NodeRecord } from "@irori/db";
 import type { Rings } from "./rings.js";
 import type { SseHub } from "./sse.js";
 import type { JobsService } from "./jobs-service.js";
@@ -59,6 +61,8 @@ export interface SetupsService {
   patch(id: string, patch: SetupPatchInput): Promise<SetupInfo>;
   remove(id: string): Promise<void>;
   start(id: string): Promise<SetupInfo>;
+  /** IRI-191: take over the engine started outside Irori on the setup's port. */
+  adopt(id: string): Promise<SetupInfo>;
   stop(id: string): Promise<SetupInfo>;
   onDriverAck(msg: SetupAckMsg, senderNodeId: string): Promise<void>;
   /** Create-time `test -x` validation on the head agent (10 s timeout). */
@@ -83,6 +87,16 @@ export interface SetupsService {
   onPushRemediated(jobId: string, outcome: { retryJobId: string } | { reason: string }): Promise<void>;
   /** Re-attaches transfers that were running when the server restarted. */
   recover(): Promise<void>;
+  /**
+   * IRI-185 (ADR-0026): the bearer token per probed port of a head node, for
+   * its config-update. A token is presented only while its setup is starting
+   * or running; stopping and stopped setups present none. "Running" includes
+   * a setup the hub adopted because something answers its port (the IR-151
+   * poll-truth rule), so the token goes to whatever answers that port on the
+   * head — the setup's engine, started by Irori or by hand. A token that
+   * cannot be decrypted is skipped, never guessed.
+   */
+  engineApiKeys(nodeId: string): Promise<Map<number, string>>;
 }
 
 export interface SetupsServiceDeps {
@@ -94,6 +108,13 @@ export interface SetupsServiceDeps {
   online: () => ReadonlySet<string>;
   sendToNode: (nodeId: string, msg: unknown) => boolean;
   refreshNodeConfig: (nodeId: string) => Promise<boolean>;
+  /** IRI-185: ENCRYPTION_KEY hex (ADR-0002) for setup bearer tokens. Without
+   *  it a token cannot be saved and none is handed to agents. */
+  encryptionKey?: string | null;
+  /** IRI-184: the node's live agent passes script arguments (hello `scriptArgs`). */
+  supportsScriptArgs?: (nodeId: string) => boolean;
+  /** IRI-189/191: the head's agent reports provenance and handles setup-adopt. */
+  supportsProvenance?: (nodeId: string) => boolean;
   jobs: Pick<JobsService, "create" | "cancel" | "findModel" | "presentNodesFor">;
   /** IRI-173: the node's latest inventory store view (null = no report). */
   getStoreView?: (nodeId: string) => Promise<InventoryStore | null>;
@@ -118,6 +139,9 @@ const DRIVER_POLL_EVERY = 3; // ticks
 /** Rows that may still own an engine on their head port (IR-155). */
 const LIVE_STATUS: Record<string, true> = { starting: true, running: true, stopping: true };
 const isLiveStatus = (status: string): boolean => LIVE_STATUS[status] === true;
+/** IRI-185 (ADR-0026): the statuses in which a setup's bearer token is handed
+ *  to its head's probe. Not `stopping`: a stop is already under way. */
+const presentsToken = (status: string): boolean => status === "starting" || status === "running";
 
 function iso(d: Date | null): string | null {
   return d === null ? null : d.toISOString();
@@ -134,6 +158,13 @@ function toNodes(raw: unknown): Array<{ nodeId: string; role: "worker" }> {
     const parsed = setupNodeSchema.safeParse(item);
     return parsed.success ? [parsed.data] : [];
   });
+}
+
+/** IRI-184: a stored argument list; anything the contract would refuse reads
+ *  as no arguments rather than failing every read of the row. */
+function toArgs(raw: unknown): string[] {
+  const parsed = scriptArgsSchema.safeParse(raw);
+  return parsed.success ? parsed.data : [];
 }
 
 function toStages(raw: unknown): TransferStage[] {
@@ -156,7 +187,10 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
       nodes: toNodes(row.nodes),
       scriptStart: row.scriptStart,
       scriptStop: row.scriptStop,
+      scriptStartArgs: toArgs(row.scriptStartArgs),
+      scriptStopArgs: toArgs(row.scriptStopArgs),
       env: envExportsSchema.parse(row.env),
+      apiKeySet: row.apiKeyEnc !== null,
       captureProxy: row.captureProxy === true,
       bodyRetention: row.bodyRetention === true,
       status: row.status,
@@ -209,6 +243,42 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
     return true;
   };
 
+  /**
+   * Review N4/D3: claim the one agent-request slot of a setup SYNCHRONOUSLY,
+   * before any await — two concurrent requests cannot both pass a check and
+   * overwrite each other's slot (acks carry no kind). null = taken. The ack
+   * timeout is armed by `sent()` once the frame actually goes out, so slow
+   * pre-send work never times a request out after the agent got it.
+   * `release` frees the slot if still ours.
+   */
+  const claimAck = (
+    setupId: string,
+    timeoutMs: number,
+    timeoutError: string,
+  ): { promise: Promise<{ ok: boolean; error: string | null }>; sent: () => void; release: () => void } | null => {
+    if (pending.has(setupId)) return null;
+    const { promise, resolve } = Promise.withResolvers<{ ok: boolean; error: string | null }>();
+    // Unarmed until sent(): a placeholder handle the slot can be matched by.
+    const slot: { resolve: typeof resolve; timer: ReturnType<typeof setTimeout> } = { resolve, timer: setTimeout(() => {}, 0) };
+    clearTimeout(slot.timer);
+    pending.set(setupId, slot);
+    return {
+      promise,
+      sent: () => {
+        if (pending.get(setupId) !== slot) return; // already acked
+        slot.timer = setTimeout(() => {
+          if (pending.get(setupId) === slot) pending.delete(setupId);
+          resolve({ ok: false, error: timeoutError });
+        }, timeoutMs);
+      },
+      release: () => {
+        clearTimeout(slot.timer);
+        if (pending.get(setupId) === slot) pending.delete(setupId);
+      },
+    };
+  };
+  const BUSY_MESSAGE = "another start, stop or adoption of this setup is waiting for the agent";
+
   // Pending create-time script validations. The expected sender is recorded
   // so a rogue agent cannot resolve another node's validation.
   const pendingValidate = new Map<
@@ -233,7 +303,24 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
     return row.status as SetupStatus;
   };
 
+  /** IRI-185: re-send the head's config when a setup on that port holds a
+   *  bearer token — the set of tokens the probe should present may have
+   *  changed. A failed push is not an error here: the next hello carries it. */
+  const refreshIfTokenOnPort = async (headNodeId: string, port: number): Promise<void> => {
+    const onPort = await deps.db
+      .select({ apiKeyEnc: setups.apiKeyEnc })
+      .from(setups)
+      .where(and(eq(setups.headNodeId, headNodeId), eq(setups.port, port)));
+    if (onPort.some((s) => s.apiKeyEnc !== null)) await deps.refreshNodeConfig(headNodeId).catch(() => false);
+  };
+
   const updateRow = async (id: string, patch: Partial<typeof setups.$inferInsert>): Promise<void> => {
+    // IRI-185 (ADR-0026): a token is presented only while its setup is
+    // starting or running. The previous status comes from the in-memory mirror
+    // and is read and replaced in one synchronous step, so two writers cannot
+    // both act on the same "before" (a DB pre-read could). Unknown (first write
+    // since boot) counts as a change.
+    const previous = patch.status === undefined ? undefined : statusBySetup.get(id);
     if (patch.status !== undefined) {
       statusBySetup.set(id, patch.status);
       // IR-151: a settled stop arms the probe-truth grace (a pre-kill snapshot
@@ -242,6 +329,23 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
       else if (patch.status === "starting") stopSettledMs.delete(id);
     }
     await deps.db.update(setups).set({ ...patch, updatedAt: new Date() }).where(eq(setups.id, id));
+    // All status writes pass through here. Re-send the head's config when the
+    // write moves the setup into or out of {starting, running} and a setup on
+    // that port holds a token. A starting ↔ running flip changes nothing the
+    // agent needs, and must not send a frame each time. Best-effort: the
+    // status is already written, so a failed lookup is logged, not thrown.
+    if (patch.status !== undefined && (previous === undefined || presentsToken(previous) !== presentsToken(patch.status))) {
+      try {
+        const [row] = await deps.db
+          .select({ headNodeId: setups.headNodeId, port: setups.port })
+          .from(setups)
+          .where(eq(setups.id, id))
+          .limit(1);
+        if (row !== undefined) await refreshIfTokenOnPort(row.headNodeId, row.port);
+      } catch (err) {
+        deps.log?.(`setup ${id}: config refresh after a status change failed (${err instanceof Error ? err.message : String(err)}) — the next hello or status change re-sends it`);
+      }
+    }
   };
 
   // setupId → headNodeId cache. headNodeId is immutable post-create and setup
@@ -431,10 +535,29 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
     await finalize();
   };
 
-  const latestPortSnap = (nodeId: string, port: number): { model: string | null; detected: boolean } | null => {
+  type PortSnap = {
+    model: string | null;
+    detected: boolean;
+    receivedMs: number;
+    /** IRI-189: agent-asserted provenance (`unknown` from older agents). */
+    origin: "irori" | "external" | "unknown";
+    originSetupId: string | null;
+    listener: { pid: number; startTime: number; predatesAgent: boolean } | null;
+  };
+  const latestPortSnap = (nodeId: string, port: number): PortSnap | null => {
     const entry = deps.rings.latestLlm(nodeId);
     const snap = entry?.ports.find((p) => p.port === port);
-    return snap ? { model: snap.model, detected: snap.detected } : null;
+    if (!snap || !entry) return null;
+    return {
+      model: snap.model,
+      detected: snap.detected,
+      receivedMs: entry.serverTimeMs,
+      origin: snap.origin ?? "unknown",
+      originSetupId: snap.originSetupId ?? null,
+      listener: snap.listener
+        ? { pid: snap.listener.pid, startTime: snap.listener.startTime, predatesAgent: snap.listener.predatesAgent === true }
+        : null,
+    };
   };
 
   /**
@@ -469,28 +592,141 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
   };
 
   /**
-   * IR-155: which row may claim the engine answering on (headNodeId, port).
-   * The probe cannot tell which sibling started an engine, so two setups on one
-   * head port used to produce a phantom row: a sibling that never started read
-   * the live engine as its own (running/healthy) and its Stop ran the shared
-   * script pair, killing the real engine. Two rules:
-   *  - a row that never started owns nothing;
-   *  - the row started most recently owns the port, whatever its current
-   *    status. A stopped owner still owns it while its engine winds down (the
-   *    probe snapshot can predate the stop), so a sibling poll must not
-   *    resurrect a stopped row from that snapshot (IR-191).
-   * Returns the sibling that outranks `row`, or null when the row owns it.
+   * IRI-187: which row owns the engine answering (headNodeId, port). The probe
+   * names the engine's model, so the row that declares that model owns it —
+   * exact before substring, then the most recent start; a never-started row
+   * may adopt a hand-started engine that matches it. A known model that no
+   * row declares belongs to none. With no readable model the IR-155 rule
+   * stands (most recent start; a row that never started owns nothing). A
+   * stopped owner still owns it while its engine winds down (IR-191).
    */
-  const portRival = async (row: typeof setups.$inferSelect): Promise<typeof setups.$inferSelect | null> => {
-    const others = await deps.db
+  const portOwner = async (
+    headNodeId: string,
+    port: number,
+    probeModel: string | null,
+    /** A row whose driver just reported its process gone: not live, whatever
+     *  its stored status (it must not keep an engine by being "running"). */
+    processGoneId: string | null = null,
+    provenance: Pick<PortSnap, "origin" | "originSetupId"> | null = null,
+  ): Promise<typeof setups.$inferSelect | null> => {
+    const rows = await deps.db
       .select()
       .from(setups)
-      .where(and(eq(setups.headNodeId, row.headNodeId), eq(setups.port, row.port), ne(setups.id, row.id)));
-    if (others.length === 0) return null;
-    if (row.lastStartedAt === null) return others.find((o) => o.lastStartedAt !== null) ?? null;
-    const mine = row.lastStartedAt.getTime();
-    return others.find((o) => o.lastStartedAt !== null && o.lastStartedAt.getTime() > mine) ?? null;
+      .where(and(eq(setups.headNodeId, headNodeId), eq(setups.port, port)));
+    // IRI-191: provenance first. The agent knows who launched the listener;
+    // a known launcher is the owner whatever the model ids say, and an engine
+    // started outside Irori belongs to no setup until one adopts it.
+    if (provenance?.origin === "irori") {
+      // A setup Irori launched that is no longer on this port (deleted, moved)
+      // is still not anyone else's to claim by model id.
+      return rows.find((r) => r.id === provenance.originSetupId) ?? null;
+    }
+    if (provenance?.origin === "external") return null;
+    return pickPortEngineOwner(probeModel, rows, (r) => ({
+      model: r.model,
+      lastStartedAtMs: r.lastStartedAt?.getTime() ?? null,
+      live: r.id !== processGoneId && isLiveStatus(r.status),
+    }));
   };
+
+  /** True when the probe could read a model id off the port. */
+  const modelKnown = (model: string | null | undefined): model is string =>
+    typeof model === "string" && model.trim().length > 0;
+
+  /**
+   * IRI-188 (ADR-0027): head → port → id of the stopped setup lending its
+   * bearer token to that port's probe. An engine started by hand behind a
+   * token answers 401, so its model cannot be read and no setup can adopt
+   * it — the IRI-187 rule needs the model. A token is lent only while:
+   *  - no live setup on the port presents a token of its own, and the live
+   *    one (if any) is not healthy;
+   *  - the probe sees an engine on the port whose model it cannot read — or
+   *    already reads it thanks to the loan, which then stays put until the
+   *    setup adopts the engine (it turns running and presents its own token)
+   *    or the engine goes away. Without that stickiness the loan would flap:
+   *    readable model → withdrawn → unreadable → lent again.
+   * The lender is the newest stopped or failed setup holding a token that
+   * declares that very port; a token never goes to a port its setup does not
+   * name. Recomputed each tick; a change re-sends the head's config.
+   */
+  const lentPorts = new Map<string, Map<number, string>>();
+  /** head → port → `lenderId:envelope` refused because the engine's model read
+   *  as one the lender does not declare. Not lent again until the engine goes
+   *  away or the lender's token changes (ends the lend → read → withdraw loop). */
+  const refusedLoans = new Map<string, Map<number, string>>();
+
+  const recomputeLending = async (headNodeId: string, rows: Array<typeof setups.$inferSelect>): Promise<void> => {
+    const onHead = rows.filter((r) => r.headNodeId === headNodeId);
+    const previous = lentPorts.get(headNodeId) ?? new Map<number, string>();
+    const next = new Map<number, string>();
+    const refused = refusedLoans.get(headNodeId) ?? new Map<number, string>();
+    refusedLoans.set(headNodeId, refused);
+    const refusalKey = (r: { id: string; apiKeyEnc: string | null }): string => `${r.id}:${r.apiKeyEnc ?? ""}`;
+    for (const port of new Set(onHead.filter((r) => r.apiKeyEnc !== null).map((r) => r.port))) {
+      const onPort = onHead.filter((r) => r.port === port);
+      // Never while a stop is under way or settling: the engine answering is
+      // the one being stopped, and its own token was just withdrawn.
+      if (rowsStopSettling(onPort)) continue;
+      const live = onPort.filter((r) => presentsToken(r.status));
+      // A live setup with its own token presents it; no loan.
+      if (live.some((r) => r.apiKeyEnc !== null)) continue;
+      const snap = latestPortSnap(headNodeId, port);
+      if (snap?.detected !== true) {
+        refused.delete(port); // the engine went away: a new one may be lent to
+        continue;
+      }
+      // IRI-191 (review F6): an engine the agent reports as started outside
+      // Irori is nobody's until adopted — no setup's token is lent to it.
+      if (snap.origin === "external") continue;
+      const eligible = onPort.filter(
+        (r) => r.apiKeyEnc !== null && (r.status === "stopped" || r.status === "failed") && refused.get(port) !== refusalKey(r),
+      );
+      const kept = eligible.find((r) => r.id === previous.get(port));
+      if (kept !== undefined && modelKnown(snap.model) && !modelIdMatches(snap.model, kept.model)) {
+        refused.set(port, refusalKey(kept));
+      }
+      // A standing loan holds while the engine answers — the model reads
+      // BECAUSE of it — unless the model now reads as one the lender does not
+      // declare: the token was opening someone else's engine.
+      if (kept !== undefined && !(modelKnown(snap.model) && !modelIdMatches(snap.model, kept.model))) {
+        next.set(port, kept.id);
+        continue;
+      }
+      // A healthy live setup (tokenless) needs no loan; nor does a readable engine.
+      if (live.some((r) => r.health === "healthy")) continue;
+      if (modelKnown(snap.model)) continue;
+      const lender = eligible.reduce<typeof eligible[number] | undefined>(
+        (best, r) => (best === undefined || r.createdAt.getTime() > best.createdAt.getTime() ? r : best),
+        undefined,
+      );
+      if (lender !== undefined) next.set(port, lender.id);
+    }
+    const same = next.size === previous.size && [...next].every(([port, id]) => previous.get(port) === id);
+    if (same) return;
+    if (next.size === 0) lentPorts.delete(headNodeId);
+    else lentPorts.set(headNodeId, next);
+    await deps.refreshNodeConfig(headNodeId).catch(() => false);
+  };
+
+  /** True while a stop on (headNodeId, port) is inside the IR-151 grace — the
+   *  probe's last pass can still show the engine that stop just killed. */
+  const portStopSettling = async (headNodeId: string, port: number): Promise<boolean> => {
+    const rows = await deps.db
+      .select({ id: setups.id, status: setups.status })
+      .from(setups)
+      .where(and(eq(setups.headNodeId, headNodeId), eq(setups.port, port)));
+    return rowsStopSettling(rows);
+  };
+
+  /** A stop is under way (`stopping`) or settled inside the IR-151 grace. */
+  const rowsStopSettling = (rows: ReadonlyArray<{ id: string; status: string }>): boolean => {
+    const now = Date.now();
+    return rows.some((r) => r.status === "stopping" || now - (stopSettledMs.get(r.id) ?? 0) < STOP_TRUTH_GRACE_MS);
+  };
+
+  /** A probe pass recent enough to act on at Start (F5: rings outlive a
+   *  reconnect, so the last pass can predate a reboot). */
+  const SNAP_FRESH_MS = 15_000;
 
   /** Live sibling on the same head port — what refuses a second create/patch/start. */
   const liveRivalOnPort = async (
@@ -506,38 +742,29 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
     return rows.find((o) => isLiveStatus(o.status)) ?? null;
   };
 
-  /**
-   * IR-155: one head port can host exactly one engine, so a second LIVE setup on
-   * the same (head, port) is not a configuration the platform can honour — it is
-   * the phantom-row setup of IR-155 (probe truth cannot attribute the engine,
-   * and its Stop runs a script pair that kills the sibling's engine). Refuse it
-   * at create/patch instead of discovering it in the live fleet.
-   */
-  const ensurePortFree = async (
-    headNodeId: string,
-    port: number,
-    exceptId: string | null,
-  ): Promise<void> => {
-    const rival = await liveRivalOnPort(headNodeId, port, exceptId);
-    if (rival !== null) {
-      const head = await deps.getNode(headNodeId);
-      throw new SetupInvalidError(
-        `port ${port} on ${head?.name ?? "that node"} is already served by setup "${rival.name}" — stop it first, or pick another port`,
-      );
-    }
-  };
-
-  const ensurePortAssigned = async (headNodeId: string, port: number): Promise<void> => {
+  /** Returns true when it pushed a fresh config-update to the head. */
+  const ensurePortAssigned = async (headNodeId: string, port: number): Promise<boolean> => {
     const [row] = await deps.db.select().from(nodes).where(eq(nodes.id, headNodeId)).limit(1);
-    if (!row) return;
+    if (!row) return false;
     const current = Array.isArray(row.llmPorts) ? (row.llmPorts as Array<{ port: number } | number>) : [];
     const ports = current.map((p) => (typeof p === "number" ? p : p.port));
-    if (ports.includes(port)) return;
+    if (ports.includes(port)) return false;
     await deps.db
       .update(nodes)
       .set({ llmPorts: [...ports, port].map((p) => ({ port: p, host: "127.0.0.1" })), updatedAt: new Date() })
       .where(eq(nodes.id, headNodeId));
     await deps.refreshNodeConfig(headNodeId);
+    return true;
+  };
+
+  /** IRI-185: a token as its stored envelope; null stays null. Saving a token
+   *  without the hub's ENCRYPTION_KEY is refused — never stored in the clear. */
+  const sealApiKey = (apiKey: string | null): string | null => {
+    if (apiKey === null) return null;
+    if (typeof deps.encryptionKey !== "string" || deps.encryptionKey.length === 0) {
+      throw new SetupInvalidError("the hub has no ENCRYPTION_KEY, so a bearer token cannot be stored");
+    }
+    return encryptSecret(deps.encryptionKey, apiKey);
   };
 
   /**
@@ -566,29 +793,302 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
     }
   };
 
+  /** IRI-191: when each setup last adopted an engine. A probe pass received
+   *  before then still says `external` (it predates the agent's record) and
+   *  must not undo the adoption (review F8). */
+  const adoptedAtMs = new Map<string, number>();
+  /** Rows with an automatic adoption in flight (review F2). */
+  const autoAdopting = new Set<string>();
+  /** Review N1: the engine (pid:startTime) each row already tried to adopt
+   *  automatically — never retried, whether it succeeded or failed. */
+  const autoAdoptTried = new Map<string, string>();
+
+  /**
+   * IRI-191: take over the engine started outside Irori on the row's port —
+   * the agent records that exact listener with the setup's scripts (nothing
+   * spawned). `auto` = the row was already serving it by model before the
+   * agent reported provenance (rollout of IRI-189, review F2).
+   */
+  const adoptEngine = async (row: typeof setups.$inferSelect, opts: { auto: boolean }): Promise<void> => {
+    if (!deps.online().has(row.headNodeId)) throw new SetupOfflineError("head node agent is offline");
+    const claim = claimAck(row.id, ACK_TIMEOUT_MS, "head agent did not acknowledge the adoption");
+    if (claim === null) throw new SetupBusyError(BUSY_MESSAGE);
+    try {
+      await adoptClaimed(row, opts, claim.promise, claim.sent);
+    } finally {
+      claim.release();
+    }
+  };
+
+  const adoptClaimed = async (
+    row: typeof setups.$inferSelect,
+    opts: { auto: boolean },
+    ackPromise: Promise<{ ok: boolean; error: string | null }>,
+    markSent: () => void,
+  ): Promise<void> => {
+    const head = await deps.getNode(row.headNodeId);
+    const where = head?.name ?? "the head node";
+    if (deps.supportsProvenance?.(row.headNodeId) !== true) {
+      throw new SetupStartError(`the agent on ${where} predates engine provenance — update the agent, then adopt`);
+    }
+    if (row.captureProxy === true) {
+      // Review F9: the capture proxy must bind the port before the engine.
+      throw new SetupStartError("a setup with usage capture cannot adopt an engine — its proxy must start before the engine; stop the engine and Start the setup");
+    }
+    const rival = await liveRivalOnPort(row.headNodeId, row.port, row.id);
+    if (rival !== null) {
+      throw new SetupStartError(`port ${row.port} on ${where} is in use by setup "${rival.name}" — nothing to adopt`);
+    }
+    // Only what the agent saw within the last pass: an engine started
+    // outside Irori, serving this setup's model, with a resolved listener.
+    const snap = latestPortSnap(row.headNodeId, row.port);
+    if (snap === null || Date.now() - snap.receivedMs >= SNAP_FRESH_MS || !snap.detected) {
+      throw new SetupStartError(`nothing answers port ${row.port} on ${where} — nothing to adopt`);
+    }
+    if (snap.origin !== "external" || snap.listener === null) {
+      throw new SetupStartError(`the engine on port ${row.port} on ${where} was not started outside Irori — nothing to adopt`);
+    }
+    if (!modelIdMatches(snap.model, row.model)) {
+      const what = modelKnown(snap.model) ? snap.model : "an engine whose model cannot be read";
+      throw new SetupStartError(`port ${row.port} on ${where} serves ${what}, not ${shortName(row.model)} — adopt refused`);
+    }
+    const storedStart = scriptArgsSchema.safeParse(row.scriptStartArgs);
+    const storedStop = scriptArgsSchema.safeParse(row.scriptStopArgs);
+    if (!storedStart.success || !storedStop.success) {
+      throw new SetupStartError("the stored start/stop command arguments are not valid — edit the setup and save it again");
+    }
+    const envCfg = envExportsSchema.parse(row.env);
+    const env: Record<string, string> = {};
+    if (envCfg.modelName) env.MODEL_NAME = row.model;
+    if (envCfg.port) env.PORT = String(row.port);
+    if (envCfg.extraArgs.length > 0) env.EXTRA_ARGS = envCfg.extraArgs;
+
+    const runId = randomUUID();
+    await deps.db.insert(setupRuns).values({ id: runId, setupId: row.id, status: "running", pid: snap.listener.pid });
+    const sent = deps.sendToNode(row.headNodeId, {
+      type: "setup-adopt",
+      setupId: row.id,
+      runId,
+      scriptStart: row.scriptStart,
+      scriptStop: row.scriptStop,
+      scriptStartArgs: storedStart.data,
+      scriptStopArgs: storedStop.data,
+      env,
+      servePort: row.port,
+      expect: snap.listener,
+    });
+    if (!sent) {
+      await deps.db.update(setupRuns).set({ status: "failed", endedAt: new Date() }).where(eq(setupRuns.id, runId));
+      throw new SetupOfflineError("head agent is not connected");
+    }
+    markSent(); // the ack timeout runs from here (review D3)
+    const ack = await ackPromise;
+    if (!ack.ok) {
+      await deps.db.update(setupRuns).set({ status: "failed", endedAt: new Date() }).where(eq(setupRuns.id, runId));
+      throw new SetupStartError(ack.error ?? "adoption refused");
+    }
+    adoptedAtMs.set(row.id, Date.now());
+    if (opts.auto) {
+      deps.log?.(`setup ${row.name}: adopted the engine it was already serving on :${row.port} (engine provenance now reported by the agent)`);
+      return;
+    }
+    await updateRow(row.id, { status: "running", health: "healthy", lastError: null, lastStartedAt: new Date() });
+    announce(row.id, "running", "healthy", null);
+  };
+
+  /** start() after the agent-request slot is claimed (review N4). */
+  const startClaimed = async (
+    row: typeof setups.$inferSelect,
+    ackPromise: Promise<{ ok: boolean; error: string | null }>,
+    markSent: () => void,
+  ): Promise<SetupInfo> => {
+    // IR-155 / IRI-186: several setups may describe one head port, but only
+    // one may serve it. A second start would fight the live engine for the
+    // port (and the capture proxy for its port). Refuse instead.
+    const rival = await liveRivalOnPort(row.headNodeId, row.port, row.id);
+    if (rival !== null) {
+      const head = await deps.getNode(row.headNodeId);
+      throw new SetupStartError(
+        `port ${row.port} on ${head?.name ?? "the head node"} is in use by setup "${rival.name}" — stop it before starting this one, or pick another port`,
+      );
+    }
+    // IRI-186/187: an engine no live setup accounts for already answers the
+    // port. When it serves this setup's model, adopt it instead of launching
+    // a second process that could only fail to bind; otherwise refuse. A
+    // stop that just settled on this port may still show in the probe's
+    // last pass, so that window launches as before.
+    const snapNow = latestPortSnap(row.headNodeId, row.port);
+    const snapFresh = snapNow !== null && Date.now() - snapNow.receivedMs < SNAP_FRESH_MS;
+    // An `external` verdict names a different process than any Irori engine,
+    // so a just-settled stop cannot make it stale: checked even in the grace.
+    if (snapFresh && snapNow.detected && (snapNow.origin === "external" || !(await portStopSettling(row.headNodeId, row.port)))) {
+      const owner = await portOwner(row.headNodeId, row.port, snapNow.model, null, snapNow);
+      if (owner?.id === row.id && modelIdMatches(snapNow.model, row.model)) {
+        await updateRow(row.id, { status: "running", health: "healthy", lastError: null, lastStartedAt: new Date() });
+        announce(row.id, "running", "healthy", null);
+        const [adopted] = await deps.db.select().from(setups).where(eq(setups.id, row.id)).limit(1);
+        return toInfoWithRun(adopted!);
+      }
+      const head = await deps.getNode(row.headNodeId);
+      const what = modelKnown(snapNow.model) ? snapNow.model : "another engine";
+      if (snapNow.origin === "external") {
+        throw new SetupStartError(
+          `port ${row.port} on ${head?.name ?? "the head node"} is held by ${what}, started outside Irori — ${
+            modelIdMatches(snapNow.model, row.model) ? "adopt it from this setup, or stop it first" : "stop it first, or pick another port"
+          }`,
+        );
+      }
+      throw new SetupStartError(
+        `port ${row.port} on ${head?.name ?? "the head node"} is already answering ${what} — stop that engine first, or pick another port`,
+      );
+    }
+
+    // IRI-184: an agent that predates script arguments would drop them and
+    // run the bare script (`service.sh` with no subcommand). Refuse instead.
+    // Reads tolerate a malformed stored list; a start must not, because
+    // dropping the list is the same silent bare-script run.
+    const storedStart = scriptArgsSchema.safeParse(row.scriptStartArgs);
+    const storedStop = scriptArgsSchema.safeParse(row.scriptStopArgs);
+    if (!storedStart.success || !storedStop.success) {
+      throw new SetupStartError("the stored start/stop command arguments are not valid — edit the setup and save it again");
+    }
+    const startArgs = storedStart.data;
+    const stopArgs = storedStop.data;
+    if ((startArgs.length > 0 || stopArgs.length > 0) && deps.supportsScriptArgs?.(row.headNodeId) !== true) {
+      const head = await deps.getNode(row.headNodeId);
+      throw new SetupStartError(
+        `the agent on ${head?.name ?? "the head node"} predates start/stop command arguments — update the agent, then start`,
+      );
+    }
+
+    const envCfg = envExportsSchema.parse(row.env);
+    // Refuse fast: a MODEL_PATH start resolves on the head's local store via
+    // `modelctl path --local`; when the model was never staged there the
+    // agent refuses after we already recorded a run row. Check here instead
+    // — staging stays the explicit "Stage transfers" action.
+    if (envCfg.modelPath) {
+      const staged = new Set(await deps.jobs.presentNodesFor(row.model));
+      if (!staged.has(row.headNodeId)) {
+        const head = await deps.getNode(row.headNodeId);
+        throw new SetupStartError(
+          `${shortName(row.model)} is not staged on ${head?.name ?? "the head node"} — stage transfers first, then start`,
+        );
+      }
+    }
+    const env: Record<string, string> = {};
+    if (envCfg.modelName) env.MODEL_NAME = row.model;
+    // ADR-0008 §7: captured setups get the agent-chosen loopback engine
+    // port injected agent-side ($PORT contract) — the server cannot know a
+    // node-local free port, so it omits PORT here.
+    if (envCfg.port && row.captureProxy !== true) env.PORT = String(row.port);
+    if (envCfg.extraArgs.length > 0) env.EXTRA_ARGS = envCfg.extraArgs;
+
+    await ensurePortAssigned(row.headNodeId, row.port);
+
+    const runId = randomUUID();
+    await deps.db.insert(setupRuns).values({ id: runId, setupId: row.id, status: "running" });
+    const sent = deps.sendToNode(row.headNodeId, {
+      type: "setup-start",
+      setupId: row.id,
+      runId,
+      scriptStart: row.scriptStart,
+      scriptStop: row.scriptStop,
+      scriptStartArgs: startArgs,
+      scriptStopArgs: stopArgs,
+      env,
+      // IRI-189: lets the agent tie the listener that comes up to this start.
+      servePort: row.port,
+      modelPathName: envCfg.modelPath ? row.model : null,
+      capture:
+        row.captureProxy === true
+          ? { proxyPort: row.port, retention: row.bodyRetention === true ? await readBodyRetention(deps.db) : null }
+          : null,
+    });
+    if (!sent) {
+      await deps.db.update(setupRuns).set({ status: "failed", endedAt: new Date() }).where(eq(setupRuns.id, runId));
+      await updateRow(row.id, { status: "failed", lastError: "head agent is not connected" });
+      throw new SetupOfflineError("head agent is not connected");
+    }
+    markSent(); // the ack timeout runs from here (review D3)
+
+    const ack = await ackPromise;
+
+    if (!ack.ok) {
+      await deps.db.update(setupRuns).set({ status: "failed", endedAt: new Date() }).where(eq(setupRuns.id, runId));
+      await updateRow(row.id, { status: "failed", lastError: ack.error ?? "start refused" });
+      throw new SetupStartError(ack.error ?? "start refused");
+    }
+    await updateRow(row.id, { status: "starting", health: "starting", lastError: null, lastStartedAt: new Date() });
+    announce(row.id, "starting", "starting", null);
+    const [updated] = await deps.db.select().from(setups).where(eq(setups.id, row.id)).limit(1);
+    return toInfoWithRun(updated!);
+  };
+
+  /** True while the latest probe pass predates this row's adoption. */
+  const predatesAdoption = (rowId: string, snap: { receivedMs: number } | null): boolean =>
+    snap !== null && snap.receivedMs <= (adoptedAtMs.get(rowId) ?? Number.NEGATIVE_INFINITY);
+
   const evaluateHealth = async (row: typeof setups.$inferSelect): Promise<void> => {
     const snap = latestPortSnap(row.headNodeId, row.port);
-    // IR-155: probe truth names the port's engine, not who started it. When a
-    // sibling owns the port, this row must not claim the engine as its own.
-    const rival = snap?.detected === true ? await portRival(row) : null;
+    if (predatesAdoption(row.id, snap)) return;
+    // Review F2/N1/N2: rollout of IRI-189. An engine launched by an older agent
+    // outside a scope reads `external` once the node runs a provenance agent.
+    // A row that is healthy on it is adopted — only when the agent says the
+    // engine predates the running agent (a hand restart after the upgrade
+    // never does), and at most once per row and engine. A failed attempt
+    // falls through to the normal rules next time.
+    const engineKey = snap?.listener ? `${snap.listener.pid}:${snap.listener.startTime}` : null;
+    if (
+      snap?.detected === true &&
+      snap.origin === "external" &&
+      snap.listener?.predatesAgent === true &&
+      engineKey !== null &&
+      autoAdoptTried.get(row.id) !== engineKey &&
+      row.status === "running" &&
+      row.health === "healthy" &&
+      modelIdMatches(snap.model, row.model) &&
+      deps.supportsProvenance?.(row.headNodeId) === true &&
+      row.captureProxy !== true &&
+      !autoAdopting.has(row.id)
+    ) {
+      autoAdoptTried.set(row.id, engineKey);
+      autoAdopting.add(row.id);
+      void adoptEngine(row, { auto: true })
+        .catch((err: unknown) =>
+          deps.log?.(`setup ${row.name}: automatic adoption failed (${err instanceof Error ? err.message : String(err)})`),
+        )
+        .finally(() => autoAdopting.delete(row.id));
+      return;
+    }
+    if (autoAdopting.has(row.id)) return;
+    // IRI-187: the engine answering the port belongs to the row that declares
+    // its model (IR-155 when the model cannot be read).
+    const owner = snap?.detected === true ? await portOwner(row.headNodeId, row.port, snap.model, null, snap) : null;
     let health = row.health;
     let status: SetupStatus = row.status;
     let lastError = row.lastError;
-    if (rival === null && snap?.detected === true && modelIdMatches(snap.model, row.model)) {
+    if (snap?.detected === true && owner?.id === row.id && modelIdMatches(snap.model, row.model)) {
       health = "healthy";
       status = "running";
       lastError = null;
-    } else if (rival === null && snap?.detected === true) {
+    } else if (snap?.detected === true && owner !== null && owner.id !== row.id) {
+      // The engine answering this port is a sibling's, never this row's. Only
+      // driver truth may stop a row whose own process can still be live (a
+      // stale snapshot right after a model swap, a sibling that declares the
+      // engine more exactly): flag the wrong engine, keep the status. The
+      // driver-truth poll stops the row once its process is gone.
+      health = "foreign";
+      lastError = `port ${row.port} is served by "${owner.name}" — this setup's own engine is not answering`;
+    } else if (snap?.detected === true) {
+      // Another engine — one no setup declares, one started outside Irori, or
+      // one whose model cannot be read — answers while this row's driver is
+      // still live (a driver-truth poll demotes the row once its own process
+      // is gone, IRI-187).
       health = "foreign";
       status = "running";
-    } else if (rival !== null) {
-      // IR-155: the engine answering this port belongs to a sibling (the row
-      // that never started, or the one started later — see portRival). Its own
-      // driver is gone, so the row cannot be serving: report stopped instead of
-      // letting the probe's truth about the port read as a live engine here too.
-      health = null;
-      status = "stopped";
-      lastError = `port ${row.port} is served by "${rival?.name ?? "another setup"}" — this setup's own engine is not running`;
+      if (snap.origin === "external") {
+        lastError = `port ${row.port} answers ${modelKnown(snap.model) ? snap.model : "an engine"} started outside Irori`;
+      }
     } else if (row.health === "healthy") {
       // The engine stopped answering (crash, manual kill): demote until it
       // answers again — the probe is the source of truth for health.
@@ -619,7 +1119,9 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
 
     async create(input) {
       await validateWorkers(input.nodes, input.headNodeId);
-      await ensurePortFree(input.headNodeId, input.port, null);
+      // IRI-186: saving never checks the port. Several setups may describe one
+      // head port (alternative configs); only one may serve it, and start()
+      // enforces that.
       const [row] = await deps.db
         .insert(setups)
         .values({
@@ -631,6 +1133,9 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
           nodes: input.nodes,
           scriptStart: input.scriptStart,
           scriptStop: input.scriptStop,
+          scriptStartArgs: input.scriptStartArgs,
+          scriptStopArgs: input.scriptStopArgs,
+          apiKeyEnc: sealApiKey(input.apiKey ?? null),
           env: input.env,
           captureProxy: input.captureProxy,
           bodyRetention: input.bodyRetention,
@@ -642,6 +1147,9 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
       // port push so its config-update carries the new role.
       await applyDerivedRoles([row.headNodeId, ...toNodes(row.nodes).map((n) => n.nodeId)]);
       // The head's LLM probe must watch the script-defined port from now on.
+      // (IRI-185: a new row is stopped, so its token is not presented yet —
+      // it goes out when the setup is started, through updateRow, or when it
+      // is lent to an engine already answering the port, IRI-188.)
       await ensurePortAssigned(row.headNodeId, row.port);
       return toInfo(row);
     },
@@ -650,9 +1158,6 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
       const [row] = await deps.db.select().from(setups).where(eq(setups.id, id)).limit(1);
       if (!row) throw new SetupNotFoundError("setup not found");
       if (patch.nodes !== undefined) await validateWorkers(patch.nodes, row.headNodeId);
-      if (patch.port !== undefined && patch.port !== row.port) {
-        await ensurePortFree(row.headNodeId, patch.port, id);
-      }
       if (patch.name !== undefined) nameBySetup.set(id, patch.name);
       await updateRow(id, {
         ...(patch.name !== undefined ? { name: patch.name } : {}),
@@ -660,6 +1165,9 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
         ...(patch.nodes !== undefined ? { nodes: patch.nodes } : {}),
         ...(patch.scriptStart !== undefined ? { scriptStart: patch.scriptStart } : {}),
         ...(patch.scriptStop !== undefined ? { scriptStop: patch.scriptStop } : {}),
+        ...(patch.scriptStartArgs !== undefined ? { scriptStartArgs: patch.scriptStartArgs } : {}),
+        ...(patch.scriptStopArgs !== undefined ? { scriptStopArgs: patch.scriptStopArgs } : {}),
+        ...(patch.apiKey !== undefined ? { apiKeyEnc: sealApiKey(patch.apiKey) } : {}),
         ...(patch.env !== undefined ? { env: patch.env } : {}),
         ...(patch.captureProxy !== undefined ? { captureProxy: patch.captureProxy } : {}),
         ...(patch.bodyRetention !== undefined ? { bodyRetention: patch.bodyRetention } : {}),
@@ -671,9 +1179,17 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
         const oldIds = toNodes(row.nodes).map((n) => n.nodeId);
         await applyDerivedRoles([row.headNodeId, ...oldIds, ...patch.nodes.map((n) => n.nodeId)]);
       }
+      let pushed = false;
       if (patch.port !== undefined && patch.port !== row.port) {
-        await ensurePortAssigned(row.headNodeId, patch.port);
+        pushed = await ensurePortAssigned(row.headNodeId, patch.port);
       }
+      // IRI-185: a changed token, or a live setup moving between ports, takes
+      // effect on the next probe — no agent restart. Unconditional on purpose:
+      // which token a port presents depends on its siblings too, and a spare
+      // config-update costs nothing.
+      const tokenTouched = patch.apiKey !== undefined && (patch.apiKey !== null || row.apiKeyEnc !== null);
+      const portMoved = patch.port !== undefined && patch.port !== row.port;
+      if ((tokenTouched || portMoved) && !pushed) await deps.refreshNodeConfig(row.headNodeId);
       const [updated] = await deps.db.select().from(setups).where(eq(setups.id, id)).limit(1);
       return toInfoWithRun(updated!);
     },
@@ -686,6 +1202,8 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
       }
       await deps.db.delete(setups).where(eq(setups.id, id));
       headBySetup.delete(id);
+      // (IRI-188: a removed row that was lending its token stops lending at
+      // the next tick, which re-sends the head's config.)
       // IRI-050: freed members re-derive over the surviving setups — a node
       // still claimed elsewhere keeps its role (head-over-worker precedence).
       await applyDerivedRoles([row.headNodeId, ...toNodes(row.nodes).map((n) => n.nodeId)]);
@@ -698,77 +1216,23 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
         throw new SetupBusyError(`setup is ${row.status}`);
       }
       if (!deps.online().has(row.headNodeId)) throw new SetupOfflineError("head node agent is offline");
-      // IR-155: rows created before the create/patch guard can still share a head
-      // port; the second start would fight the live engine for it (and the
-      // capture proxy for its port). Refuse instead.
-      const rival = await liveRivalOnPort(row.headNodeId, row.port, row.id);
-      if (rival !== null) {
-        const head = await deps.getNode(row.headNodeId);
-        throw new SetupStartError(
-          `port ${row.port} on ${head?.name ?? "the head node"} is already served by setup "${rival.name}" — stop it first, or pick another port`,
-        );
+      // Review F7/N4: one agent request per setup at a time — acks carry no kind.
+      const claim = claimAck(row.id, ACK_TIMEOUT_MS, "head agent did not acknowledge the start");
+      if (claim === null) throw new SetupBusyError(BUSY_MESSAGE);
+      try {
+        return await startClaimed(row, claim.promise, claim.sent);
+      } finally {
+        claim.release();
       }
+    },
 
-      const envCfg = envExportsSchema.parse(row.env);
-      // Refuse fast: a MODEL_PATH start resolves on the head's local store via
-      // `modelctl path --local`; when the model was never staged there the
-      // agent refuses after we already recorded a run row. Check here instead
-      // — staging stays the explicit "Stage transfers" action.
-      if (envCfg.modelPath) {
-        const staged = new Set(await deps.jobs.presentNodesFor(row.model));
-        if (!staged.has(row.headNodeId)) {
-          const head = await deps.getNode(row.headNodeId);
-          throw new SetupStartError(
-            `${shortName(row.model)} is not staged on ${head?.name ?? "the head node"} — stage transfers first, then start`,
-          );
-        }
+    async adopt(id) {
+      const [row] = await deps.db.select().from(setups).where(eq(setups.id, id)).limit(1);
+      if (!row) throw new SetupNotFoundError("setup not found");
+      if (row.status === "starting" || row.status === "running" || row.status === "stopping") {
+        throw new SetupBusyError(`setup is ${row.status}`);
       }
-      const env: Record<string, string> = {};
-      if (envCfg.modelName) env.MODEL_NAME = row.model;
-      // ADR-0008 §7: captured setups get the agent-chosen loopback engine
-      // port injected agent-side ($PORT contract) — the server cannot know a
-      // node-local free port, so it omits PORT here.
-      if (envCfg.port && row.captureProxy !== true) env.PORT = String(row.port);
-      if (envCfg.extraArgs.length > 0) env.EXTRA_ARGS = envCfg.extraArgs;
-
-      await ensurePortAssigned(row.headNodeId, row.port);
-
-      const runId = randomUUID();
-      await deps.db.insert(setupRuns).values({ id: runId, setupId: row.id, status: "running" });
-      const sent = deps.sendToNode(row.headNodeId, {
-        type: "setup-start",
-        setupId: row.id,
-        runId,
-        scriptStart: row.scriptStart,
-        scriptStop: row.scriptStop,
-        env,
-        modelPathName: envCfg.modelPath ? row.model : null,
-        capture:
-          row.captureProxy === true
-            ? { proxyPort: row.port, retention: row.bodyRetention === true ? await readBodyRetention(deps.db) : null }
-            : null,
-      });
-      if (!sent) {
-        await deps.db.update(setupRuns).set({ status: "failed", endedAt: new Date() }).where(eq(setupRuns.id, runId));
-        await updateRow(row.id, { status: "failed", lastError: "head agent is not connected" });
-        throw new SetupOfflineError("head agent is not connected");
-      }
-
-      const { promise, resolve } = Promise.withResolvers<{ ok: boolean; error: string | null }>();
-      const timer = setTimeout(() => {
-        pending.delete(row.id);
-        resolve({ ok: false, error: "head agent did not acknowledge the start" });
-      }, ACK_TIMEOUT_MS);
-      pending.set(row.id, { resolve, timer });
-      const ack = await promise;
-
-      if (!ack.ok) {
-        await deps.db.update(setupRuns).set({ status: "failed", endedAt: new Date() }).where(eq(setupRuns.id, runId));
-        await updateRow(row.id, { status: "failed", lastError: ack.error ?? "start refused" });
-        throw new SetupStartError(ack.error ?? "start refused");
-      }
-      await updateRow(row.id, { status: "starting", health: "starting", lastError: null, lastStartedAt: new Date() });
-      announce(row.id, "starting", "starting", null);
+      await adoptEngine(row, { auto: false });
       const [updated] = await deps.db.select().from(setups).where(eq(setups.id, id)).limit(1);
       return toInfoWithRun(updated!);
     },
@@ -794,7 +1258,7 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
       // overwrite each other's ack slot: the loser would hang for the full
       // timeout and then persist a bogus "did not acknowledge" lastError on a
       // row whose stop succeeded.
-      if (pending.has(row.id)) throw new SetupBusyError("a stop is already in progress");
+      if (pending.has(row.id)) throw new SetupBusyError(BUSY_MESSAGE);
 
       // 20 s: the agent's fallback deadline for the recorded group; the stop
       // script itself gets +30 s on top (see SetupDriver.stop). The pending
@@ -893,19 +1357,25 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
       let status: SetupStatus = row.status;
       let health = row.health;
       let probePromoted = false;
+      let foreignNote: string | null = null;
+      let adoptedAt: Date | null = null;
       switch (msg.state) {
         case "starting":
           status = "starting";
           break;
         case "running":
-          status = health === "healthy" ? "running" : "starting";
+          // A running row stays running on a health flag (a stale snapshot
+          // after a model swap must not read as a fresh start).
+          status = health === "healthy" || row.status === "running" ? "running" : "starting";
           break;
         case "stopped": {
           // The start script completed on its own or a poll reported: only a
           // start's own exit (exitCode set) may promote via the probe.
           if (msg.exitCode !== null) {
             const snap = latestPortSnap(row.headNodeId, row.port);
-            if (snap !== null && snap.detected && modelIdMatches(snap.model, row.model)) {
+            // Review N2: an engine the agent says was started outside Irori is
+            // not this start's, whatever model it serves.
+            if (snap !== null && snap.detected && snap.origin !== "external" && modelIdMatches(snap.model, row.model)) {
               status = "running";
               health = "healthy";
             } else {
@@ -925,19 +1395,37 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
             // probe may still hold the pre-kill snapshot.
             const inStopGrace = Date.now() - (stopSettledMs.get(row.id) ?? 0) < STOP_TRUTH_GRACE_MS;
             const snap = latestPortSnap(row.headNodeId, row.port);
-            // IR-155: probe truth can name the port's engine but not who started
-            // it. When a sibling owns the port, this row's driver is gone and
-            // the engine answering is not ours — demote rather than resurrect.
-            const rival = snap?.detected === true ? await portRival(row) : null;
-            if (!inStopGrace && snap !== null && snap.detected && rival === null) {
+            // IRI-191 (review F2/F8): a pass older than this row's adoption, or
+            // an automatic adoption still in flight, leaves the row as it is.
+            if ((predatesAdoption(row.id, snap) || autoAdopting.has(row.id)) && row.status === "running") return;
+            // IRI-187: this row's own process is gone, so it may only claim an
+            // engine that serves ITS model — a daemonized recipe (IR-151) or an
+            // engine started by hand, even for a row that never started. Another
+            // model answering is someone else's engine: the row is stopped,
+            // never "running" on a foreign engine. A row that was already
+            // running keeps an engine whose model cannot be read (an engine
+            // behind a token it does not hold reads as detected, model unread).
+            const owner = snap?.detected === true ? await portOwner(row.headNodeId, row.port, snap.model, row.id, snap) : null;
+            const mine = !inStopGrace && snap !== null && snap.detected && owner?.id === row.id;
+            if (mine && modelIdMatches(snap.model, row.model)) {
               status = "running";
-              health = modelIdMatches(snap.model, row.model) ? "healthy" : "foreign";
+              health = "healthy";
+              // An adopted engine counts as this row's start (owner ties).
+              if (row.status !== "running") adoptedAt = new Date();
               // Mirror evaluateHealth: the engine answering clears the stale
               // "stopped answering" note.
-              if (health === "healthy") probePromoted = true;
+              probePromoted = true;
+            } else if (mine && !modelKnown(snap.model) && row.status === "running") {
+              status = "running";
+              health = "foreign";
             } else {
               status = "stopped";
               health = null;
+              if (row.status !== "stopped" && snap?.detected === true && snap.origin === "external") {
+                foreignNote = `port ${row.port} answers ${modelKnown(snap.model) ? snap.model : "an engine"} started outside Irori — this setup's own engine is not running`;
+              } else if (row.status !== "stopped" && snap?.detected === true && modelKnown(snap.model) && !modelIdMatches(snap.model, row.model)) {
+                foreignNote = `port ${row.port} answers ${snap.model}, which is not this setup's model — this setup's own engine is not running`;
+              }
             }
           }
           break;
@@ -947,11 +1435,11 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
           break;
       }
       const lastError =
-        msg.error ?? (status === "failed" ? "driver reported failure" : probePromoted ? null : row.lastError);
+        msg.error ?? foreignNote ?? (status === "failed" ? "driver reported failure" : probePromoted ? null : row.lastError);
       // Driver-truth polls repeat every 15 s; re-announcing an unchanged state
       // floods the feed with identical lines (and rewrites the row for nothing).
       if (status === row.status && health === row.health && lastError === row.lastError) return;
-      await updateRow(row.id, { status, health, lastError });
+      await updateRow(row.id, { status, health, lastError, ...(adoptedAt !== null ? { lastStartedAt: adoptedAt } : {}) });
       announce(row.id, status, health, lastError);
     },
 
@@ -990,6 +1478,14 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
         if (tickCount % DRIVER_POLL_EVERY === 0) {
           deps.sendToNode(row.headNodeId, { type: "setup-status", setupId: row.id });
         }
+      }
+      // IRI-188: after health settled, so a row that just turned live is seen.
+      // Rows are re-read: evaluateHealth may have changed statuses above.
+      const fresh = await deps.db.select().from(setups);
+      const heads = new Set([...fresh.map((r) => r.headNodeId), ...lentPorts.keys()]);
+      for (const headNodeId of heads) {
+        if (!online.has(headNodeId)) continue;
+        await recomputeLending(headNodeId, fresh);
       }
     },
 
@@ -1247,6 +1743,57 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
       if (liveTransfers.get(ref.transferId) === live && stage.status === "running") {
         await persistStages(ref.transferId, live.stages, "running", false);
       }
+    },
+
+    async engineApiKeys(nodeId) {
+      const keys = new Map<number, string>();
+      if (typeof deps.encryptionKey !== "string" || deps.encryptionKey.length === 0) return keys;
+      const all = await deps.db
+        .select({
+          id: setups.id,
+          port: setups.port,
+          status: setups.status,
+          apiKeyEnc: setups.apiKeyEnc,
+          lastStartedAt: setups.lastStartedAt,
+          createdAt: setups.createdAt,
+        })
+        .from(setups)
+        .where(eq(setups.headNodeId, nodeId));
+      type Row = (typeof all)[number];
+      // One live setup per head port is the rule (IR-155). Rows that predate
+      // it can still share one: the most recent start wins, then the newest row.
+      const owners = new Map<number, Row>();
+      const rank = (r: Row): [number, number] => [r.lastStartedAt?.getTime() ?? -1, r.createdAt.getTime()];
+      for (const row of all.filter((r) => presentsToken(r.status))) {
+        const current = owners.get(row.port);
+        if (current === undefined) {
+          owners.set(row.port, row);
+          continue;
+        }
+        const [a, b] = [rank(row), rank(current)];
+        if (a[0] > b[0] || (a[0] === b[0] && a[1] > b[1])) owners.set(row.port, row);
+      }
+      // IRI-188 (ADR-0027, amending ADR-0026 §5): the live owner presents its
+      // own token; a port no live setup presents a token for may borrow one
+      // from a stopped setup that declares it (see recomputeLending).
+      const presenter = new Map<number, Row>();
+      for (const [port, owner] of owners) if (owner.apiKeyEnc !== null) presenter.set(port, owner);
+      for (const [port, lenderId] of lentPorts.get(nodeId) ?? new Map<number, string>()) {
+        if (presenter.has(port)) continue;
+        const lender = all.find((r) => r.id === lenderId && r.port === port && r.apiKeyEnc !== null);
+        if (lender !== undefined) presenter.set(port, lender);
+      }
+      for (const [port, row] of presenter) {
+        try {
+          keys.set(port, decryptSecret(deps.encryptionKey, row.apiKeyEnc!));
+        } catch {
+          // A rotated ENCRYPTION_KEY or a damaged envelope: the probe goes
+          // without a token (the setup reads as it would with none) and the
+          // operator re-enters it. The reason is logged without the envelope.
+          deps.log?.(`setup ${row.id}: stored bearer token cannot be decrypted — re-enter it in the setup`);
+        }
+      }
+      return keys;
     },
 
     async recover() {

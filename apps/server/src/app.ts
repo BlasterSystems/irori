@@ -17,7 +17,7 @@ import { isHistoryRange, type HistoryResponse, type HistoryRange } from "./histo
 import { type AnalyticsService } from "./analytics.js";
 import { type CleanupService } from "./cleanup-service.js";
 import { inventoryStale, type InventoryService } from "./inventory-service.js";
-import { analyticsLensSchema, analyticsRangeSchema, usageCostGroupBySchema, usageRangeSchema, type UsageRange } from "@irori/core";
+import { analyticsLensSchema, analyticsRangeSchema, usageCostGroupBySchema, usageLiveQuerySchema, usageRangeSchema, type UsageRange } from "@irori/core";
 import { energyCostPutSchema, tokenCostPutSchema, modelPricePutSchema, modelctlPinPutSchema, type EnergyCost, type TokenCost, type ModelctlPinResponse, type ModelPricesResponse } from "@irori/core";
 import type { CostService } from "./cost.js";
 import type { HealthService } from "./health.js";
@@ -129,6 +129,10 @@ function summarizeSetup(setup: SetupInfo): Record<string, unknown> {
     nodes: setup.nodes,
     scriptStart: setup.scriptStart,
     scriptStop: setup.scriptStop,
+    scriptStartArgs: setup.scriptStartArgs,
+    scriptStopArgs: setup.scriptStopArgs,
+    // IRI-185: whether a bearer token is stored — never the token.
+    apiKeySet: setup.apiKeySet,
     env: setup.env,
     captureProxy: setup.captureProxy,
     bodyRetention: setup.bodyRetention,
@@ -912,6 +916,15 @@ export function createApp(deps: AppDeps): Express {
     const filters = usageFilters(req);
     if (filters === null) return res.status(400).json({ error: "unknown range" });
     res.json(await usage.overview(filters));
+  });
+
+  // IR-323: true short-window KPIs over raw rows (the card's "now" source).
+  app.get("/api/v1/usage/live", async (req, res) => {
+    const usage = requireUsage(res);
+    if (usage === null) return;
+    const parsed = usageLiveQuerySchema.safeParse(req.query);
+    if (!parsed.success) return sendZodError(res, parsed.error);
+    res.json(await usage.live(parsed.data));
   });
 
   // IRI-072: per-group cost rows (model|client|setup|day|node).
@@ -2209,6 +2222,26 @@ export function createApp(deps: AppDeps): Express {
     try {
       const setup = await setups.start(id);
       res.status(202).json({ setup });
+    } catch (err) {
+      if (err instanceof SetupNotFoundError) return res.status(404).json({ error: err.message });
+      if (err instanceof SetupBusyError) return res.status(409).json({ error: err.message });
+      if (err instanceof SetupOfflineError) return res.status(409).json({ error: err.message });
+      if (err instanceof SetupStartError) return res.status(409).json({ error: err.message });
+      throw err;
+    }
+  });
+
+  app.post(
+    "/api/v1/setups/:id/adopt",
+    audit({ action: "setup.adopt", targetType: "setup", summary: (req) => `setup adopted an engine started outside Irori (${req.params.id ?? "?"})` }, getAudit),
+    async (req, res) => {
+    const id = parseUuidParam(req);
+    if (id === null) return res.status(400).json({ error: "invalid setup id" });
+    const setups = requireSetups(res);
+    if (!setups) return;
+    try {
+      const setup = await setups.adopt(id);
+      res.status(200).json({ setup });
     } catch (err) {
       if (err instanceof SetupNotFoundError) return res.status(404).json({ error: err.message });
       if (err instanceof SetupBusyError) return res.status(409).json({ error: err.message });

@@ -294,7 +294,7 @@ function looksLikeSglangInfo(body: Record<string, unknown>): boolean {
 }
 
 function ownedByToBackend(ownedBy: string): LlmBackend | null {
-  const m = ownedBy.match(/ds4|sglang|exl3|q27|tensorfold/i);
+  const m = ownedBy.match(/ds4|dsgb10|sglang|exl3|q27|tensorfold/i);
   if (m) return m[0].toLowerCase() as LlmBackend;
   if (/^ollama$/i.test(ownedBy)) return "ollama";
   return null;
@@ -362,7 +362,12 @@ export class LlmPortProbe {
       this.consecutiveFailures = 0;
     } else {
       this.consecutiveFailures += 1;
-      if (this.consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) this.detection = null;
+      if (this.consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+        this.detection = null;
+        // The engine is gone: its model must not outlive it (IRI-187).
+        this.model = null;
+        this.contextLength = null;
+      }
     }
 
     return {
@@ -382,6 +387,10 @@ export class LlmPortProbe {
       engineMeta: metrics.engineMeta ?? null,
       tokens: metrics.tokens ?? null,
       probedAtMs: this.now(),
+      // IRI-189: provenance is added by the caller, which sees every port.
+      listener: null,
+      origin: "unknown",
+      originSetupId: null,
     };
   }
 
@@ -424,6 +433,12 @@ export class LlmPortProbe {
   // ── detection ──
 
   private async detect(): Promise<Detection> {
+    // IRI-187: every detection reads the model afresh. A model kept from an
+    // earlier engine would name the wrong engine — e.g. a token-protected one
+    // started by hand on the same port, whose /v1/models answers 401 — and the
+    // hub assigns the port to whichever setup declares the reported model.
+    this.model = null;
+    this.contextLength = null;
     // 1. llama.cpp /slots — a JSON array (or an auth wall) settles it; never
     //    probed again once the port is classified.
     const slots = await this.getJson("/slots");
@@ -519,6 +534,8 @@ export class LlmPortProbe {
         return this.applyQ27Metrics();
       case "ds4":
         return this.applyDs4Metrics();
+      case "dsgb10":
+        return this.applyDsgb10Metrics();
       case "lmstudio":
       case "ollama":
       case "unknown":
@@ -1043,6 +1060,77 @@ export class LlmPortProbe {
     if (banks !== null) engineMeta.banksTotal = banks;
     const spec = promMax(series, "ds4_spec_accept_ratio");
     if (spec !== null) engineMeta.specAcceptRatio = spec;
+    if (Object.keys(engineMeta).length > 0) out.engineMeta = engineMeta;
+    return out;
+  }
+
+  /**
+   * IR-328/329: dsgb10 (dsfront) publishes no counters today — its HTTP
+   * surface is /health, /v1/models and /v1/chat/completions. /health is
+   * text-only and unauthenticated: 200 "ok", or 503 with the reason, which
+   * is a real serving state (the ring lent to a development job, or the
+   * engine not connected) rather than a probe failure. When the engine
+   * ships the ADR-0029 /metrics contract, the counters feed the same fields
+   * every other backend uses; until then everything stays null.
+   */
+  private async applyDsgb10Metrics(): Promise<LlmMetrics> {
+    const out: LlmMetrics = {};
+    const engineMeta: Record<string, unknown> = {};
+    const health = await this.getText("/health");
+    if (health !== null) {
+      if (health.status === 200) {
+        engineMeta.engineConnected = true;
+      } else if (/the ring is lent to a development job: requests wait up to (\d+) s/.exec(health.text) !== null) {
+        engineMeta.ringLent = true;
+        engineMeta.holdLimitS = Number(/requests wait up to (\d+) s/.exec(health.text)![1]);
+      } else if (/engine not connected/.test(health.text)) {
+        engineMeta.engineConnected = false;
+      }
+    }
+
+    const m = await this.getText("/metrics");
+    if (m !== null) {
+      const series = parsePromText(m.text);
+      const running = promSum(series, "dsgb10_requests_running");
+      if (running !== null) out.queueRunning = Math.round(running);
+      const waiting = promSum(series, "dsgb10_requests_waiting");
+      if (waiting !== null) out.queueWaiting = Math.round(waiting);
+      const kvUsed = promSum(series, "dsgb10_kv_used_bytes");
+      const kvPool = promSum(series, "dsgb10_kv_pool_bytes");
+      if (kvUsed !== null && kvPool !== null && kvPool > 0) {
+        out.kvCachePct = round2(Math.min(100, Math.max(0, (kvUsed / kvPool) * 100)));
+      }
+      const decodeCounter = promSum(series, "dsgb10_decode_tokens_total");
+      const prefillCounter = promSum(series, "dsgb10_prefill_tokens_total");
+      const decodeS = this.sample("dsgb10:decode", decodeCounter);
+      if (decodeS !== null) out.decodeTps = decodeS.rate;
+      const prefillS = this.sample("dsgb10:prefill", prefillCounter);
+      const reusedS = this.sample("dsgb10:reused", promSum(series, "dsgb10_prefill_reused_tokens_total"));
+      if (prefillS !== null) {
+        // Prefill EXCLUDES reused tokens — a 95 % cache turn must not read as
+        // an absurd tok/s (the TensorFold rule).
+        if (reusedS !== null && !reusedS.seeded && reusedS.dtSec > 0 && prefillS.dtSec === reusedS.dtSec) {
+          out.prefillTps = round2(Math.max(0, (prefillS.delta - reusedS.delta) / prefillS.dtSec));
+        } else {
+          out.prefillTps = prefillS.rate;
+        }
+      }
+      if (decodeCounter !== null || prefillCounter !== null) {
+        out.tokens = { generated: decodeCounter, prompt: prefillCounter, cached: promSum(series, "dsgb10_prefill_reused_tokens_total") };
+      }
+      const ttft = this.vllmQuantile(series, "dsgb10_ttft_seconds");
+      if (ttft !== null) out.ttftP95Ms = ttft;
+      const e2e = this.vllmQuantile(series, "dsgb10_e2e_seconds");
+      if (e2e !== null) out.e2eP95Ms = e2e;
+      const itl = this.vllmQuantile(series, "dsgb10_itl_seconds");
+      if (itl !== null) out.itlP95Ms = itl;
+      const slots = promSum(series, "dsgb10_slots_total");
+      if (slots !== null) engineMeta.slotsTotal = Math.round(slots);
+      const ringLent = promSum(series, "dsgb10_ring_lent");
+      if (ringLent !== null) engineMeta.ringLent = ringLent > 0;
+    }
+
+    if (this.contextLength !== null) engineMeta.contextLength = this.contextLength;
     if (Object.keys(engineMeta).length > 0) out.engineMeta = engineMeta;
     return out;
   }

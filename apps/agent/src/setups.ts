@@ -4,7 +4,8 @@ import { createServer, Socket } from "node:net";
 import { accessSync, appendFileSync, constants, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, existsSync, openSync, closeSync, readSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
-import type { BodyRetention, LogSource } from "@irori/core";
+import type { BodyRetention, EngineListener, LogSource } from "@irori/core";
+import { bootTicksNow, processStartTime, realProcFs, type ProcFs, type ProvenanceRecord } from "./provenance.js";
 import { asCacheUser, CommandBuildError, type CacheUserCtx } from "./modelctl.js";
 import { runuserWrap } from "./cache-user.js";
 
@@ -75,6 +76,8 @@ export interface SetupDriverDeps {
    *  inject a recording fake so scope wrapping is asserted hermetically —
    *  the fake surface builds the argv but must not really systemd-run it. */
   startSpawn?: typeof spawn;
+  /** IRI-189: procfs, injected in tests (is a recorded listener still alive). */
+  procFs?: ProcFs;
   log?: (message: string) => void;
 }
 
@@ -148,6 +151,10 @@ interface DriverRecord {
   runId: string;
   scriptStart: string;
   scriptStop: string;
+  /** IRI-184: argv entries after each script. Optional on disk: records
+   *  persisted before IRI-184 lack them and read as no arguments. */
+  scriptStartArgs?: string[];
+  scriptStopArgs?: string[];
   env: Record<string, string>;
   pid: number | null;
   pgid: number | null;
@@ -171,12 +178,30 @@ interface DriverRecord {
   /** IR-149: next ring seq, persisted at every state write so seqs stay
    *  monotonic across agent restarts (the ServeView panel keys by seq). */
   nextSeq: number;
+  /** IRI-189: the setup's serving port as the hub sent it (absent on older
+   *  hubs and on records written before IRI-189). */
+  servePort?: number | null;
+  /** IRI-189: the process that came up on the serving port for this start —
+   *  how a daemonized or Docker engine (outside the scope) is still known to
+   *  be Irori's. Persisted so it survives agent restarts. */
+  listener?: EngineListener | null;
+  /** IRI-189: the start in boot clock ticks (immune to wall-clock steps). */
+  startedTicks?: number | null;
+  /** IRI-189: when a daemonizing start script exited 0, in boot ticks — the
+   *  engine (or container) it launched started before then. */
+  scriptExitedTicks?: number | null;
 }
 
 interface RingEntry {
   seq: number;
   line: string;
   ts: number;
+}
+
+/** IRI-189: the recorded listener process still runs (same pid AND start
+ *  time — a recycled pid is a different process). */
+function listenerAlive(fs: ProcFs, listener: EngineListener): boolean {
+  return processStartTime(fs, listener.pid) === listener.startTime;
 }
 
 /** Best-effort "is this process group alive" probe. */
@@ -258,6 +283,12 @@ export const systemdScope: ScopeSurface = {
   },
 };
 
+/** IRI-184: a persisted argument list, tolerant of pre-IRI-184 records (no
+ *  field) and of a hand-edited state file (non-string entries dropped). */
+function recordArgs(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((arg): arg is string => typeof arg === "string") : [];
+}
+
 /** A cache user's serve execution context (IRI-045). */
 export interface ServeWrap {
   user: string;
@@ -271,14 +302,29 @@ export interface ServeWrap {
  * dereference them) and the ambient PATH (an engine needs more than
  * modelctl's 4-dir PATH). Without a wrap the script runs as the agent user
  * and the HOME fallback is injected at the env level instead.
+ *
+ * IRI-184: `args` follow the script as argv entries of their own. No shell
+ * sits between the agent and the script, so an argument is never expanded or
+ * split — `$(id)` reaches the script as those five characters.
  */
-export function serveSpawnArgv(script: string, wrap: ServeWrap | null, ambientPath: string | undefined): string[] {
-  if (wrap === null) return [script];
+export function serveSpawnArgv(
+  script: string,
+  wrap: ServeWrap | null,
+  ambientPath: string | undefined,
+  args: readonly string[] = [],
+): string[] {
+  if (wrap === null) return [script, ...args];
   return runuserWrap(wrap.user, wrap.home, {
     PATH: ambientPath ?? SYSTEMD_DEFAULT_PATH,
     USER: wrap.user,
     LOGNAME: wrap.user,
-  }, [script]);
+  }, [script, ...args]);
+}
+
+/** IRI-184: a script and its arguments as one log token list (JSON-quoted
+ *  when an argument holds whitespace, so the marker stays unambiguous). */
+export function describeCommand(script: string, args: readonly string[] = []): string {
+  return [script, ...args.map((arg) => (/^[\w@%+=:,./-]+$/.test(arg) ? arg : JSON.stringify(arg)))].join(" ");
 }
 
 /** Ephemeral free loopback port for the engine behind the capture proxy. */
@@ -341,6 +387,27 @@ export class SetupDriver {
     }
     const kept: DriverRecord[] = [];
     const scopeCandidates: DriverRecord[] = [];
+    const procFs = this.deps.procFs ?? realProcFs;
+    const reportStopped = (record: DriverRecord): void =>
+      this.deps.events.onEvent(record.setupId, {
+        runId: record.runId,
+        state: "stopped",
+        exitCode: null,
+        pid: record.pid,
+        pgid: record.pgid,
+        error: null,
+      });
+    // IRI-189: a daemonized / Docker / adopted engine lives outside the
+    // recorded group and scope. Its recorded listener still running is what
+    // makes it Irori's: restore the record (provenance, stop script, capture
+    // re-attach) without claiming a live driver — driver truth stays
+    // "stopped" and the hub's probe truth keeps the row running.
+    const restoreIfListenerAlive = (record: DriverRecord): boolean => {
+      if (record.listener == null || !listenerAlive(procFs, record.listener)) return false;
+      this.reattach(record, { announce: false });
+      kept.push(record);
+      return true;
+    };
     for (const record of records) {
       if (record.pgid !== null && groupAlive(record.pgid)) {
         // Re-attached: the engine survived the agent restart. Its stdout/stderr
@@ -349,17 +416,10 @@ export class SetupDriver {
         // tailing it from EOF and seed the seq counter monotonically.
         this.reattach(record);
         kept.push(record);
-      } else {
-        if (record.scopeUnit != null) scopeCandidates.push(record);
-        else
-          this.deps.events.onEvent(record.setupId, {
-            runId: record.runId,
-            state: "stopped",
-            exitCode: null,
-            pid: record.pid,
-            pgid: record.pgid,
-            error: null,
-          });
+      } else if (record.scopeUnit != null) {
+        scopeCandidates.push(record);
+      } else if (!restoreIfListenerAlive(record)) {
+        reportStopped(record);
       }
     }
     for (const record of scopeCandidates) {
@@ -367,15 +427,8 @@ export class SetupDriver {
       if (active) {
         this.reattach(record);
         kept.push(record);
-      } else {
-        this.deps.events.onEvent(record.setupId, {
-          runId: record.runId,
-          state: "stopped",
-          exitCode: null,
-          pid: record.pid,
-          pgid: record.pgid,
-          error: null,
-        });
+      } else if (!restoreIfListenerAlive(record)) {
+        reportStopped(record);
       }
     }
     this.persist(kept);
@@ -384,7 +437,7 @@ export class SetupDriver {
 
   /** Marks a persisted record live again: ring seq, EOF tailer, capture
    *  re-attach, and the running event (the init() live-group branch body). */
-  private reattach(record: DriverRecord): void {
+  private reattach(record: DriverRecord, opts: { announce: boolean } = { announce: true }): void {
     this.records.set(record.setupId, record);
     this.runIds.set(record.setupId, record.runId);
     this.seqs.set(record.setupId, this.seedSeq(record));
@@ -402,6 +455,7 @@ export class SetupDriver {
           ),
         );
     }
+    if (!opts.announce) return;
     this.deps.events.onEvent(record.setupId, {
       runId: record.runId,
       state: "running",
@@ -491,6 +545,8 @@ export class SetupDriver {
     env: Record<string, string>,
     modelPathName: string | null,
     capture: { proxyPort: number; retention: BodyRetention | null } | null = null,
+    args: { start: readonly string[]; stop: readonly string[] } = { start: [], stop: [] },
+    servePort: number | null = null,
   ): Promise<{ ok: boolean; error: string | null }> {
     const existing = this.records.get(setupId);
     if (existing && (this.children.has(setupId) || (existing.pgid !== null && groupAlive(existing.pgid)))) {
@@ -510,7 +566,7 @@ export class SetupDriver {
     this.mkLogDir();
     this.logPaths.set(setupId, join(this.deps.stateDir, LOG_DIR, `${setupId}-${runId}.log`));
     this.runIds.set(setupId, runId);
-    this.pushLog(setupId, `driver: starting ${scriptStart}`);
+    this.pushLog(setupId, `driver: starting ${describeCommand(scriptStart, args.start)}`);
     const startFailed = (error: string): { ok: false; error: string } => {
       this.pushLog(setupId, `driver: start failed: ${error}`);
       return { ok: false, error };
@@ -573,7 +629,7 @@ export class SetupDriver {
     }
 
     const logPath = this.logPaths.get(setupId) ?? join(this.deps.stateDir, LOG_DIR, `${setupId}-${runId}.log`);
-    const serviceArgv = serveSpawnArgv(scriptStart, wrap, process.env.PATH);
+    const serviceArgv = serveSpawnArgv(scriptStart, wrap, process.env.PATH, args.start);
     // ADR-0017: when systemd can host a transient scope, the script (and its
     // engine descendants) leave the agent unit's cgroup — an agent restart or
     // crash loop no longer kills the engine. The wrap costs nothing when
@@ -605,6 +661,8 @@ export class SetupDriver {
       runId,
       scriptStart,
       scriptStop,
+      scriptStartArgs: [...args.start],
+      scriptStopArgs: [...args.stop],
       env: finalEnv,
       pid: child.pid ?? null,
       pgid: child.pid ?? null, // detached → the child leads its own group
@@ -617,6 +675,10 @@ export class SetupDriver {
       runHome: wrap?.home ?? null,
       scopeUnit,
       nextSeq: 0,
+      servePort,
+      listener: null,
+      startedTicks: bootTicksNow(this.deps.procFs ?? realProcFs),
+      scriptExitedTicks: null,
     };
     this.records.set(setupId, record);
     this.children.set(setupId, child);
@@ -677,6 +739,7 @@ export class SetupDriver {
       });
       this.children.delete(setupId);
       if (code === 0) {
+        record.scriptExitedTicks = bootTicksNow(this.deps.procFs ?? realProcFs);
         // Daemonizing pattern (docker start …, setsid …): the engine outlives
         // the script. Retain the record so stop() can reach the engine and
         // the start guard refuses a double start — polls still report driver
@@ -723,7 +786,7 @@ export class SetupDriver {
 
     let stopError: string | null = null;
     if (isExecutable(record.scriptStop)) {
-      this.pushLog(setupId, `driver: running stop script ${record.scriptStop}`);
+      this.pushLog(setupId, `driver: running stop script ${describeCommand(record.scriptStop, recordArgs(record.scriptStopArgs))}`);
       const { promise: scriptDone, resolve: settleScript } = Promise.withResolvers<void>();
       const exit = this.spawnStopScript(setupId, record, settleScript);
 
@@ -915,7 +978,9 @@ export class SetupDriver {
       typeof record.runUser === "string" && typeof record.runHome === "string"
         ? { user: record.runUser, home: record.runHome }
         : null;
-    const argv = serveSpawnArgv(record.scriptStop, wrap, process.env.PATH);
+    // IRI-184: the run's own stop arguments — a setup edited mid-run still
+    // stops with what it was started under.
+    const argv = serveSpawnArgv(record.scriptStop, wrap, process.env.PATH, recordArgs(record.scriptStopArgs));
     const env = { ...process.env, ...record.env };
     // Pre-IRI-045 records carry no HOME; the HOME-less agent unit would break
     // `set -u` stop scripts the same way the start did.
@@ -1072,6 +1137,89 @@ export class SetupDriver {
     }
     void exitCode;
     void error;
+  }
+
+  /**
+   * IRI-191: take over an engine started outside Irori. Nothing is spawned:
+   * the record holds the setup's scripts (Stop runs the stop script) and the
+   * listener now on the serving port, so provenance reads it as this setup's.
+   */
+  adopt(
+    setupId: string,
+    runId: string,
+    scriptStart: string,
+    scriptStop: string,
+    env: Record<string, string>,
+    args: { start: readonly string[]; stop: readonly string[] },
+    servePort: number,
+    listener: EngineListener,
+  ): { ok: boolean; error: string | null } {
+    const existing = this.records.get(setupId);
+    if (existing && (this.children.has(setupId) || (existing.pgid !== null && groupAlive(existing.pgid)))) {
+      return { ok: false, error: "setup is already running" };
+    }
+    if (!isExecutable(scriptStop)) return { ok: false, error: `stop script is not executable: ${scriptStop} (test -x failed)` };
+    let wrap: ServeWrap | null = null;
+    try {
+      wrap = this.resolveServeWrap();
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+    this.mkLogDir();
+    const logPath = join(this.deps.stateDir, LOG_DIR, `${setupId}-${runId}.log`);
+    this.logPaths.set(setupId, logPath);
+    this.runIds.set(setupId, runId);
+    const record: DriverRecord = {
+      setupId,
+      runId,
+      scriptStart,
+      scriptStop,
+      scriptStartArgs: [...args.start],
+      scriptStopArgs: [...args.stop],
+      env: { ...env },
+      // Never a group to signal: the engine is not ours to kill by pgid.
+      pid: null,
+      pgid: null,
+      startedAt: Date.now(),
+      logPath,
+      proxyPort: null,
+      enginePort: null,
+      retention: null,
+      runUser: wrap?.user ?? null,
+      runHome: wrap?.home ?? null,
+      scopeUnit: null,
+      nextSeq: this.seqs.get(setupId) ?? 0,
+      servePort,
+      listener,
+    };
+    this.records.set(setupId, record);
+    if (!this.seqs.has(setupId)) this.seqs.set(setupId, 0);
+    this.persist([...this.records.values()]);
+    this.pushLog(setupId, `driver: adopted the engine on :${servePort} (pid ${listener.pid}), started outside Irori — Stop runs this setup's stop script`);
+    return { ok: true, error: null };
+  }
+
+  /** IRI-189: what provenance needs from every live driver record. */
+  provenanceRecords(): ProvenanceRecord[] {
+    return [...this.records.values()].map((r) => ({
+      setupId: r.setupId,
+      servePort: r.servePort ?? null,
+      proxyPort: r.proxyPort,
+      enginePort: r.enginePort,
+      scopeUnit: r.scopeUnit,
+      startedAt: r.startedAt,
+      startedTicks: r.startedTicks ?? null,
+      scriptExitedTicks: r.scriptExitedTicks ?? null,
+      listener: r.listener ?? null,
+    }));
+  }
+
+  /** IRI-189: remember the process that came up for this start. */
+  recordListener(setupId: string, listener: EngineListener): void {
+    const record = this.records.get(setupId);
+    if (record === undefined) return;
+    record.listener = listener;
+    this.persist([...this.records.values()]);
   }
 
   private persist(records: DriverRecord[]): void {

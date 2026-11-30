@@ -401,11 +401,24 @@ never drawn or measured.
   search, or HF download chained) → per-node existence check → script paths
   **validated on the head** (`test -x` at create time, re-checked at every
   start) → placement plan → launch. Irori never edits the scripts.
+- **Command arguments** (IRI-184): each script may take an ordered list of
+  arguments, so one script can serve both commands (`service.sh start` /
+  `service.sh stop`). The wizard splits the command text on whitespace, with
+  single or double quotes keeping a word together; nothing else is special.
+  The head runs the script directly with those words as separate arguments —
+  no shell, so `$VAR`, `;` and `*` arrive as written. `test -x` checks the
+  script path alone. A stop uses the arguments the run was started with.
+  A name with a space is two words here, so a script path containing a space
+  must be quoted (stored paths are quoted for you when a setup is reopened).
 - **Optional env**: Irori exports `MODEL_NAME`, `PORT`, `EXTRA_ARGS`, and
   `MODEL_PATH` (`modelctl path --local`) for scripts that want them — scripts
   may define their own ports/config and ignore it. A **stop script is
   required** — armed stop is a core promise (fallback: kill the recorded
   process group).
+- **Bearer token** (IRI-185, ADR-0026): a setup may hold the token its
+  engine's API requires. Irori presents it on its own calls only (health
+  probe, benchmarks). It is write-only, encrypted at rest, not passed to the
+  scripts, and it is not client authentication.
 - **Health**: state = the node's LLM probe sees the engine (on its
   script-defined port) answering `/v1/models` with the model id;
   startup timeout surfaces "starting → healthy / failed" with the engine-log

@@ -27,6 +27,7 @@ import { randomUUID } from "node:crypto";
 import type { NodeStore } from "@irori/db";
 import type { LlmStore } from "./llm-store.js";
 import { nodeLlmAssignments } from "./llm-store.js";
+import { isLoopbackHost } from "@irori/core";
 import type { LlmRingEntry, Rings } from "./rings.js";
 import type { SseHub } from "./sse.js";
 import { log } from "./logger.js";
@@ -112,6 +113,9 @@ export interface AgentHubDeps {
    * the agent keeps its current token). Optional: hub tests may omit it.
    */
   getHfToken?: () => Promise<string | null | undefined>;
+  /** IRI-185 (ADR-0026): bearer token per probed port of a node, from the
+   *  setup that owns the port. Optional: hub tests may omit it. */
+  getEngineApiKeys?: (nodeId: string) => Promise<Map<number, string>>;
   /** IR-105: hub-pinned modelctl version; null = unset (agents keep env), absent = getter unavailable. */
   getModelctlPin?: () => Promise<string | null>;
   /**
@@ -156,6 +160,10 @@ export interface AgentHub {
    *  recent hello (its setups survive agent restarts). False for old agents
    *  and before the first hello after a hub restart. */
   isScopeCapable(nodeId: string): boolean;
+  /** IRI-184: the node's live agent passes script arguments to setup scripts. */
+  supportsScriptArgs(nodeId: string): boolean;
+  /** IRI-189/191: the node's live agent reports engine provenance and adopts. */
+  supportsProvenance(nodeId: string): boolean;
   /** Sends a raw frame to a connected node's agent; false when offline. */
   sendToNode(nodeId: string, msg: unknown): boolean;
   /** Resends the node's config-update (probe ports, cadence, nasRoot, HF token) live. */
@@ -196,10 +204,35 @@ export function createAgentHub(deps: AgentHubDeps): AgentHub {
   // by design — a hub restart re-learns it from the reconnect hellos within
   // seconds, and an offline agent cannot be updated anyway.
   const scopeCapableNodes = new Set<string>();
+  const scriptArgsNodes = new Set<string>();
+  const provenanceNodes = new Set<string>();
   const nodeSockets = new Map<string, WebSocket>();
   const lastMarkedAt = new Map<string, number>();
   const pending: Array<{ nodeId: string; kind: "snapshot" | "llm" | "job-done" | "bench-done"; payload: unknown }> = [];
   const throttleMs = deps.markSeenThrottleMs ?? DEFAULT_MARK_SEEN_THROTTLE_MS;
+
+  /**
+   * IRI-185 (ADR-0026): the node's probe ports, each with the bearer token of
+   * the setup that owns it. A failed token read sends the ports without
+   * tokens rather than no config at all.
+   */
+  const llmAssignmentsWithKeys = async (
+    id: string,
+    row: Parameters<typeof nodeLlmAssignments>[0],
+  ): Promise<Array<{ port: number; host: string; apiKey?: string }>> => {
+    const assignments = nodeLlmAssignments(row);
+    if (deps.getEngineApiKeys === undefined || assignments.length === 0) return assignments;
+    const keys = await deps.getEngineApiKeys(id).catch((err: unknown) => {
+      log.warn(`config-update for ${id}: bearer tokens unavailable (${err instanceof Error ? err.message : String(err)}) — probes go without`);
+      return new Map<number, string>();
+    });
+    return assignments.map((a) => {
+      // A token is for the node's own engine: an assignment that names any
+      // other host never carries one.
+      const apiKey = isLoopbackHost(a.host) ? keys.get(a.port) : undefined;
+      return apiKey === undefined ? a : { ...a, apiKey };
+    });
+  };
 
   /** Builds and sends the node's config-update (probe ports, cadence, nasRoot, HF token). */
   const sendConfigUpdate = async (id: string, sendMsg: (msg: unknown) => void): Promise<void> => {
@@ -207,7 +240,7 @@ export function createAgentHub(deps: AgentHubDeps): AgentHub {
     const msg: Record<string, unknown> = {
       type: "config-update",
       cadenceMs: deps.getCadenceMs(),
-      llmPorts: nodeLlmAssignments(row),
+      llmPorts: await llmAssignmentsWithKeys(id, row),
       llmCadenceMs: row?.role === "worker" ? LLM_DETECT_CADENCE_MS : LLM_PROBE_CADENCE_MS,
       llmDetectOnly: row?.role === "worker",
       nasRoot: row?.nasRoot ?? null,
@@ -344,6 +377,10 @@ export function createAgentHub(deps: AgentHubDeps): AgentHub {
         // or replaced agent re-decides it on the next hello.
         if (msg.scopeIsolation === true) scopeCapableNodes.add(id);
         else scopeCapableNodes.delete(id);
+        if (msg.scriptArgs === true) scriptArgsNodes.add(id);
+        else scriptArgsNodes.delete(id);
+        if (msg.provenance === true) provenanceNodes.add(id);
+        else provenanceNodes.delete(id);
         // IRI-012: settle any in-flight agent-update from the fresh version.
         // markSeen is throttled, so this hook is the only unthrottled spot.
         if (deps.jobEvents?.onHello) void deps.jobEvents.onHello(id, msg.agentVersion).catch(() => {});
@@ -398,6 +435,13 @@ export function createAgentHub(deps: AgentHubDeps): AgentHub {
         } catch {
           enqueuePending(currentId, "llm", payload);
         }
+        return;
+      }
+
+      if (msg.type === "llm-live") {
+        // IR-326: ephemeral — SSE only, never a ring, the journal or storage
+        // (FEED_EXCLUDED); the capture proxy's own ring is the history.
+        deps.sse.send({ type: "llm-live", serverTimeMs: Date.now(), nodeId: currentId, ports: msg.ports });
         return;
       }
 
@@ -589,6 +633,8 @@ export function createAgentHub(deps: AgentHubDeps): AgentHub {
     },
     online: () => onlineNodes,
     isScopeCapable: (nodeId) => scopeCapableNodes.has(nodeId),
+    supportsScriptArgs: (nodeId) => scriptArgsNodes.has(nodeId),
+    supportsProvenance: (nodeId) => provenanceNodes.has(nodeId),
     sendToNode(nodeId, msg) {
       const ws = nodeSockets.get(nodeId);
       if (ws === undefined || ws.readyState !== WebSocket.OPEN) return false;

@@ -34,6 +34,7 @@ import {
   usageClientsResponseSchema,
   usageErrorsResponseSchema,
   usageModelsResponseSchema,
+  usageLiveResponseSchema,
   usageOverviewResponseSchema,
   usageRequestRowSchema,
   usageRequestsResponseSchema,
@@ -59,6 +60,7 @@ import {
   type UsageClientsResponse,
   type UsageErrorsResponse,
   type UsageModelsResponse,
+  type UsageLiveResponse,
   type UsageOverviewResponse,
   type UsageRequestRow,
   type UsageRequestsResponse,
@@ -752,7 +754,21 @@ function parseLlmPort(raw: unknown): LlmPortSnapshot {
     engineMeta,
     tokens: shapeTokens(o.tokens),
     probedAtMs: typeof o.probedAtMs === "number" ? o.probedAtMs : 0,
+    // IRI-189: provenance — tolerated absent (older agents/hubs) or malformed.
+    listener: shapeListener(o.listener),
+    origin: o.origin === "irori" || o.origin === "external" ? o.origin : "unknown",
+    originSetupId: o.origin === "irori" ? nullableString(o, "originSetupId") : null,
   };
+}
+
+/** IRI-189: the port's listener identity; anything malformed reads null. */
+function shapeListener(raw: unknown): LlmPortSnapshot["listener"] {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+  const o = raw as Record<string, unknown>;
+  const int = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v >= 0;
+  if (!int(o.pid) || o.pid === 0 || !int(o.startTime) || !int(o.inode)) return null;
+  const str = (v: unknown): string | null => (typeof v === "string" && v.length > 0 ? v : null);
+  return { pid: o.pid, startTime: o.startTime, inode: o.inode, scope: str(o.scope), container: str(o.container), predatesAgent: o.predatesAgent === true };
 }
 
 /** Cumulative token counters (M7): tolerate absent/garbage payloads. */
@@ -1102,6 +1118,26 @@ export async function fetchUsageOverview(
   const body: unknown = await res.json();
   const parsed = usageOverviewResponseSchema.safeParse(body);
   if (!parsed.success) throw new Error("GET /api/v1/usage/overview: unexpected shape");
+  return parsed.data;
+}
+
+/** IR-323/324: short-window live KPIs for the Overview hero. */
+export async function fetchUsageLive(
+  opts: { windowSec?: number; nodeId?: string; model?: string; signal?: AbortSignal } = {},
+): Promise<UsageLiveResponse> {
+  const query = new URLSearchParams();
+  if (opts.windowSec !== undefined) query.set("windowSec", String(opts.windowSec));
+  if (opts.nodeId !== undefined) query.set("nodeId", opts.nodeId);
+  if (opts.model !== undefined) query.set("model", opts.model);
+  const suffix = query.size > 0 ? `?${query.toString()}` : "";
+  const res = await fetch(`/api/v1/usage/live${suffix}`, {
+    headers: { accept: "application/json" },
+    signal: opts.signal,
+  });
+  if (!res.ok) throw new Error(`GET /api/v1/usage/live failed: HTTP ${res.status}`);
+  const body: unknown = await res.json();
+  const parsed = usageLiveResponseSchema.safeParse(body);
+  if (!parsed.success) throw new Error("GET /api/v1/usage/live: unexpected shape");
   return parsed.data;
 }
 

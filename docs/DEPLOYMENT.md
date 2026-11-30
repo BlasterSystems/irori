@@ -24,9 +24,14 @@ Topology (corrected): the **deploy VM is LXC 106 `docker` = 10.0.10.9**
 new name (old paths redirect).
 
 Pipeline: `.github/workflows/cd-dev.yml` — trigger by pushing a `dev-*` tag
-(convention `dev-<version>-<n>`, e.g. `dev-0.3.0-14` — next after
-`dev-0.3.0-dev.13`; only the `dev-*` prefix is load-bearing, nothing parses
-the rest, and historical tags keep their names) (or run manually with a ref).
+(convention `dev-<version>-<n>`, e.g. `dev-0.8.0-1`: `<version>` is the root
+`package.json` version at the deployed commit, `<n>` counts redeploys of that
+same version; only the `dev-*` prefix is load-bearing for the pipeline, and
+historical tags keep their names) (or run manually with a ref). Since
+2026-11-29 every shipped change bumps the SemVer version in its PR, so a new
+build never reuses a deployed version: see the versioning rule in
+`docs/RELEASING.md`. The `deploy-dev` skill refuses a deploy whose shipped code
+changed without a version bump.
 It runs the full verify gate (typecheck, tests
 against a throwaway Postgres cluster on the runner VM, validate, docs-check)
 on the self-hosted runner (LXC 110), then

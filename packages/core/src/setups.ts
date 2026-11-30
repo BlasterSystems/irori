@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { engineApiKeySchema } from "./llm.js";
 
 /**
  * Serving setups (M5, SPEC §7): one script pair on the head owns ports and
@@ -38,6 +39,26 @@ export type SetupNode = z.infer<typeof setupNodeSchema>;
 
 export const MAX_SETUP_NODES = 8;
 
+export const MAX_SCRIPT_ARGS = 16;
+export const MAX_SCRIPT_ARG_LENGTH = 256;
+
+/**
+ * IRI-184: ordered arguments for a start/stop script (`service.sh start`).
+ * They reach the script as argv entries, never through a shell, so nothing in
+ * them is expanded. Control characters are refused (C0, C1 and the Unicode
+ * line separators): a NUL cannot ride an argv at all, and anything a viewer
+ * breaks lines on would split the driver's one-line log markers.
+ */
+export const scriptArgsSchema = z
+  .array(
+    z
+      .string()
+      .min(1)
+      .max(MAX_SCRIPT_ARG_LENGTH)
+      .refine((arg) => !/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(arg), "arguments cannot contain control characters"),
+  )
+  .max(MAX_SCRIPT_ARGS);
+
 /** Setup record as served by the API. */
 export const setupInfoSchema = z.object({
   id: z.string().uuid(),
@@ -52,7 +73,13 @@ export const setupInfoSchema = z.object({
   nodes: z.array(setupNodeSchema).max(MAX_SETUP_NODES - 1).default([]),
   scriptStart: z.string().min(1),
   scriptStop: z.string().min(1),
+  /** IRI-184: argv entries passed after each script path. */
+  scriptStartArgs: scriptArgsSchema.default([]),
+  scriptStopArgs: scriptArgsSchema.default([]),
   env: envExportsSchema.default({ modelName: false, port: false, extraArgs: "", modelPath: false }),
+  /** IRI-185: whether a bearer token is stored for this setup. The token
+   *  itself is write-only and never part of any read. */
+  apiKeySet: z.boolean().default(false),
   /** M8: engine traffic is served through the agent's capture proxy. */
   captureProxy: z.boolean().default(false),
   /** IR-52: store (deduped) request/response bodies for captured requests. */
@@ -80,7 +107,12 @@ export const setupCreateSchema = z.object({
   nodes: z.array(setupNodeSchema).max(MAX_SETUP_NODES - 1).default([]),
   scriptStart: z.string().min(1).max(1024),
   scriptStop: z.string().min(1).max(1024),
+  scriptStartArgs: scriptArgsSchema.default([]),
+  scriptStopArgs: scriptArgsSchema.default([]),
   env: envExportsSchema.default({ modelName: false, port: false, extraArgs: "", modelPath: false }),
+  /** IRI-185: bearer token Irori presents to this setup's engine (probe,
+   *  benchmarks). Write-only; null or absent = none. */
+  apiKey: engineApiKeySchema.nullable().optional(),
   /** M8: route the declared port through the agent capture proxy (ADR-0008). */
   captureProxy: z.boolean().default(false),
   /** IR-52: store deduped request/response bodies (requires captureProxy). */
@@ -94,6 +126,10 @@ export const setupPatchSchema = z.object({
   nodes: z.array(setupNodeSchema).max(MAX_SETUP_NODES - 1).optional(),
   scriptStart: z.string().min(1).max(1024).optional(),
   scriptStop: z.string().min(1).max(1024).optional(),
+  scriptStartArgs: scriptArgsSchema.optional(),
+  scriptStopArgs: scriptArgsSchema.optional(),
+  /** IRI-185: a string replaces the token, null clears it, absent keeps it. */
+  apiKey: engineApiKeySchema.nullable().optional(),
   env: envExportsSchema.optional(),
   captureProxy: z.boolean().optional(),
   bodyRetention: z.boolean().optional(),
@@ -188,12 +224,96 @@ export function parseTransferProgress(line: string): TransferProgress | null {
   return sawNumber ? progress : null;
 }
 
-/** True when the probe-reported model id refers to the setup's model. */
+/**
+ * True when the probe-reported model id refers to the setup's model: one id
+ * contains the other, or (IRI-187) both name the same model once an `org/` or
+ * path prefix is dropped (`/models/qwen3-8b` vs `Qwen/Qwen3-8B`). This is the
+ * one "declares" predicate for health, adoption and port ownership.
+ */
 export function modelIdMatches(probeModel: string | null | undefined, setupModel: string): boolean {
   if (!probeModel) return false;
   const a = probeModel.trim().toLowerCase();
   const b = setupModel.trim().toLowerCase();
-  return a.length > 0 && b.length > 0 && (a.includes(b) || b.includes(a));
+  if (a.length === 0 || b.length === 0) return false;
+  return a.includes(b) || b.includes(a) || modelIdExact(probeModel, setupModel);
+}
+
+/** The last path segment of a model id, lower-cased (`org/Name` → `name`). */
+function modelTail(id: string): string {
+  const t = id.trim().toLowerCase();
+  const tail = t.split("/").pop() ?? t;
+  return tail.length > 0 ? tail : t;
+}
+
+/** True when the probe-reported model id names exactly the setup's model
+ *  (case-insensitive; an `org/` prefix on either side is ignored). */
+export function modelIdExact(probeModel: string | null | undefined, setupModel: string): boolean {
+  if (!probeModel || probeModel.trim().length === 0 || setupModel.trim().length === 0) return false;
+  return modelTail(probeModel) === modelTail(setupModel);
+}
+
+/** What the port-owner rule reads from a setup row. */
+export interface PortOwnerView {
+  /** The setup's declared model; absent when the caller does not know it. */
+  model?: string | null;
+  /** Epoch ms of the row's last start; null when it never started. */
+  lastStartedAtMs: number | null;
+  /** True while the row is starting, running or stopping (its own driver may
+   *  hold the engine). Absent = not known, treated as not live. */
+  live?: boolean;
+}
+
+/**
+ * IRI-187: which of the setups declaring one head port owns the engine that
+ * answers it. The probe names the engine's model, so ownership follows it:
+ *
+ *  - a known probe model goes to the setup that declares it. A live setup
+ *    that declares it wins over one that is not live (an engine Irori
+ *    launched is never handed to a parked sibling); then an exact match
+ *    before a substring one; then the most recent start, live first on a tie.
+ *    A never-started row is still eligible (a hand-started engine is adopted by
+ *    the setup that describes it). A known model that no setup declares is
+ *    owned by none: it is an unmanaged engine, never "a wrong engine" of
+ *    whichever setup ran last.
+ *  - with no readable model (an auth-protected engine without its token, a
+ *    backend that does not name its model) or no candidate model to compare,
+ *    the IR-155 rule stands: the most recent start owns it, a row that never
+ *    started owns nothing.
+ */
+export function pickPortEngineOwner<T>(
+  probeModel: string | null | undefined,
+  candidates: readonly T[],
+  view: (candidate: T) => PortOwnerView,
+): T | null {
+  const newest = (rows: readonly T[]): T | null => {
+    let best: T | null = null;
+    let bestMs = Number.NEGATIVE_INFINITY;
+    let bestLive = false;
+    for (const row of rows) {
+      const v = view(row);
+      const ms = v.lastStartedAtMs ?? Number.NEGATIVE_INFINITY;
+      const live = v.live === true;
+      if (best === null || ms > bestMs || (ms === bestMs && live && !bestLive)) {
+        best = row;
+        bestMs = ms;
+        bestLive = live;
+      }
+    }
+    return best;
+  };
+  const known = typeof probeModel === "string" && probeModel.trim().length > 0;
+  const comparable = candidates.filter((c) => {
+    const m = view(c).model;
+    return typeof m === "string" && m.trim().length > 0;
+  });
+  if (known && comparable.length > 0) {
+    const matching = comparable.filter((c) => modelIdMatches(probeModel, view(c).model!));
+    const liveMatching = matching.filter((c) => view(c).live === true);
+    const pool = liveMatching.length > 0 ? liveMatching : matching;
+    const exact = pool.filter((c) => modelIdExact(probeModel, view(c).model!));
+    return newest(exact.length > 0 ? exact : pool);
+  }
+  return newest(candidates.filter((c) => view(c).lastStartedAtMs !== null));
 }
 
 /**

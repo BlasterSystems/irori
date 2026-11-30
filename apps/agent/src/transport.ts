@@ -1,6 +1,6 @@
 import { WebSocket } from "ws";
 import { serverMsgSchema } from "@irori/core";
-import type { AgentMsg, AgentServerMsg, BenchType, NetRatesMsg, BodyRetention, HardwareSnapshot, LlmEvent, LlmPortSnapshot, LogEvent, ServerMsg, UsageRequest } from "@irori/core";
+import type { AgentMsg, AgentServerMsg, BenchType, NetRatesMsg, BodyRetention, HardwareSnapshot, LlmEvent, LlmLivePort, LlmPortSnapshot, LogEvent, ServerMsg, SetupAdoptMsg, UsageRequest } from "@irori/core";
 
 /** Bound on snapshots queued while the connection is down (drop-oldest). */
 export const MAX_BUFFERED_SNAPSHOTS = 500;
@@ -17,6 +17,9 @@ const RECONNECT_MAX_MS = 30_000;
 export interface LlmPortConfig {
   port: number;
   host: string;
+  /** IRI-185: bearer token for this port; absent = none. Held in memory
+   *  only, and never part of a log line or a change-detection key. */
+  apiKey?: string;
 }
 
 /** Effective LLM probe runtime config (ports + cadence + detection-only flag). */
@@ -46,6 +49,9 @@ export interface AgentTransportOptions {
   collect: () => Promise<HardwareSnapshot>;
   /** LLM probe source: one snapshot per assigned port, in a stable order. */
   collectLlm?: (detectOnly: boolean) => Promise<LlmPortSnapshot[]>;
+  /** IR-326: capture-proxy live block per probed loopback port. Sync — the
+   *  state is in memory; empty when no capture proxy serves a probed port. */
+  collectLlmLive?: () => LlmLivePort[];
   /**
    * Called when a config-update carries LLM probe config. Return the effective
    * config to apply (e.g. after merging env overrides); void applies the
@@ -77,8 +83,12 @@ export interface AgentTransportOptions {
     env: Record<string, string>,
     modelPathName: string | null,
     capture: { proxyPort: number; retention: BodyRetention | null } | null,
+    args: { start: string[]; stop: string[] },
+    servePort: number | null,
   ) => Promise<{ ok: boolean; error: string | null }>;
   onSetupStop?: (setupId: string, gracefulMs: number) => Promise<{ ok: boolean; error: string | null }>;
+  /** IRI-191: take over an engine started outside Irori (resolves to an ack). */
+  onSetupAdopt?: (msg: SetupAdoptMsg) => Promise<{ ok: boolean; error: string | null }>;
   onSetupStatus?: (setupId: string) => void;
   onSetupLogAttach?: (setupId: string, lastSeq: number) => void;
   onSetupValidate?: (validateId: string, scripts: string[]) => void;
@@ -117,6 +127,7 @@ export class AgentTransport {
   private readonly schemaVersion: number;
   private readonly collect: () => Promise<HardwareSnapshot>;
   private readonly collectLlm?: (detectOnly: boolean) => Promise<LlmPortSnapshot[]>;
+  private readonly collectLlmLive?: () => LlmLivePort[];
   private readonly onLlmConfig?: (config: LlmRuntimeConfig) => LlmRuntimeConfig | void;
   private readonly onNetConfig?: (intervalS: number | undefined, peers: Array<{ iface: string; ip: string }> | undefined) => void;
   private readonly onNetLive?: (intervalMs: number, durationMs: number) => void;
@@ -134,8 +145,11 @@ export class AgentTransport {
     env: Record<string, string>,
     modelPathName: string | null,
     capture: { proxyPort: number; retention: BodyRetention | null } | null,
+    args: { start: string[]; stop: string[] },
+    servePort: number | null,
   ) => Promise<{ ok: boolean; error: string | null }>;
   private readonly onSetupStop?: (setupId: string, gracefulMs: number) => Promise<{ ok: boolean; error: string | null }>;
+  private readonly onSetupAdopt?: (msg: SetupAdoptMsg) => Promise<{ ok: boolean; error: string | null }>;
   private readonly onSetupStatus?: (setupId: string) => void;
   private readonly onSetupLogAttach?: (setupId: string, lastSeq: number) => void;
   private readonly onSetupValidate?: (validateId: string, scripts: string[]) => void;
@@ -199,12 +213,14 @@ export class AgentTransport {
     this.onNetLive = options.onNetLive;
     this.onDisconnect = options.onDisconnect;
     this.collectLlm = options.collectLlm;
+    this.collectLlmLive = options.collectLlmLive;
     this.onJobRequest = options.onJobRequest;
     this.onJobCancel = options.onJobCancel;
     this.onCatalogRequest = options.onCatalogRequest;
     this.onBenchRun = options.onBenchRun;
     this.onBenchCancel = options.onBenchCancel;
     this.onSetupStart = options.onSetupStart;
+    this.onSetupAdopt = options.onSetupAdopt;
     this.onSetupStop = options.onSetupStop;
     this.onSetupStatus = options.onSetupStatus;
     this.onSetupLogAttach = options.onSetupLogAttach;
@@ -431,6 +447,10 @@ export class AgentTransport {
         // ADR-0017: host truth — evaluated lazily at hello time (the driver
         // is constructed after the transport; see the main.ts TDZ note).
         ...(this.getScopeIsolation?.() ? { scopeIsolation: true } : {}),
+        // IRI-184: this build passes script arguments to setup scripts.
+        scriptArgs: true,
+        // IRI-189/191: snapshots carry provenance; setup-adopt is handled.
+        provenance: true,
         // IR-260: the running bundle's hash — absent on dev runs from
         // sources and on unreadable files; the hub then renders "unknown".
         ...(this.bundleSha256 !== null ? { bundleSha256: this.bundleSha256 } : {}),
@@ -504,12 +524,12 @@ export class AgentTransport {
         this.onBenchCancel?.(parsed.data.runId);
         break;
       case "setup-start": {
-        const { setupId, runId, scriptStart, scriptStop, env, modelPathName, capture } = parsed.data;
+        const { setupId, runId, scriptStart, scriptStop, scriptStartArgs, scriptStopArgs, env, modelPathName, capture, servePort } = parsed.data;
         if (this.onSetupStart === undefined) {
           this.sendAgentMsg({ type: "setup-ack", setupId, ok: false, error: "agent does not support setups" });
           break;
         }
-        void this.onSetupStart(setupId, runId, scriptStart, scriptStop, env, modelPathName, capture)
+        void this.onSetupStart(setupId, runId, scriptStart, scriptStop, env, modelPathName, capture, { start: scriptStartArgs, stop: scriptStopArgs }, servePort ?? null)
           .then((result) => this.sendAgentMsg({ type: "setup-ack", setupId, ok: result.ok, error: result.error }))
           .catch((err: unknown) =>
             this.sendAgentMsg({
@@ -518,6 +538,19 @@ export class AgentTransport {
               ok: false,
               error: err instanceof Error ? err.message : String(err),
             }),
+          );
+        break;
+      }
+      case "setup-adopt": {
+        const msg = parsed.data;
+        if (this.onSetupAdopt === undefined) {
+          this.sendAgentMsg({ type: "setup-ack", setupId: msg.setupId, ok: false, error: "agent does not support adopting engines" });
+          break;
+        }
+        void this.onSetupAdopt(msg)
+          .then((result) => this.sendAgentMsg({ type: "setup-ack", setupId: msg.setupId, ok: result.ok, error: result.error }))
+          .catch((err: unknown) =>
+            this.sendAgentMsg({ type: "setup-ack", setupId: msg.setupId, ok: false, error: err instanceof Error ? err.message : String(err) }),
           );
         break;
       }
@@ -608,7 +641,7 @@ export class AgentTransport {
     if (this.ready) this.startSnapshotTimer();
 
     const serverConfig: LlmRuntimeConfig = {
-      llmPorts: msg.llmPorts.map((p) => ({ port: p.port, host: p.host })),
+      llmPorts: msg.llmPorts.map((p) => ({ port: p.port, host: p.host, ...(p.apiKey === undefined ? {} : { apiKey: p.apiKey }) })),
       llmCadenceMs: msg.llmCadenceMs,
       llmDetectOnly: msg.llmDetectOnly,
     };
@@ -670,6 +703,13 @@ export class AgentTransport {
     try {
       const ports = await this.collectLlm(this.llm.llmDetectOnly);
       this.sendLlm(ports);
+      // IR-326: live figures ride the same cadence (workers have no proxies
+      // and never send the frame; empty means no capture proxy serves a
+      // probed port).
+      if (!this.llm.llmDetectOnly && this.collectLlmLive !== undefined) {
+        const livePorts = this.collectLlmLive();
+        if (livePorts.length > 0) this.sendLlmLive(livePorts);
+      }
     } catch (err) {
       this.log(`llm probe failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -686,6 +726,21 @@ export class AgentTransport {
     try {
       this.sendRaw({
         type: "llm",
+        schemaVersion: this.schemaVersion,
+        agentVersion: this.agentVersion,
+        ports,
+      });
+    } catch {
+      // Socket went away mid-send; the close handler schedules a reconnect.
+    }
+  }
+
+  /** IR-326: the capture-proxy live block — point-in-time, never buffered. */
+  sendLlmLive(ports: LlmLivePort[]): void {
+    if (!this.ready) return;
+    try {
+      this.sendRaw({
+        type: "llm-live",
         schemaVersion: this.schemaVersion,
         agentVersion: this.agentVersion,
         ports,

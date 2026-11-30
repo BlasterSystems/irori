@@ -1,6 +1,10 @@
 import {
   MAX_SETUP_NODES,
+  MAX_SCRIPT_ARGS,
+  MAX_SCRIPT_ARG_LENGTH,
+  MAX_ENGINE_API_KEY_LENGTH,
   modelIdMatches,
+  pickPortEngineOwner,
   setupInfoSchema,
   setupTransferSchema,
   type SetupInfo,
@@ -94,6 +98,14 @@ export async function startSetup(id: string, signal?: AbortSignal): Promise<Setu
   const res = await fetch(`/api/v1/setups/${encodeURIComponent(id)}/start`, { method: "POST", signal });
   const body: unknown = await res.json();
   if (!res.ok && res.status !== 202) throw new Error(errorMessage(body) ?? `start failed: HTTP ${res.status}`);
+  return parseSetup((body as { setup: unknown }).setup);
+}
+
+/** IRI-191: take over the engine started outside Irori on the setup's port. */
+export async function adoptSetup(id: string, signal?: AbortSignal): Promise<SetupInfo> {
+  const res = await fetch(`/api/v1/setups/${encodeURIComponent(id)}/adopt`, { method: "POST", signal });
+  const body: unknown = await res.json();
+  if (!res.ok) throw new Error(errorMessage(body) ?? `adopt failed: HTTP ${res.status}`);
   return parseSetup((body as { setup: unknown }).setup);
 }
 
@@ -344,7 +356,19 @@ export interface RunningEngineRow {
   decodeTps: number | null;
   managedSetupId: string | null;
   managedName: string | null;
+  /** IRI-189: who started it, as the node's agent reports (`unknown` from
+   *  older agents). */
+  origin: EngineOriginView;
+  /** IRI-191: for an engine started outside Irori, the stopped setup on that
+   *  head port that declares its model — the one Adopt would take it over. */
+  adoptSetupId: string | null;
+  adoptName: string | null;
 }
+
+export type EngineOriginView = "irori" | "external" | "unknown";
+
+/** Probe fields provenance reads (absent on older payloads). */
+type ProbePortProvenance = { origin?: EngineOriginView; originSetupId?: string | null };
 
 /**
  * IR-152: the "Running now" section — every probe-detected engine on every
@@ -353,12 +377,12 @@ export interface RunningEngineRow {
  * hero for exactly the engines this lists.
  */
 export function runningEnginesFromProbes(
-  probes: Array<{ nodeId: string; ports: Array<{ port: number; detected: boolean; backend: string; model: string | null; decodeTps: number | null }> }>,
+  probes: Array<{ nodeId: string; ports: Array<{ port: number; detected: boolean; backend: string; model: string | null; decodeTps: number | null } & ProbePortProvenance> }>,
   nodes: Array<{ id: string; name: string }>,
   // IR-155: status/lastStartedAt are optional so callers that only know the
   // identity fields keep compiling; without them attribution falls back to the
   // first match, as before.
-  setups: Array<{ id: string; name: string; headNodeId: string; port: number; status?: string; lastStartedAt?: string | null }>,
+  setups: Array<{ id: string; name: string; headNodeId: string; port: number; status?: string; lastStartedAt?: string | null; model?: string }>,
 ): RunningEngineRow[] {
   const rows: RunningEngineRow[] = [];
   const seen = new Set<string>();
@@ -374,7 +398,14 @@ export function runningEnginesFromProbes(
       // the same rule the hub applies (a row that never started owns nothing;
       // among live rows, the most recent start) instead of the first row listed.
       const candidates = setups.filter((s) => s.headNodeId === probe.nodeId && s.port === p.port);
-      const managed = pickPortOwner(candidates);
+      // IRI-187: and the engine's model names its setup first — a hand-started
+      // engine is never labelled with whichever setup ran on the port last.
+      const managed = pickPortOwner(candidates, p.model, p);
+      const origin = p.origin ?? "unknown";
+      const adopt =
+        origin === "external"
+          ? candidates.find((c) => c.model !== undefined && (c.status === "stopped" || c.status === "failed") && modelIdMatches(p.model, c.model)) ?? null
+          : null;
       rows.push({
         key,
         nodeId: probe.nodeId,
@@ -385,6 +416,9 @@ export function runningEnginesFromProbes(
         decodeTps: p.decodeTps,
         managedSetupId: managed?.id ?? null,
         managedName: managed?.name ?? null,
+        origin,
+        adoptSetupId: adopt?.id ?? null,
+        adoptName: adopt?.name ?? null,
       });
     }
   }
@@ -556,41 +590,142 @@ export function setupSubline(setup: SetupInfo): string {
   return "";
 }
 
+/**
+ * IRI-191: a stopped setup whose port answers an engine started outside
+ * Irori that serves the setup's own model — the card says so and offers
+ * Adopt. null otherwise.
+ */
+export function externalEngineFor(
+  setup: Pick<SetupInfo, "headNodeId" | "port" | "model" | "status">,
+  headLlm: Map<string, { ports: Array<{ port: number; detected: boolean; model: string | null } & ProbePortProvenance> } | null>,
+): { model: string } | null {
+  if (setup.status !== "stopped" && setup.status !== "failed") return null;
+  const port = headLlm.get(setup.headNodeId)?.ports.find((p) => p.port === setup.port);
+  if (port === undefined || !port.detected || port.origin !== "external" || !modelIdMatches(port.model, setup.model)) return null;
+  return { model: port.model ?? setup.model };
+}
+
 /** A candidate row declaring an engine on a head port (subset of SetupInfo). */
-type PortCandidate = { id: string; name: string; headNodeId: string; port: number; status?: string; lastStartedAt?: string | null };
+type PortCandidate = { id: string; name: string; headNodeId: string; port: number; status?: string; lastStartedAt?: string | null; model?: string };
 
 /**
- * IR-155: which row a probe-detected engine on a head port belongs to. A live
- * row that has started wins (most recent start), then any row that has ever
- * started; a row that never started never wins. With no evidence at all — legacy
- * callers that pass identity fields only — the first candidate is named, as
- * before.
+ * IRI-187: which row a probe-detected engine on a head port belongs to — the
+ * hub's rule (`pickPortEngineOwner`): the row declaring the engine's model,
+ * else (model unreadable) the most recent start. A known model that no row
+ * declares belongs to none: the engine is listed as unmanaged. Legacy callers
+ * that pass identity fields only (no start evidence) name the first candidate,
+ * as before.
  */
-function pickPortOwner(candidates: readonly PortCandidate[]): PortCandidate | null {
+function pickPortOwner(
+  candidates: readonly PortCandidate[],
+  probeModel: string | null,
+  provenance: ProbePortProvenance = {},
+): PortCandidate | null {
   if (candidates.length === 0) return null;
-  if (candidates.length === 1) return candidates[0]!;
-  const newest = (rows: PortCandidate[]): PortCandidate =>
-    rows.reduce((best, r) => (Date.parse(r.lastStartedAt!) > Date.parse(best.lastStartedAt!) ? r : best), rows[0]!);
-  const started = candidates.filter((c) => c.lastStartedAt != null);
-  if (started.length === 0) return candidates[0]!;
-  const live = started.filter((c) => c.status === undefined || isLiveSetup(c));
-  return newest(live.length > 0 ? live : started);
+  // IRI-191: the agent's word on who launched it comes first.
+  // An engine Irori launched for a setup no longer on this port is still not
+  // anyone else's to claim by model id (matches the hub).
+  if (provenance.origin === "irori") return candidates.find((c) => c.id === provenance.originSetupId) ?? null;
+  if (provenance.origin === "external") return null;
+  const evidence = candidates.some((c) => c.lastStartedAt !== undefined || c.model !== undefined);
+  if (!evidence) return candidates[0]!;
+  return pickPortEngineOwner(probeModel, candidates, (c) => ({
+    model: c.model,
+    lastStartedAtMs: c.lastStartedAt == null ? null : Date.parse(c.lastStartedAt),
+    live: c.status !== undefined && isLiveSetup(c),
+  }));
 }
 
 /**
  * IRI-051: composes a script path from an optional recipe folder and a script
- * name. A path-shaped name (starts with `/` or `~`, or contains `/`) is used
- * VERBATIM with the folder ignored — pasting a full path into the name field
- * is always safe; an empty folder yields the name as-is; a trailing slash on
- * the folder never produces double slashes.
+ * name. An absolute or `~` name is used VERBATIM with the folder ignored —
+ * pasting a full path into the name field is always safe; an empty folder
+ * yields the name as-is; a trailing slash on the folder never produces double
+ * slashes.
+ *
+ * IRI-184: a relative name with a sub-path (`engine/server/service.sh`) joins
+ * the folder too. It used to be passed through verbatim, which could only
+ * ever fail the absolute-path rule.
  */
 export function composeScriptPath(folder: string, name: string): string {
   const n = name.trim();
   const f = folder.trim().replace(/\/+$/, "");
   if (n === "") return "";
-  if (n.startsWith("/") || n.startsWith("~") || n.includes("/")) return n;
+  if (n.startsWith("/") || n.startsWith("~")) return n;
   if (f === "") return n;
-  return `${f}/${n}`;
+  return `${f}/${n.replace(/^(\.\/)+/, "")}`;
+}
+
+export interface ParsedCommand {
+  /** First word: the script name or path (not yet joined to the folder). */
+  script: string;
+  /** Remaining words, in order — sent to the script as separate arguments. */
+  args: string[];
+  /** Null = usable; otherwise the actionable message. */
+  error: string | null;
+}
+
+/**
+ * IRI-184: splits a wizard command field (`engine/server/service.sh start`)
+ * into the script and its arguments. Words split on whitespace; single or
+ * double quotes keep whitespace inside one word and are removed. Nothing else
+ * is special — no escapes, no `$VAR`, no globbing — because the head runs the
+ * script directly, without a shell, and the review step shows exactly the
+ * words that will be passed.
+ */
+export function parseCommand(text: string): ParsedCommand {
+  const words: string[] = [];
+  let word = "";
+  let inWord = false;
+  let quote: '"' | "'" | null = null;
+  for (const ch of text) {
+    if (quote !== null) {
+      if (ch === quote) quote = null;
+      else word += ch;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+      inWord = true;
+    } else if (/\s/.test(ch)) {
+      if (inWord) words.push(word);
+      word = "";
+      inWord = false;
+    } else {
+      word += ch;
+      inWord = true;
+    }
+  }
+  if (inWord) words.push(word);
+  const [script = "", ...args] = words;
+  const fail = (error: string): ParsedCommand => ({ script, args, error });
+  if (quote !== null) return fail(`unclosed ${quote} quote — close it, or remove it`);
+  if (words.length > 0 && script === "") return fail("the command must start with the script, not an empty quoted word");
+  if (args.some((arg) => arg === "")) return fail("an empty quoted argument cannot be passed — remove it");
+  if (args.length > MAX_SCRIPT_ARGS) return fail(`too many arguments — the head accepts up to ${MAX_SCRIPT_ARGS}`);
+  if (args.some((arg) => arg.length > MAX_SCRIPT_ARG_LENGTH)) {
+    return fail(`argument too long — each is capped at ${MAX_SCRIPT_ARG_LENGTH} characters`);
+  }
+  if (args.some((arg) => /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(arg))) return fail("arguments cannot contain control characters");
+  return { script, args, error: null };
+}
+
+/** One word as parseCommand reads it back: bare when it has nothing special,
+ *  otherwise quoted with whichever quote the word does not contain. A word
+ *  holding both kinds cannot round-trip and is split across quote styles. */
+function quoteWord(word: string): string {
+  if (word !== "" && !/[\s"']/.test(word)) return word;
+  if (!word.includes('"')) return `"${word}"`;
+  if (!word.includes("'")) return `'${word}'`;
+  return word
+    .split('"')
+    .map((part) => (part === "" ? "" : `"${part}"`))
+    .join(`'"'`);
+}
+
+/** IRI-184: the command field text for a stored script + arguments — the
+ *  inverse of parseCommand, used to prefill the wizard on edit/duplicate. */
+export function formatCommand(script: string, args: readonly string[] = []): string {
+  if (script.trim() === "") return "";
+  return [script, ...args].map(quoteWord).join(" ");
 }
 
 export interface RecipeSplit {
@@ -624,18 +759,37 @@ export function portRival(setup: PortRow, setups: readonly PortRow[]): PortRow |
   return others.find((o) => o.lastStartedAt !== null && Date.parse(o.lastStartedAt) > mine) ?? null;
 }
 
-/** True when this row may claim the engine answering its head port. */
-export function ownsProbePort(setup: PortRow, setups: readonly PortRow[]): boolean {
-  return portRival(setup, setups) === null;
+/**
+ * True when this row may claim the engine answering its head port. IRI-187:
+ * given the probe's model, ownership follows it (the hub's rule); without it
+ * the IR-155 start-order rule applies.
+ */
+export function ownsProbePort(
+  setup: PortRow & { model?: string },
+  setups: readonly (PortRow & { model?: string })[],
+  probeModel?: string | null,
+  provenance: ProbePortProvenance = {},
+): boolean {
+  // IRI-191: the agent's word on who launched it comes first.
+  if (provenance.origin === "irori") return provenance.originSetupId === setup.id;
+  if (provenance.origin === "external") return false;
+  if (probeModel === undefined) return portRival(setup, setups) === null;
+  const onPort = setups.filter((s) => s.headNodeId === setup.headNodeId && s.port === setup.port);
+  if (!onPort.some((s) => s.id === setup.id)) onPort.push(setup);
+  const owner = pickPortEngineOwner(probeModel, onPort, (s) => ({
+    model: s.model,
+    lastStartedAtMs: s.lastStartedAt === null ? null : Date.parse(s.lastStartedAt),
+    live: isLiveSetup(s),
+  }));
+  return owner?.id === setup.id;
 }
 
 /**
- * IR-155: one head port hosts exactly one engine, so a second LIVE setup on the
- * same (head, port) is a configuration the platform cannot honour — probe truth
- * cannot attribute the engine between siblings, and the phantom row's Stop runs
- * the shared script pair, killing the real engine. The wizard warns at the port
- * field; the server refuses the save. An engine that answers the port with no
- * setup owning it is NOT a clash: adopting an unmanaged engine is intended.
+ * IR-155 / IRI-186: one head port hosts one engine at a time, but several
+ * setups may describe it (alternative configs). Saving is never blocked; the
+ * wizard notes that the port is in use, and the hub refuses only the START
+ * while a sibling serves it. An engine that answers the port with no setup
+ * owning it is NOT a clash: adopting an unmanaged engine is intended.
  */
 export function portClashMessage(
   setups: readonly PortRow[],
@@ -647,7 +801,7 @@ export function portClashMessage(
     (s) => s.id !== draft.editId && s.headNodeId === draft.headNodeId && s.port === draft.port && isLiveSetup(s),
   );
   if (rival === undefined) return null;
-  return `port ${draft.port} on ${nodeName(rival.headNodeId)} is already served by “${rival.name}” — stop it first, or pick another port`;
+  return `port ${draft.port} on ${nodeName(rival.headNodeId)} is in use by “${rival.name}” — you can save; starting this setup needs that one stopped first`;
 }
 
 /**
@@ -676,4 +830,45 @@ export function splitRecipePaths(start: string, stop: string): RecipeSplit {
   const dt = dirOf(t);
   if (ds === dt) return { folder: ds, startName: baseOf(s), stopName: baseOf(t) };
   return { folder: "", startName: s, stopName: t };
+}
+
+/**
+ * IRI-185: the wizard's bearer-token field. `typed` is what the operator
+ * entered now; `stored` says the setup being edited already holds a token
+ * (which the browser never receives); `clear` is the "remove it" tick.
+ */
+export interface ApiKeyDraft {
+  typed: string;
+  stored: boolean;
+  clear: boolean;
+}
+
+/** Null = usable (or empty); otherwise the actionable message. Mirrors core's
+ *  engineApiKeySchema so the field explains itself before the server refuses. */
+export function apiKeyError(typed: string): string | null {
+  const token = typed.trim();
+  if (token === "") return null;
+  if (/^bearer\s/i.test(token)) return "enter the token only — Irori adds the “Bearer ” prefix itself";
+  if (!/^[\x21-\x7e]+$/.test(token)) return "the token may only contain visible ASCII characters, without spaces";
+  if (token.length > MAX_ENGINE_API_KEY_LENGTH) return `token too long — capped at ${MAX_ENGINE_API_KEY_LENGTH} characters`;
+  return null;
+}
+
+/**
+ * The `apiKey` part of a create/patch payload: a typed token wins; otherwise
+ * the tick clears a stored one; otherwise the key is left out, which keeps
+ * whatever the setup has (and creates a new setup with none).
+ */
+export function apiKeyPayload(draft: ApiKeyDraft): { apiKey?: string | null } {
+  const token = draft.typed.trim();
+  if (token !== "") return { apiKey: token };
+  if (draft.stored && draft.clear) return { apiKey: null };
+  return {};
+}
+
+/** What the review step says will happen to the token. */
+export function apiKeyReviewText(draft: ApiKeyDraft): string {
+  const typed = draft.typed.trim() !== "";
+  if (draft.stored) return typed ? "will be replaced" : draft.clear ? "will be removed" : "stored — unchanged";
+  return typed ? "set — sent on Irori’s health probe and benchmarks" : "none";
 }

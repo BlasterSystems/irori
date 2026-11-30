@@ -65,7 +65,21 @@ The Overview range control and the Add node CTA live in the sidebar menu
 (hamburger ≤900; the collapsed rail shows a range popover). The pick
 persists in the browser under `irori.range` (default 24h) and drives the
 serving heroes and the Token stats card; the power card is pinned to the
-24h window and the Fleet now surfaces read live snapshots. The sidebar
+24h window and the Fleet now surfaces read live snapshots.
+
+When an engine publishes no metrics (IR-320, IR-321), its hero says "no
+engine metrics" and shows Decode and TTFT from captured requests over a
+60 s window (IR-323/324), refreshed every 5 s and on usage events. Each
+tile names its source and window (IR-327): the Decode primary is the
+endpoint's aggregate rate, with the per-stream mean and the observed
+in-flight count in the sub-label; for an engine behind a capture proxy the
+figures come from the agent's ephemeral `llm-live` frame at the probe
+cadence (IR-325/326). `dsgb10` (the pico-dgx-ds4 front-end) is probed as
+its own backend; a lent ring shows a "ring lent" chip (IR-328, ADR-0029).
+Token stats shows captured totals only while the token ledger has no tokens
+in range; the usage API's ranges are coarser, so 30m reads the last 1h and
+4h the last 24h, and the card's chip names the window used. Captured totals
+carry no deltas. The sidebar
 collapse persists under `irori.sidebar.collapsed`. Neither is a server
 setting; both degrade to session-only when localStorage is unavailable.
 
@@ -84,6 +98,33 @@ without the `/v1/` prefix. Engines that serve both spellings (TensorFold
 does) are therefore captured regardless of whether the client's provider
 baseUrl includes `/v1`; the stored `endpoint` is always canonicalized to the
 `/v1/` spelling. No configuration is involved — nothing to set.
+
+### Setup bearer token (runtime, IRI-185, ADR-0026)
+
+A serving setup may hold a bearer token for an engine whose API requires one.
+It is entered in the Serve wizard (Scripts step, "API bearer token") or with
+`apiKey` on `POST` / `PATCH /api/v1/setups`. Irori sends it as
+`Authorization: Bearer …` on its own calls to that setup's port: the health
+probe and benchmarks. Without it a token-protected engine is detected but its
+setup reads `foreign`, never `healthy`.
+
+The token is presented while the setup is starting or running. For an engine
+started by hand (ADR-0026 §5, revised with ADR-0027): while an engine answers
+the setup's port but its model cannot be read, no live setup there presents a
+token, and no stop is under way on that port, the hub lends the token of the
+most recently created stopped setup on that port to the probe, and to
+benchmarks against that port. Once the model reads, the setup that declares it
+adopts the engine and presents its own token. If the model reads as one the
+lender does not declare, the loan ends and is not offered to that engine again. Put a token only on a setup whose port
+you control on that node.
+
+It is stored encrypted under `ENCRYPTION_KEY`, is never returned by the API
+(reads say only `apiKeySet`), and is pushed to the head agent in
+`config-update`, where it stays in memory. It is not passed to the start and
+stop scripts and it does not authenticate clients: set the token in the
+engine's own configuration as before, and keep sending it from your clients.
+If `ENCRYPTION_KEY` changes, stored tokens can no longer be read; re-enter
+them in each setup.
 
 ### Hub settings (runtime, IRI-019)
 

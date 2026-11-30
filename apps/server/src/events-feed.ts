@@ -27,6 +27,9 @@ export const FEED_EXCLUDED: Readonly<Record<string, true>> = {
   heartbeat: true,
   snapshot: true,
   llm: true,
+  // IR-326: capture-derived live figures at the probe cadence — no durable
+  // home; the web reads the latest frame live and captured usage for history.
+  "llm-live": true,
   "job-progress": true,
   "setup-log": true,
   "log-update": true,

@@ -295,12 +295,29 @@ guarantees callers rely on, kept current when behavior changes. Last updated
   the job's final JSON line into `node_inventory` and deletes the row whenever
   a model-mutating job settles (`download*`, `sync-local`, `push`,
   `nas-delete*`, `delete-local`, `gc-objects`, `cleanup-staging`,
-  `catalog-refresh`, `repair-active-apply`).
+  `catalog-refresh`, `repair-active-apply`). A **succeeded push** (IRI-182) also
+  records the model for its destination node and deletes that node's row,
+  so placement shows the destination as `present` at once and its next
+  inventory read lists the model. The destination is the node the hub
+  resolved at dispatch (kept in the job's `_destNodeIds`; a caller's value
+  is replaced). An inventory read of the destination that started before
+  the push settled cannot erase the record. A failed or cancelled push
+  changes nothing for the destination.
 - Deletes from the node page reuse existing kinds: `nas-delete-apply`
   (store), `delete-local` (local registration, params `{name, user}` — the
   agent resolves the binary/home/cache dir, never the request) and
   `gc-objects` (leftover, params `{targets: [ORG/REPO/COMMIT--SELECTION],
   apply: true}`).
+- IRI-183: `register-local` and `sync-local` take the **store name** in
+  `name` (params `{name, user}`). modelctl also accepts a repository id
+  (`org/repo`), but it resolves one by listing the store's symlinks, so an id
+  fails with "has no active NAS model" on a mount that hides them, and with
+  "active under multiple model names" when several store models share the
+  repository. The node page resolves an unregistered cache entry against
+  `report.store.models[].repository` (compared without case) and sends the
+  name; it sends the id only when the node reports no store models. A
+  succeeded job whose `name` contains a slash records no model for the node:
+  the next inventory read records the real name.
 - `nas-delete-apply` now preflights: the agent runs `modelctl delete NAME
   --json` (read-only plan), probes every object/staging directory with a
   create+unlink, and only then runs `--apply --yes`. A denied tree fails the
@@ -751,6 +768,69 @@ guarantees callers rely on, kept current when behavior changes. Last updated
   reject worker lists containing duplicate node ids, unknown ids, the head
   itself, or a NAS node → `400` with the reason. The wizard filters NAS
   candidates client-side too.
+- **Head port** (IRI-186/187, ADR-0027): `POST /api/v1/setups` and
+  `PATCH /api/v1/setups/:id` never check the port; several setups may describe
+  one head port. `POST /api/v1/setups/:id/start` refuses (409) while a sibling
+  on that port is starting, running or stopping (`port N on NODE is in use by
+  setup "X"`), or while an engine no setup accounts for answers it (`… is
+  already answering MODEL`). When the answering engine already serves this
+  setup's model, the start adopts it (`running`/`healthy`) and launches nothing.
+  The engine on a port belongs to the setup that declares its model (a live
+  setup first, then exact id, then containment, then most recent start). Only
+  the driver-truth poll stops a setup: once its own process is gone it reads
+  `running` only on its own model, `stopped` otherwise, with `lastError`
+  naming what answers. While its driver may be live, another engine on its
+  port reads `health: "foreign"`. Start checks the probe only when its last
+  pass is under 15 s old.
+- **Engine provenance and Adopt** (IRI-189/190/191, ADR-0028): each LLM port
+  snapshot (`GET /api/v1/nodes/:id/llm`, SSE `llm`) carries `listener`
+  (`{pid, startTime, inode, scope, container}` or null), `origin`
+  (`irori` | `external` | `unknown`) and `originSetupId`. Older agents report
+  `unknown`. With `irori` the named setup owns the engine whatever the model
+  ids say; an `external` engine belongs to no setup. When the engine's API
+  gives no model (a 401), the agent fills `model` from the listener's command
+  line; nothing else from the command line leaves the node.
+  `POST /api/v1/setups/:id/adopt` takes over an engine started outside Irori:
+  the setup must be stopped, its port must answer an `external` engine serving
+  its model in a pass under 15 s old, no sibling may be live there, and the
+  head's agent must report the `provenance` capability. Otherwise `409` with
+  the reason; `404` for an unknown setup. On success → `200 {setup}`, running
+  and healthy. Nothing is spawned; Stop then runs the setup's stop script.
+  Start refuses a port held by an external engine (`… started outside Irori —
+  adopt it from this setup, or stop it first`). Adopt is refused for
+  usage-capture setups, and while a start or adoption of the same setup
+  waits for the agent. When a node first reports provenance, a row that is
+  running and healthy on an engine now read as `external` is adopted
+  automatically, once (rollout). No token is lent to an `external` engine.
+- **Script arguments** (IRI-184): `POST /api/v1/setups` and
+  `PATCH /api/v1/setups/:id` accept `scriptStartArgs` and `scriptStopArgs`,
+  ordered string arrays passed to the script as separate arguments (default
+  `[]`; a patch that omits one keeps it). Limits: at most 16 arguments, each
+  1–256 characters, no control characters → `400` otherwise. `scriptStart` and
+  `scriptStop` stay plain paths. Setup reads return both lists. No shell runs
+  the script, so an argument is never expanded or split.
+  `POST /api/v1/setups/:id/start` refuses (409) a setup with arguments when the
+  head's agent did not report the `scriptArgs` hello capability: an older agent
+  would drop the lists and run the bare script. Update the agent, then start.
+  Setups without arguments start on any agent. The refusal covers starts
+  only: before downgrading an agent or rolling the hub back, stop every setup
+  that carries arguments, because older code stops (and starts) the bare
+  script. Arguments are stored and shown
+  in plain text (setup reads, audit trail, run log) — never put a secret in one.
+- **Engine bearer token** (IRI-185, ADR-0026): `POST /api/v1/setups` accepts
+  an optional `apiKey`; `PATCH /api/v1/setups/:id` takes a string to replace
+  it, `null` to clear it, and keeps it when the field is absent. Visible ASCII
+  without spaces, 1–512 characters → `400` otherwise; `400` too when the hub
+  has no `ENCRYPTION_KEY`. The token is write-only: setup reads, SSE events and
+  the audit trail carry only `apiKeySet` (boolean). The hub sends it to the
+  head agent in `config-update` (`llmPorts[].apiKey`), where the LLM probe and
+  benchmarks present it as `Authorization: Bearer …` to the node's own engine.
+  It is never part of a job, a `bench-run` frame or a stored bench config.
+  The token is presented only while its setup is starting or running, and is
+  withdrawn when it stops. "Running" includes a setup the hub adopts because
+  something answers its port, so the token goes to whatever answers that port
+  on the head, whether Irori started it or not. Loopback targets only.
+  An early wizard save (staging transfers while editing) never changes it.
 - `POST /api/v1/setups/:id/start` refuses (409) when the setup resolves
   `MODEL_PATH` and the model is not staged on the head's local store — stage
   transfers first; the agent-side `modelctl path --local` refusal would only

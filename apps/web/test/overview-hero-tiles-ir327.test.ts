@@ -1,0 +1,138 @@
+import { describe, expect, it } from "vitest";
+import { heroMetricsNote, heroTiles, type CapturedHero, type HeroData, type HeroTilesInput } from "../src/overview";
+import type { LlmLivePort } from "@irori/core";
+
+/** IR-327: one source per hero tile, with the source and window named. */
+
+const ENGINE_HERO: HeroData = {
+  port: 8081,
+  backend: "vllm",
+  model: "glm",
+  decodeTps: 65,
+  prefillTps: 900,
+  queueRunning: 2,
+  queueWaiting: 1,
+  kvCachePct: 32,
+  ttftP95Ms: 80,
+  e2eP95Ms: 900,
+  itlP95Ms: 20,
+  cacheHitPct: 40,
+};
+
+const NO_METRICS: HeroData = {
+  port: 8081,
+  backend: "vllm",
+  model: "deepseek-v4.1-flash",
+  decodeTps: null,
+  prefillTps: null,
+  queueRunning: null,
+  queueWaiting: null,
+  kvCachePct: null,
+  ttftP95Ms: null,
+  e2eP95Ms: null,
+  itlP95Ms: null,
+  cacheHitPct: null,
+};
+
+const NOW = 1_796_000_000_000;
+
+const LIVE: LlmLivePort = {
+  port: 8081,
+  host: "127.0.0.1",
+  windowSec: 60,
+  inFlight: 3,
+  requests: 9,
+  errors: 1,
+  timedRequests: 9,
+  decodeRequests: 8,
+  prefillRequests: 2,
+  decodeTpsPerStream: 52.3,
+  decodeTpsTotal: 148.9,
+  ttftP50Ms: 400,
+  ttftP95Ms: 900,
+  prefillTps: 8360,
+};
+
+const CAPTURED: CapturedHero = {
+  model: "deepseek-v4.1-flash",
+  requests: 29,
+  timedRequests: 27,
+  windowSec: 60,
+  fetchedAtMs: NOW - 5_000,
+  decodeTpsPerStream: 101.7,
+  decodeTpsTotal: 110.2,
+  ttftP50Ms: 300,
+  ttftP95Ms: 450.4,
+};
+
+function tiles(overrides: Partial<HeroTilesInput>): ReturnType<typeof heroTiles> {
+  return heroTiles({ hero: NO_METRICS, engineMetrics: false, live: null, captured: null, peak: null, nowMs: NOW, ...overrides });
+}
+
+describe("hero tile sources (IR-327)", () => {
+  it("engine metrics win over live and captured", () => {
+    const t = tiles({ hero: ENGINE_HERO, engineMetrics: true, live: LIVE, captured: CAPTURED, peak: { granularity: "hour", peak: 168 } });
+    expect(t.source).toBe("engine");
+    expect(t.decode).toBe(65);
+    expect(t.decodeSub).toBe("peak hour 168");
+    expect(t.queue).toBe("2 · 1");
+    expect(t.queueSub).toBe("running · waiting");
+    expect(t.kvPct).toBe(32);
+    expect(t.ttftSub).toBe("E2E 900 ms");
+    expect(t.showItl).toBe(true);
+    expect(t.prefillSub).toBe("cache hit 40%");
+  });
+
+  it("the live block drives the tiles with aggregate primary", () => {
+    const t = tiles({ live: LIVE });
+    expect(t.source).toBe("live");
+    expect(t.decode).toBe(148.9);
+    expect(t.decodeSub).toBe("3 in flight · 52 per stream");
+    expect(t.queue).toBe("3");
+    expect(t.queueSub).toBe("in flight");
+    expect(t.prefill).toBe(8360);
+    expect(t.prefillSub).toBe("est · 2 req");
+    expect(t.ttft).toBe(900);
+    expect(t.ttftSub).toBe("p50 400 ms · p95 900 ms · n 9");
+    expect(t.kvPct).toBeNull();
+    expect(t.showItl).toBe(false);
+  });
+
+  it("an idle proxy block is not a source — the card stays '—'", () => {
+    const idle: LlmLivePort = { ...LIVE, inFlight: 0, requests: 0, decodeTpsTotal: null, ttftP95Ms: null, prefillTps: null };
+    const t = tiles({ live: idle, captured: CAPTURED });
+    expect(t.source).toBe("captured");
+  });
+
+  it("captured history is the fallback with the aggregate primary", () => {
+    const t = tiles({ hero: { ...NO_METRICS, decodeTps: 110.2, ttftP95Ms: 450.4 }, captured: CAPTURED });
+    expect(t.source).toBe("captured");
+    expect(t.decode).toBe(110.2);
+    expect(t.decodeSub).toBe("captured · 60 s · 29 req");
+    expect(t.ttft).toBe(450.4);
+    expect(t.ttftSub).toBe("p50 300 ms · p95 450 ms · n 27");
+    expect(t.queue).toBeNull();
+    expect(t.prefill).toBeNull();
+  });
+
+  it("no data at all renders '—' everywhere", () => {
+    const t = tiles({});
+    expect(t.source).toBe("none");
+    expect([t.decode, t.prefill, t.queue, t.kvPct, t.ttft]).toEqual([null, null, null, null, null]);
+    expect(t.showTtft).toBe(false);
+  });
+});
+
+describe("hero note by source (IR-327)", () => {
+  it("names the live source and window", () => {
+    expect(heroMetricsNote({ stale: false, detected: true, engineMetrics: false, source: "live" })).toBe(
+      "no engine metrics · live from captured requests · 60 s window",
+    );
+  });
+
+  it("names the captured source and window", () => {
+    expect(heroMetricsNote({ stale: false, detected: true, engineMetrics: false, source: "captured" })).toBe(
+      "no engine metrics · decode and TTFT from captured requests · 60 s window",
+    );
+  });
+});

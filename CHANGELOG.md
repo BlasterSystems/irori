@@ -6,7 +6,76 @@ All notable changes to Irori are recorded here. Format follows
 
 ## [Unreleased]
 
+## [0.10.0] — 2026-11-30
+
 ### Added
+
+- **Live engine metrics for metrics-less engines** (IR-322: IR-323–IR-329;
+  ADR-0029). The source hierarchy is engine metrics → capture-proxy live
+  block → captured history, one source per hero tile with the source and
+  window named.
+  - `GET /api/v1/usage/live`: true p50/p95 over raw captured requests for
+    10–3600 s windows, with per-stream and aggregate decode (IR-323).
+  - The Overview hero refreshes captured values every 5 s and on usage
+    events (IR-324); the Decode primary is the endpoint's aggregate rate and
+    the sub-labels carry the per-stream mean, observed in-flight count and
+    window (IR-327). The hero chart falls back to the captured series.
+  - The capture proxy computes per-port live stats (in-flight, rolling 60 s
+    decode/TTFT, uncontended prefill estimate) and ships them on a new
+    ephemeral `llm-live` SSE frame — never stored or rolled up (IR-325/326).
+  - `dsgb10` (the pico-dgx-ds4 front-end) is recognised as its own backend
+    with its `/health` ring-lent state (IR-328), plus an ADR-0029 `/metrics`
+    contract the probe reads once the engine ships it (IR-329).
+
+## [0.9.0] — 2026-11-29
+
+### Added
+
+- **The Overview shows captured request metrics for an engine that publishes
+  none** (IR-321). A serving engine with no metrics endpoint gets Decode and
+  TTFT p95 from the capture proxy's requests over the last hour, labelled
+  "captured". Token stats falls back to captured totals while the token
+  ledger has no tokens in range, and its chip names the source and window.
+  Engines with metrics are unchanged; the two sources are never mixed.
+
+### Fixed
+
+- **The Overview chip follows the setup's status** (IR-320). It read
+  STARTING whenever decode speed was empty, so an engine without metrics
+  showed STARTING for as long as it served. It now shows while the setup
+  starts or its engine is not yet detected. A metrics-less engine says
+  "no engine metrics" and is labelled "openai-compatible" instead of "vllm".
+
+## [0.8.0] — 2026-11-29
+
+Hub and agent versions now follow SemVer on every shipped change (see
+`docs/RELEASING.md`, versioning rule). 0.8.0 collects everything deployed
+since 0.7.0, which kept reporting 0.7.0.
+
+### Added
+
+- **Engine provenance: did Irori start it?** (IR-307: IR-308 / IRI-189,
+  IR-309 / IRI-190, IR-310 / IRI-191; ADR-0028).
+  - The agent reports who listens on each probed port, read from procfs:
+    `origin` is `irori` (with the setup), `external` or `unknown`.
+  - A token-protected engine's model is read locally from its command line.
+    Only the model id leaves the node.
+  - The hub and the Serve page decide ownership by provenance first. An
+    engine started outside Irori is never taken over silently: the new
+    **Adopt** action (`POST /api/v1/setups/:id/adopt`) takes it over, and
+    Start points there. Running engines show "started outside Irori".
+  - At rollout, setups already healthy on an engine older than the new agent
+    are adopted once, automatically.
+- **Setup port ownership follows the served model** (IR-303: IR-304 /
+  IRI-186, IR-305 / IRI-187, IR-306 / IRI-188; ADR-0027).
+  - Saving a setup never checks the port; only Start does.
+  - The engine on a port belongs to the setup that declares its model, and a
+    setup whose own process is gone never reads running on someone else's
+    engine.
+  - The agent no longer reports a previous engine's model for the next
+    engine on the port.
+  - A stopped setup's token may be lent to an unreadable engine on its own
+    port (ADR-0026 §5, revised).
 
 - **New nodes and new model cache users are set up automatically** (IR-272 /
   IRI-158). The inventory always reports the node's model user (the
@@ -67,12 +136,101 @@ All notable changes to Irori are recorded here. Format follows
   and the `operator` user); public GitHub handles in attribution links are
   preserved, as is the full diff between consecutive milestones.
 
+- **Transfers dock: Clear history** (IR-262): the dock's Earlier list is the
+  hub's settled-jobs feed and could only grow — no route, UI, or retention
+  existed for it (rows left only via the node-deletion cascade). A
+  `DELETE /api/v1/jobs` clears every settled job row (queued/running rows and
+  the one-active slot untouched; job output cascades,
+  download_queue/cleanup_runs references go NULL), the dock footer carries a
+  one-click Clear history that re-seeds afterwards, and the clear is audited.
+
+- **Agent bundle generation is visible per node** (IR-260): a node can run a
+  pre-fix bundle generation while reporting the current semver (this masked
+  the IR-251 install catch-22 on dgx3). The agent hello now self-reports the
+  sha256 of its own bundle file; the hub diffs it against the artifact it
+  serves and every node payload carries `bundle: current | behind (running …,
+  expected …) | unknown` — the node page's identity meta line renders it, and
+  pre-IR-260 agents (and dev runs from sources) show "unknown", never a
+  verdict. Nodes table gains a nullable `bundle_sha256` (migration 0028).
+
+- **Alarm webhooks, NAS-origin labeling and MiaAI-Lab recipes** (epic
+  IR-237): per-rule alarm webhooks are configurable from the hub settings
+  surface (set/clear via the existing `PUT /api/v1/health/rules/:id`;
+  stored encrypted, `hasWebhook` chip only) — IR-241. `disk_pct` findings
+  whose max mount is a remote filesystem carry ` (NAS share <mount>)` and
+  the banner drops the node-local cleanup CTA for them — IR-242. Six
+  verified MiaAI-Lab DGX Spark recipe repos joined the catalog as
+  `miaai-script` entries (raw start/stop staged from the pinned commit at
+  install, sha256-verified, never vendored; AGPL repos marked copyleft)
+  with per-repo commit watchers in the community feed — IR-246.
+
+- **Round-8 shell controls + Overview token stats** (epic IR-224): the
+  range control and the Add node CTA live in the sidebar menu (hamburger
+  ≤900; the collapsed 68px icon rail shows an Add node icon plus a
+  JS-positioned range popover) with vendored lucide-style nav icons — no
+  CDN; the topbar gains an inference-server performance chip (live decode
+  plus fleet watts) on every route except the Overview, whose serving
+  heroes carry the same data. The range is one persisted store
+  (`irori.range`, default 24h) driving the serving heroes and the new
+  Token stats card, while the power card is pinned to the 24h window and
+  Fleet now plus the per-node barrows read live snapshots (minute-fresh at
+  every range). The Token stats card sits directly below the NAS card —
+  eight tiles, per-stat deltas from one prev-window fetch, all-nodes fleet
+  scope, the NAS token block folded away. The cleanup drawer never scrolls
+  as a panel (fixed head, scrolling body, always-visible typed-confirm
+  foot, collapsed staging/quarantine section), and the ≤720 drawer
+  visibility gate is gone (five drawers were statically invisible on
+  phones).
+
+- **BlasterSystems DS v1.1 across the web UI** (ADR-0018, epic IR-214):
+  oklch tokens verbatim (dark paper `#0e1217`), a 232px paper-2 sidebar
+  shell with topbar chrome and a 900px hamburger menu (IR-217), ink action
+  buttons with one filled per visible surface, destructive actions as
+  thread-ink text links, underline form fields, a labeled chart idiom
+  (44px y column, hairline grid, mono uppercase x labels, legend
+  swatches), the v1.1 media tiers alongside the data-tier machinery, and
+  Irori-owned force-dark log/table/tip treatments. The Overview, Serve and
+  Models screens plus every remaining route render the v1.1 skin; the
+  IR-197 footer is superseded (version/watts live in the sidebar foot and
+  the refresh-note, the deploy tag keeps its hamburger-menu home).
+
+- **Serving survives agent death** (ADR-0017, IRI-144): setups now spawn
+  inside a `iroori-setup-<slug>` systemd transient scope — the engine's
+  cgroup leaves the agent unit, so an agent restart, crash loop, or
+  self-update never kills a running engine. The scope unit name is
+  persisted in the driver record; `stop()` prefers
+  `systemctl stop <unit>` after the stop script; boot adopts a still-active
+  scope even when the recorded process group is gone (daemonizing
+  engines). Hosts without systemd fall back to the previous detached
+  spawn. The `agent-update` job refuses while an unscooped setup runs
+  (ground truth), and the hub's 409 guard relaxes for agents that report
+  the `scopeIsolation` hello capability (in-memory on the hub; old agents
+  and pre-hello hubs keep the refusal).
+
 ### Changed
+
+- **Versioning.** Every pull request that changes shipped behaviour bumps the
+  lockstep version (fix → PATCH, feature → MINOR, incompatible → MAJOR) with
+  its changelog entry, and the CI `version` job fails one that does not
+  (`scripts/check-version-bump.py`). Dev deploy tags carry the version
+  (`dev-<version>-<n>`).
 
 - **Models list: the Runtime column is gone** (IR-269 / IRI-155). Runtime
   stays visible in the runtime filter chips and the drawer's header chip.
 
 ### Fixed
+
+- **Register and Resume transfer work on a mount that hides the store's
+  links** (IR-299 / IRI-183). Both sent modelctl the Hugging Face repository
+  id of the unregistered cache entry. modelctl finds an id by listing the
+  store's symlinks, which an SMB mount shows as directories, so every
+  Register on a Spark failed with "has no active NAS model" for models that
+  are in the store. The node page now sends the store name, which modelctl
+  0.25.1 and newer resolve without the link. The row shows that name. When
+  several store models share the repository there is one action per name,
+  and when the repository isn't in the store there is no action and the row
+  says so. The hub no longer records a repository id as a model on the node
+  after such a job succeeds.
 
 - **Sync from the NAS no longer fails with "no active NAS reference" without
   explanation** (IR-289 / IRI-173). An SMB mount shows the store's `active/`
@@ -219,79 +377,6 @@ All notable changes to Irori are recorded here. Format follows
   All overlay scrims (drawers, NodeModal, HubSettingsModal, ModelsView)
   rise from z-index 10 to 40 — the sticky topbar (z 20) was painting over
   the first ~28px of any tall drawer, clipping its title row.
-
-### Added
-
-- **Transfers dock: Clear history** (IR-262): the dock's Earlier list is the
-  hub's settled-jobs feed and could only grow — no route, UI, or retention
-  existed for it (rows left only via the node-deletion cascade). A
-  `DELETE /api/v1/jobs` clears every settled job row (queued/running rows and
-  the one-active slot untouched; job output cascades,
-  download_queue/cleanup_runs references go NULL), the dock footer carries a
-  one-click Clear history that re-seeds afterwards, and the clear is audited.
-
-- **Agent bundle generation is visible per node** (IR-260): a node can run a
-  pre-fix bundle generation while reporting the current semver (this masked
-  the IR-251 install catch-22 on dgx3). The agent hello now self-reports the
-  sha256 of its own bundle file; the hub diffs it against the artifact it
-  serves and every node payload carries `bundle: current | behind (running …,
-  expected …) | unknown` — the node page's identity meta line renders it, and
-  pre-IR-260 agents (and dev runs from sources) show "unknown", never a
-  verdict. Nodes table gains a nullable `bundle_sha256` (migration 0028).
-
-- **Alarm webhooks, NAS-origin labeling and MiaAI-Lab recipes** (epic
-  IR-237): per-rule alarm webhooks are configurable from the hub settings
-  surface (set/clear via the existing `PUT /api/v1/health/rules/:id`;
-  stored encrypted, `hasWebhook` chip only) — IR-241. `disk_pct` findings
-  whose max mount is a remote filesystem carry ` (NAS share <mount>)` and
-  the banner drops the node-local cleanup CTA for them — IR-242. Six
-  verified MiaAI-Lab DGX Spark recipe repos joined the catalog as
-  `miaai-script` entries (raw start/stop staged from the pinned commit at
-  install, sha256-verified, never vendored; AGPL repos marked copyleft)
-  with per-repo commit watchers in the community feed — IR-246.
-
-- **Round-8 shell controls + Overview token stats** (epic IR-224): the
-  range control and the Add node CTA live in the sidebar menu (hamburger
-  ≤900; the collapsed 68px icon rail shows an Add node icon plus a
-  JS-positioned range popover) with vendored lucide-style nav icons — no
-  CDN; the topbar gains an inference-server performance chip (live decode
-  plus fleet watts) on every route except the Overview, whose serving
-  heroes carry the same data. The range is one persisted store
-  (`irori.range`, default 24h) driving the serving heroes and the new
-  Token stats card, while the power card is pinned to the 24h window and
-  Fleet now plus the per-node barrows read live snapshots (minute-fresh at
-  every range). The Token stats card sits directly below the NAS card —
-  eight tiles, per-stat deltas from one prev-window fetch, all-nodes fleet
-  scope, the NAS token block folded away. The cleanup drawer never scrolls
-  as a panel (fixed head, scrolling body, always-visible typed-confirm
-  foot, collapsed staging/quarantine section), and the ≤720 drawer
-  visibility gate is gone (five drawers were statically invisible on
-  phones).
-
-- **BlasterSystems DS v1.1 across the web UI** (ADR-0018, epic IR-214):
-  oklch tokens verbatim (dark paper `#0e1217`), a 232px paper-2 sidebar
-  shell with topbar chrome and a 900px hamburger menu (IR-217), ink action
-  buttons with one filled per visible surface, destructive actions as
-  thread-ink text links, underline form fields, a labeled chart idiom
-  (44px y column, hairline grid, mono uppercase x labels, legend
-  swatches), the v1.1 media tiers alongside the data-tier machinery, and
-  Irori-owned force-dark log/table/tip treatments. The Overview, Serve and
-  Models screens plus every remaining route render the v1.1 skin; the
-  IR-197 footer is superseded (version/watts live in the sidebar foot and
-  the refresh-note, the deploy tag keeps its hamburger-menu home).
-
-- **Serving survives agent death** (ADR-0017, IRI-144): setups now spawn
-  inside a `iroori-setup-<slug>` systemd transient scope — the engine's
-  cgroup leaves the agent unit, so an agent restart, crash loop, or
-  self-update never kills a running engine. The scope unit name is
-  persisted in the driver record; `stop()` prefers
-  `systemctl stop <unit>` after the stop script; boot adopts a still-active
-  scope even when the recorded process group is gone (daemonizing
-  engines). Hosts without systemd fall back to the previous detached
-  spawn. The `agent-update` job refuses while an unscooped setup runs
-  (ground truth), and the hub's 409 guard relaxes for agents that report
-  the `scopeIsolation` hello capability (in-memory on the hub; old agents
-  and pre-hello hubs keep the refusal).
 
 ## [0.7.0] — 2026-11-11
 

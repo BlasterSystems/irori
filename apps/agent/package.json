@@ -1,6 +1,6 @@
 {
   "name": "@irori/agent",
-  "version": "0.7.0",
+  "version": "0.10.0",
   "private": true,
   "license": "Apache-2.0",
   "repository": {
@@ -20,14 +20,14 @@
     "@opentelemetry/api": "^1.10.0",
     "@opentelemetry/api-logs": "^0.223.0",
     "@opentelemetry/core": "^3.0.0",
-    "@opentelemetry/exporter-logs-otlp-http": "^0.300.0",
+    "@opentelemetry/exporter-logs-otlp-http": "^0.301.2",
     "@opentelemetry/exporter-trace-otlp-http": "^0.300.0",
     "@opentelemetry/resources": "^3.0.0",
     "@opentelemetry/sdk-logs": "^3.0.0",
     "@opentelemetry/sdk-trace-base": "^2.12.0",
     "pino": "^10.4.0",
     "undici": "^7.16.0",
-    "ws": "^8.18.3"
+    "ws": "^8.23.0"
   },
   "devDependencies": {
     "@types/ws": "^8.18.1",
