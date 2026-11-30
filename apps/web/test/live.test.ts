@@ -317,6 +317,18 @@ describe("createLiveStore", () => {
     store.stop();
   });
 
+  it("keeps the full 30 m of ring entries the hero's 30 m tier needs (IR-335)", async () => {
+    const { store, es } = await startedStore([nodeFixture()]);
+    for (let t = 1; t <= 905; t++) {
+      es.emit(JSON.stringify({ type: "llm", serverTimeMs: t, nodeId: nodeFixture().id, ports: [] }));
+    }
+    const ring = store.getLlmHistory(nodeFixture().id);
+    expect(ring).toHaveLength(900);
+    expect(ring[0]!.serverTimeMs).toBe(6);
+    expect(ring[899]!.serverTimeMs).toBe(905);
+    store.stop();
+  });
+
   it("keeps the previous llm entry when a frame is malformed", async () => {
     const { store, es } = await startedStore([nodeFixture()]);
     es.emit(JSON.stringify({

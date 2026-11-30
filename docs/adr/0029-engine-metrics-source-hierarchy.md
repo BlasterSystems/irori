@@ -10,7 +10,7 @@
 
 ## Context
 
-The Overview serving hero must show decode, prefill, queue and TTFT for whatever engine answers a probed port. Engines that publish metrics (vLLM, TensorFold, SGLang, q27, ds4, …) are covered by the per-backend probe appliers (IRI-004). At the time of the original decision the DeepSeek-V4.1-Flash deployment (`dsgb10` + `dsfront`, `Picom-code/pico-dgx-ds4`) published no metrics surface — its HTTP API was exactly `/health`, `/v1/models` and `/v1/chat/completions` — so every probe field was null and IR-320/321 substituted captured-request values from a 1 h bucket window, refreshed on the 60 s card timer. The deployed fork (`piresbruno/pico-dgx-ds4`, main `bcab037`: upstream #39 + #49 + #2) now publishes a 13-series `tensorfold:` Prometheus endpoint on the same loopback port. The probe reads it; the 60 s now chart uses the probe ring. KV-pool usage, slots and latency histograms are still not published.
+The Overview serving hero must show decode, prefill, queue and TTFT for whatever engine answers a probed port. Engines that publish metrics (vLLM, TensorFold, SGLang, q27, ds4, …) are covered by the per-backend probe appliers (IRI-004). At the time of the original decision the DeepSeek-V4.1-Flash deployment (`dsgb10` + `dsfront`, `Picom-code/pico-dgx-ds4`) published no metrics surface — its HTTP API was exactly `/health`, `/v1/models` and `/v1/chat/completions` — so every probe field was null and IR-320/321 substituted captured-request values from a 1 h bucket window, refreshed on the 60 s card timer. The deployed fork (`piresbruno/pico-dgx-ds4`, main `bcab037`: upstream #39 + #49 + #2) now publishes a 13-series `tensorfold:` Prometheus endpoint on the same loopback port. The probe reads it; the probe ring backs the hero chart's 30 m tier (revised 2026-11-30, IR-335 — the chart follows the menu range). KV-pool usage, slots and latency histograms are still not published.
 
 The capture proxy already sees every request and every streamed token on the node, in the agent process, and the engine logs per-request timings only to stdout that never reaches the hub (the recipe daemonizes the engine).
 
@@ -59,6 +59,8 @@ dsfront publishes the `tensorfold:` family (contract below). Irori's `dsgb10` ap
 
    Not published: KV used/pool, `slots_total`, the engine scheduler running/waiting split, and p95 histograms. `kvCachePct`, `slotsTotal`, `ttftP95Ms`, `e2eP95Ms` and `itlP95Ms` stay null. The deployed prefix is `tensorfold:`, not `dsgb10_*`; the applier reads `tensorfold:*` (IR-330).
 
+5. **Range-aware hero chart (revised 2026-11-30, IR-335):** the serving-hero chart follows the menu range instead of a fixed now-window — 30m renders the 2 s probe ring (the hub `/llm/recent` clamp and the client ring widened to 1800 s / 900 passes); 1h/4h render probe minute buckets; 24h/week/month render probe hour buckets; a metrics-less engine keeps the captured aggregate at every range. Every tier names its source and window (`tok/s · last 30 m · engine · 2 s samples`, `… · captured`); the Decode/Prefill/Queue/KV/TTFT tiles stay 2 s live values. This supersedes the IR-330 research's "the hero chart is the 'now' surface" wording — ADR-0029's own revisit trigger ("the 60 s live window proves too coarse") fired.
+
 ## Consequences
 
 ### Positive
@@ -83,18 +85,19 @@ dsfront publishes the `tensorfold:` family (contract below). Irori's `dsgb10` ap
 ## Implementation and validation
 
 - IR-323 `usage/live`, IR-324 hero refresh, IR-325 proxy live stats, IR-326 `llm-live` frame, IR-327 hero presentation, IR-328 `dsgb10` identity + `/health` state, IR-329 the original contract + applier.
-- IR-330 reads the deployed 13-series `tensorfold:` contract, adds mean TTFT and the 60 s now chart (IR-331…IR-334).
+- IR-330 reads the deployed 13-series `tensorfold:` contract, adds mean TTFT and the 60 s now chart (IR-331…IR-334); IR-335 makes the chart range-aware (the 60 s window becomes the 30 m ring tier, buckets beyond).
 - Validation: unit tests per piece (fixture streams, fake clocks, hub no-persist, feed exclusion); live probe on DGX-1:8081 with the DeepSeek setup (backend `dsgb10`, non-null decode/prefill/queue/tokens/ttftMean).
 
 ## Revisit triggers
 
 - The engine adds KV/slots/histograms, changes the `tensorfold:` names, or drops the TPOT/context series.
 - Another metrics-less engine class appears whose queue semantics the proxy cannot approximate.
-- The 60 s live window proves too coarse or too noisy in practice.
+- The 60 s live window proved too coarse in practice — it fired (IR-335); the standing trigger is now: the tiered chart windows prove wrong in practice (e.g. a fast-cadence node's ring covers less than 30 m, or bucket averages mislead at the hero).
 
 ## References
 
 - `tasks/research-engine-metrics-realtime-overview.md` (evidence, measured baselines)
+- IR-335 / `tasks/research-overview-hero-chart-range.md` (the range-aware chart revision)
 - Epic IR-322 (stories IR-323…IR-329)
 - ADR-0008 (capture proxy), ADR-0021 (ephemeral SSE rule), ADR-0026/0027/0028 (probe ownership and provenance)
 - `piresbruno/pico-dgx-ds4` fork #1 (upstream #39 + #49) and #2 (TPOT), main `bcab037`; `ds41f-4xgx10-switchless/docs/operations.md` (the `tensorfold:` table), `frontend/src/server.rs` (the exposition).
