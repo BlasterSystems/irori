@@ -1,6 +1,6 @@
 import { WebSocket } from "ws";
 import { serverMsgSchema } from "@irori/core";
-import type { AgentMsg, AgentServerMsg, BenchType, NetRatesMsg, BodyRetention, HardwareSnapshot, LlmEvent, LlmPortSnapshot, LogEvent, ServerMsg, SetupAdoptMsg, UsageRequest } from "@irori/core";
+import type { AgentMsg, AgentServerMsg, BenchType, NetRatesMsg, BodyRetention, HardwareSnapshot, LlmEvent, LlmLivePort, LlmPortSnapshot, LogEvent, ServerMsg, SetupAdoptMsg, UsageRequest } from "@irori/core";
 
 /** Bound on snapshots queued while the connection is down (drop-oldest). */
 export const MAX_BUFFERED_SNAPSHOTS = 500;
@@ -49,6 +49,9 @@ export interface AgentTransportOptions {
   collect: () => Promise<HardwareSnapshot>;
   /** LLM probe source: one snapshot per assigned port, in a stable order. */
   collectLlm?: (detectOnly: boolean) => Promise<LlmPortSnapshot[]>;
+  /** IR-326: capture-proxy live block per probed loopback port. Sync — the
+   *  state is in memory; empty when no capture proxy serves a probed port. */
+  collectLlmLive?: () => LlmLivePort[];
   /**
    * Called when a config-update carries LLM probe config. Return the effective
    * config to apply (e.g. after merging env overrides); void applies the
@@ -124,6 +127,7 @@ export class AgentTransport {
   private readonly schemaVersion: number;
   private readonly collect: () => Promise<HardwareSnapshot>;
   private readonly collectLlm?: (detectOnly: boolean) => Promise<LlmPortSnapshot[]>;
+  private readonly collectLlmLive?: () => LlmLivePort[];
   private readonly onLlmConfig?: (config: LlmRuntimeConfig) => LlmRuntimeConfig | void;
   private readonly onNetConfig?: (intervalS: number | undefined, peers: Array<{ iface: string; ip: string }> | undefined) => void;
   private readonly onNetLive?: (intervalMs: number, durationMs: number) => void;
@@ -209,6 +213,7 @@ export class AgentTransport {
     this.onNetLive = options.onNetLive;
     this.onDisconnect = options.onDisconnect;
     this.collectLlm = options.collectLlm;
+    this.collectLlmLive = options.collectLlmLive;
     this.onJobRequest = options.onJobRequest;
     this.onJobCancel = options.onJobCancel;
     this.onCatalogRequest = options.onCatalogRequest;
@@ -698,6 +703,13 @@ export class AgentTransport {
     try {
       const ports = await this.collectLlm(this.llm.llmDetectOnly);
       this.sendLlm(ports);
+      // IR-326: live figures ride the same cadence (workers have no proxies
+      // and never send the frame; empty means no capture proxy serves a
+      // probed port).
+      if (!this.llm.llmDetectOnly && this.collectLlmLive !== undefined) {
+        const livePorts = this.collectLlmLive();
+        if (livePorts.length > 0) this.sendLlmLive(livePorts);
+      }
     } catch (err) {
       this.log(`llm probe failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -714,6 +726,21 @@ export class AgentTransport {
     try {
       this.sendRaw({
         type: "llm",
+        schemaVersion: this.schemaVersion,
+        agentVersion: this.agentVersion,
+        ports,
+      });
+    } catch {
+      // Socket went away mid-send; the close handler schedules a reconnect.
+    }
+  }
+
+  /** IR-326: the capture-proxy live block — point-in-time, never buffered. */
+  sendLlmLive(ports: LlmLivePort[]): void {
+    if (!this.ready) return;
+    try {
+      this.sendRaw({
+        type: "llm-live",
         schemaVersion: this.schemaVersion,
         agentVersion: this.agentVersion,
         ports,

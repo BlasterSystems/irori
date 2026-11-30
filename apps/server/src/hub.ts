@@ -438,6 +438,13 @@ export function createAgentHub(deps: AgentHubDeps): AgentHub {
         return;
       }
 
+      if (msg.type === "llm-live") {
+        // IR-326: ephemeral — SSE only, never a ring, the journal or storage
+        // (FEED_EXCLUDED); the capture proxy's own ring is the history.
+        deps.sse.send({ type: "llm-live", serverTimeMs: Date.now(), nodeId: currentId, ports: msg.ports });
+        return;
+      }
+
       if (msg.type === "net-rates") {
         // IRI-164: SSE only (via the lease manager) — never rings or the DB.
         deps.onNetRates?.(currentId, msg);

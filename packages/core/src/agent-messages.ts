@@ -4,7 +4,7 @@ import { MODELCTL_PIN_RE } from "./modelctl-pin.js";
 import { hardwareSnapshotSchema } from "./snapshot.js";
 import { IPV4_RE, NET_IFACE_RE } from "./network-topology.js";
 import { netLiveMsgSchema, netRatesMsgSchema } from "./network.js";
-import { engineApiKeySchema, llmMsgSchema } from "./llm.js";
+import { engineApiKeySchema, llmLiveMsgSchema, llmMsgSchema } from "./llm.js";
 import { benchRunRequestMsgSchema, benchCancelRequestMsgSchema } from "./bench.js";
 import { jobRequestMsgSchema, jobCancelMsgSchema, catalogRequestMsgSchema, setupAckMsgSchema, setupStartMsgSchema, setupAdoptMsgSchema, setupStopMsgSchema, setupStatusMsgSchema, setupLogAttachMsgSchema, setupValidateMsgSchema, clocksGetMsgSchema, clocksSetMsgSchema, nodeShutdownMsgSchema } from "./job-messages.js";
 import { usageBatchAckMsgSchema } from "./usage.js";
@@ -56,6 +56,8 @@ export const agentMsgSchema = z.discriminatedUnion("type", [
   snapshotMsgSchema,
   agentPingMsgSchema,
   llmMsgSchema,
+  // IR-326: capture-derived live figures (ephemeral, SSE-only downstream).
+  llmLiveMsgSchema,
   setupAckMsgSchema,
   // IRI-164 (ADR-0021): live fabric rates, only while a net-live lease runs.
   netRatesMsgSchema,
