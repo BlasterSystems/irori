@@ -337,6 +337,54 @@ describe("createLiveStore", () => {
     store.stop();
   });
 
+  it("ingests llm-live frames into the live store (IR-326)", async () => {
+    const { store, es } = await startedStore([nodeFixture()]);
+    es.emit(JSON.stringify({
+      type: "llm-live",
+      serverTimeMs: 1_760_000_000_000,
+      nodeId: nodeFixture().id,
+      ports: [{
+        port: 8081,
+        windowSec: 60,
+        inFlight: 2,
+        requests: 9,
+        errors: 0,
+        timedRequests: 9,
+        decodeRequests: 9,
+        prefillRequests: 2,
+        decodeTpsPerStream: 112.4,
+        decodeTpsTotal: 118.9,
+        ttftP50Ms: 400,
+        ttftP95Ms: 900,
+        prefillTps: 8360,
+      }],
+    }));
+    const entry = store.getLlmLive(nodeFixture().id);
+    expect(entry?.ports[0]).toMatchObject({ port: 8081, inFlight: 2, decodeTpsTotal: 118.9, prefillTps: 8360 });
+    expect(entry?.updatedAt).toBe(new Date(1_760_000_000_000).toISOString());
+    store.stop();
+  });
+
+  it("keeps the previous live block when a frame is malformed (IR-326)", async () => {
+    const { store, es } = await startedStore([nodeFixture()]);
+    es.emit(JSON.stringify({
+      type: "llm-live",
+      serverTimeMs: 1,
+      nodeId: nodeFixture().id,
+      ports: [{ port: 8081, windowSec: 60, inFlight: 1, requests: 0, errors: 0, timedRequests: 0, decodeRequests: 0, prefillRequests: 0 }],
+    }));
+    expect(store.getLlmLive(nodeFixture().id)?.ports[0]?.inFlight).toBe(1);
+
+    es.emit(JSON.stringify({
+      type: "llm-live",
+      serverTimeMs: 2,
+      nodeId: nodeFixture().id,
+      ports: [{ port: 8081, windowSec: 60, inFlight: -3, requests: 0, errors: 0, timedRequests: 0, decodeRequests: 0, prefillRequests: 0 }],
+    }));
+    expect(store.getLlmLive(nodeFixture().id)?.ports[0]?.inFlight).toBe(1);
+    store.stop();
+  });
+
   it("tracks job start, streams changed progress lines into the feed, and settles", async () => {
     const nodeId = nodeFixture().id;
     const jobId = "00000000-0000-4000-8000-000000000010";

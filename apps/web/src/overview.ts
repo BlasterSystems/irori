@@ -1,4 +1,4 @@
-import { DEFAULT_BASE_OVERHEAD_W, GB10_SYSTEM_ENVELOPE_W, type AnalyticsPoint, type AnalyticsSeries, type HardwareSnapshot, type LlmPortSnapshot, type SseEvent, type UsageRange } from "@irori/core";
+import { DEFAULT_BASE_OVERHEAD_W, GB10_SYSTEM_ENVELOPE_W, type AnalyticsPoint, type AnalyticsSeries, type HardwareSnapshot, type LlmLivePort, type LlmPortSnapshot, type SseEvent, type UsageLiveResponse, type UsageRange } from "@irori/core";
 import { jobLabel } from "./jobs";
 import type { LlmHistoryPoint } from "./api";
 import { fmtBucket, lensChart, type LensChart } from "./analytics";
@@ -102,10 +102,18 @@ export interface HeroStateView {
  * whether or not it publishes metrics. `setupStatus` is null for an engine
  * no setup owns, which is a hero only once detected.
  */
-export function heroStateView(s: { stale: boolean; setupStatus: string | null; detected: boolean }): HeroStateView | null {
+export function heroStateView(s: { stale: boolean; setupStatus: string | null; detected: boolean; ringLent?: boolean }): HeroStateView | null {
   if (s.stale) return { cls: "chip--warn", dot: "dot--warn", label: "OFFLINE" };
   if (s.setupStatus === "starting" || !s.detected) return { cls: "", dot: "dot--run", label: "starting" };
+  // IR-328: dsgb10 lent its ring to a development job — a real serving state
+  // (requests queue up to the hold limit), not a probe failure.
+  if (s.ringLent === true) return { cls: "chip--warn", dot: "dot--warn", label: "ring lent" };
   return null;
+}
+
+/** IR-328: the dsgb10 ring-lent flag from a port snapshot's engineMeta. */
+export function ringLentFromMeta(meta: Record<string, unknown> | null | undefined): boolean {
+  return meta?.ringLent === true;
 }
 
 /** The backend word in the hero meta line. The probe's last detection step
@@ -121,26 +129,48 @@ export function heroBackendLabel(backend: string, detected: boolean, engineMetri
 
 /** One line on the card for a detected engine that publishes no metrics, so
  *  the empty tiles read as "not available" rather than "still loading". */
-export function heroMetricsNote(s: { stale: boolean; detected: boolean; engineMetrics: boolean; captured?: boolean }): string | null {
+export function heroMetricsNote(s: { stale: boolean; detected: boolean; engineMetrics: boolean; source?: HeroSource }): string | null {
   if (s.stale || !s.detected || s.engineMetrics) return null;
-  return s.captured === true
-    ? `no engine metrics · decode and TTFT p95 from captured requests, last ${HERO_CAPTURED_RANGE}`
-    : "no engine metrics";
+  if (s.source === "live") return `no engine metrics · live from captured requests · ${HERO_CAPTURED_WINDOW_S} s window`;
+  if (s.source === "captured") return `no engine metrics · decode and TTFT from captured requests · ${HERO_CAPTURED_WINDOW_S} s window`;
+  return "no engine metrics";
 }
 
-// ─── IR-321: captured requests stand in for missing engine metrics ──────────
+// ─── IR-321/324: captured requests stand in for missing engine metrics ──────
 
-/** The hero's captured window: the shortest the usage API offers, so the
- *  stand-in for a live decode speed stays recent. */
-export const HERO_CAPTURED_RANGE: UsageRange = "1h";
+/** IR-324: the hero's live window — short enough to read as "now". */
+export const HERO_CAPTURED_WINDOW_S = 60;
 
 /** Captured-request figures a metrics-less hero can show, for the model they
  *  were fetched for. */
 export interface CapturedHero {
   model: string | null;
   requests: number;
-  decodeTps: number | null;
+  /** Requests that carried TTFT — the percentile denominator. */
+  timedRequests: number;
+  windowSec: number;
+  fetchedAtMs: number;
+  /** Token-weighted mean of per-request decode rates. */
+  decodeTpsPerStream: number | null;
+  /** Σ completion tokens / window — the endpoint's aggregate rate. */
+  decodeTpsTotal: number | null;
+  ttftP50Ms: number | null;
   ttftP95Ms: number | null;
+}
+
+/** IR-324: one `/usage/live` response → the hero's stand-in figures. */
+export function capturedHeroFromLive(res: UsageLiveResponse, model: string | null, fetchedAtMs: number): CapturedHero {
+  return {
+    model,
+    requests: res.requests,
+    timedRequests: res.timedRequests,
+    windowSec: res.windowSec,
+    fetchedAtMs,
+    decodeTpsPerStream: res.decodeTpsPerStream,
+    decodeTpsTotal: res.decodeTpsTotal,
+    ttftP50Ms: res.ttftP50Ms,
+    ttftP95Ms: res.ttftP95Ms,
+  };
 }
 
 /** The usage API's ranges are coarser than the Overview's: each Overview
@@ -165,16 +195,187 @@ export function capturedRangeLabel(r: UsageRange): string {
   return OVERVIEW_RANGES.find((o) => o.value === r)?.label ?? r;
 }
 
-/** Decode and TTFT p95 from captured requests for an engine that reports no
+/** Decode and TTFT from captured requests for an engine that reports no
  *  metrics of its own. Returned untouched when the engine has metrics (the
  *  probe always wins; the sources are never mixed), when the figures belong
  *  to another model (the engine swapped models), or when the captured
- *  requests carry neither figure. */
+ *  requests carry neither figure. The Decode tile's primary value is the
+ *  endpoint's aggregate rate in every source (IR-327); the per-stream mean
+ *  rides the sub-label. */
 export function heroWithCaptured(h: HeroData, c: CapturedHero | null): HeroData {
   if (engineReportsMetrics(h) || c === null || c.requests === 0) return h;
   if (c.model !== h.model) return h;
-  if (c.decodeTps === null && c.ttftP95Ms === null) return h;
-  return { ...h, decodeTps: c.decodeTps, ttftP95Ms: c.ttftP95Ms };
+  const decode = c.decodeTpsTotal ?? c.decodeTpsPerStream;
+  if (decode === null && c.ttftP95Ms === null) return h;
+  return { ...h, decodeTps: decode, ttftP95Ms: c.ttftP95Ms };
+}
+
+/** IR-324: Decode tile sub-label for captured values: window, sample size
+ *  and age once it is old enough to matter. */
+export function capturedSubLabel(c: CapturedHero, nowMs: number): string {
+  const ageS = Math.max(0, Math.round((nowMs - c.fetchedAtMs) / 1000));
+  const age = ageS >= 15 ? ` · ${ageS} s ago` : "";
+  return `captured · ${c.windowSec} s · ${c.requests} req${age}`;
+}
+
+/** IR-324: TTFT tile sub-label — both percentiles and the sample size. */
+export function capturedTtftSub(c: CapturedHero): string | null {
+  if (c.ttftP50Ms === null && c.ttftP95Ms === null) return null;
+  const parts: string[] = [];
+  if (c.ttftP50Ms !== null) parts.push(`p50 ${Math.round(c.ttftP50Ms)} ms`);
+  if (c.ttftP95Ms !== null) parts.push(`p95 ${Math.round(c.ttftP95Ms)} ms`);
+  parts.push(`n ${c.timedRequests}`);
+  return parts.join(" · ");
+}
+
+/** IR-324: usage-SSE refreshes are throttled — at most one per `minMs`. */
+export function capturedRefreshDue(lastMs: number, nowMs: number, minMs = 2000): boolean {
+  return nowMs - lastMs >= minMs;
+}
+
+// ─── IR-327: hero tile view model ───────────────────────────────────────────
+
+/** Where the hero's figures come from, in precedence order. */
+export type HeroSource = "engine" | "live" | "captured" | "none";
+
+/** One hero's tile values and sub-labels. Nulls render as "—"; sub-labels
+ *  name the source and window so a value never reads as engine truth when
+ *  it is an estimate. */
+export interface HeroTiles {
+  source: HeroSource;
+  decode: number | null;
+  decodeSub: string | null;
+  prefill: number | null;
+  prefillSub: string | null;
+  /** null → the tile renders "—" (no data), never a guessed zero. */
+  queue: string | null;
+  queueSub: string;
+  kvPct: number | null;
+  ttft: number | null;
+  ttftSub: string | null;
+  showTtft: boolean;
+  itl: number | null;
+  showItl: boolean;
+}
+
+export interface HeroTilesInput {
+  /** The final hero (captured values already folded in). */
+  hero: HeroData;
+  /** The probe's own reading — captured values never count (IR-321). */
+  engineMetrics: boolean;
+  live: LlmLivePort | null;
+  captured: CapturedHero | null;
+  peak: { granularity: string; peak: number } | null;
+  nowMs: number;
+}
+
+/** True when the live block has anything to say (an all-null block from an
+ *  idle proxy is not a source). */
+function liveHasData(live: LlmLivePort): boolean {
+  return (
+    live.inFlight > 0 ||
+    live.requests > 0 ||
+    live.decodeTpsTotal !== null ||
+    live.ttftP95Ms !== null ||
+    live.prefillTps !== null
+  );
+}
+
+/** The hero's tiles for every source. Engine metrics always win; the live
+ *  proxy block is next; captured history is the fallback. Sources are never
+ *  mixed inside one tile. */
+export function heroTiles(input: HeroTilesInput): HeroTiles {
+  const { hero, engineMetrics, live, captured, peak, nowMs } = input;
+  const source: HeroSource = engineMetrics
+    ? "engine"
+    : live !== null && liveHasData(live)
+      ? "live"
+      : captured !== null && captured.requests > 0
+        ? "captured"
+        : "none";
+
+  let decode: number | null = null;
+  let decodeSub: string | null = null;
+  let prefill: number | null = null;
+  let prefillSub: string | null = null;
+  let queue: string | null = null;
+  let queueSub = "queue";
+  let kvPct: number | null = null;
+  let ttft: number | null = null;
+  let ttftSub: string | null = null;
+  let itl: number | null = null;
+
+  if (source === "engine") {
+    decode = hero.decodeTps;
+    decodeSub = peak !== null ? peakSubLabel(peak.granularity, peak.peak) : null;
+    prefill = hero.prefillTps;
+    prefillSub = hero.cacheHitPct !== null ? `cache hit ${Math.round(hero.cacheHitPct)}%` : null;
+    if (hasQueueData(hero)) {
+      queue = formatQueue(hero.queueRunning, hero.queueWaiting);
+      queueSub = queueSubLabel(hero);
+    }
+    kvPct = hero.kvCachePct;
+    ttft = hero.ttftP95Ms;
+    ttftSub = hero.e2eP95Ms !== null ? `E2E ${Math.round(hero.e2eP95Ms)} ms` : null;
+    itl = hero.itlP95Ms;
+  } else if (source === "live") {
+    // Aggregate endpoint rate primary (the probe's own semantics); the
+    // per-stream mean and the observed lane count ride the sub-label.
+    decode = live!.decodeTpsTotal;
+    const parts: string[] = [`${live!.inFlight} in flight`];
+    if (live!.decodeTpsPerStream !== null) parts.push(`${Math.round(live!.decodeTpsPerStream)} per stream`);
+    decodeSub = parts.join(" · ");
+    prefill = live!.prefillTps;
+    prefillSub = live!.prefillTps !== null ? `est · ${live!.prefillRequests} req` : null;
+    queue = String(live!.inFlight);
+    queueSub = "in flight";
+    ttft = live!.ttftP95Ms;
+    if (live!.ttftP50Ms !== null || live!.ttftP95Ms !== null) {
+      const t: string[] = [];
+      if (live!.ttftP50Ms !== null) t.push(`p50 ${Math.round(live!.ttftP50Ms)} ms`);
+      if (live!.ttftP95Ms !== null) t.push(`p95 ${Math.round(live!.ttftP95Ms)} ms`);
+      t.push(`n ${live!.timedRequests}`);
+      ttftSub = t.join(" · ");
+    }
+  } else if (source === "captured") {
+    decode = hero.decodeTps; // the aggregate rate folded in by heroWithCaptured
+    decodeSub = captured !== null ? capturedSubLabel(captured, nowMs) : null;
+    ttft = hero.ttftP95Ms;
+    ttftSub = captured !== null ? capturedTtftSub(captured) : null;
+  }
+  return {
+    source,
+    decode,
+    decodeSub,
+    prefill,
+    prefillSub,
+    queue,
+    queueSub,
+    kvPct,
+    ttft,
+    ttftSub,
+    showTtft: ttft !== null || (source === "engine" && hero.e2eP95Ms !== null),
+    itl,
+    showItl: source === "engine" && hero.itlP95Ms !== null,
+  };
+}
+
+function hasQueueData(h: HeroData): boolean {
+  return h.queueRunning !== null || h.queueWaiting !== null;
+}
+
+function formatQueue(running: number | null, waiting: number | null): string {
+  const parts: string[] = [];
+  if (running !== null) parts.push(String(Math.round(running)));
+  if (waiting !== null) parts.push(String(Math.round(waiting)));
+  return parts.join(" · ");
+}
+
+function queueSubLabel(h: HeroData): string {
+  const parts: string[] = [];
+  if (h.queueRunning !== null) parts.push("running");
+  if (h.queueWaiting !== null) parts.push("waiting");
+  return parts.join(" · ");
 }
 
 /** Highest decode tok/s in the window (the hero's "peak" sub-label). */

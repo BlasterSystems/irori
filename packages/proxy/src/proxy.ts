@@ -8,6 +8,7 @@ import {
 } from "@irori/core";
 import type { BodyRetention, UsageRequest } from "@irori/core";
 import { bearerKeyHash } from "./identity.js";
+import { computeLiveStats, pushLiveRecord, pruneLiveRecords, type LiveRecord, type LiveStats } from "./live.js";
 
 /**
  * Capture proxy (M8, ADR-0008): a raw byte pipe in front of a loopback
@@ -60,6 +61,12 @@ export class CaptureProxy {
   };
   private server: Server | null = null;
   private readonly sockets = new Set<Socket>();
+  /** IR-325: completed captures in the live ring (bounded, pruned on read). */
+  private readonly liveRecords: LiveRecord[] = [];
+  /** IR-325: open captured requests by capture id → start time (in-flight
+   *  count). Keyed by id, not timestamp: two captures can start in the same
+   *  millisecond, and the first completion must not close the other's slot. */
+  private readonly liveActive = new Map<string, number>();
 
   constructor(options: CaptureProxyOptions) {
     this.opts = {
@@ -87,6 +94,13 @@ export class CaptureProxy {
 
   get listenPort(): number {
     return this.opts.listenPort;
+  }
+
+  /** IR-325: realtime figures for this port; probe GETs are never counted. */
+  liveStats(windowMs = 60_000): LiveStats {
+    const now = Date.now();
+    pruneLiveRecords(this.liveRecords, now);
+    return computeLiveStats(this.liveRecords, windowMs, now, [...this.liveActive.values()]);
   }
 
   /** Binds synchronously once the promise resolves; throws on EADDRINUSE. */
@@ -153,6 +167,7 @@ export class CaptureProxy {
           retry: parseIroriRetryHeader(req.headers["x-irori-retry"]),
         })
       : null;
+    if (capture !== null) this.liveActive.set(capture.id, capture.startedAtMs);
 
     const headers: Record<string, string | string[] | undefined> = {};
     for (const [key, value] of Object.entries(req.headers)) {
@@ -248,9 +263,11 @@ export class CaptureProxy {
   /** Fail-open: a throwing sink or parser never affects traffic. */
   private emit(capture: Capture | null, req: IncomingMessage): void {
     if (capture === null) return;
+    this.liveActive.delete(capture.id);
     try {
       const event = capture.finish();
       if (event !== null) {
+        this.recordLive(event);
         // IRI-039/IR-116: the client's W3C trace context rides on the event so
         // the agent's OTLP exporter can parent the GenAI span from it. The
         // headers are already forwarded upstream verbatim (not hop-by-hop).
@@ -266,6 +283,18 @@ export class CaptureProxy {
     } catch (err) {
       this.opts.log(`capture finish failed (ignored): ${msg(err)}`);
     }
+  }
+  /** IR-325: one completed capture → the live ring (never blocks traffic). */
+  private recordLive(event: UsageRequest): void {
+    pushLiveRecord(this.liveRecords, {
+      atMs: Date.now(),
+      startedAtMs: event.ts,
+      ttftMs: event.ttftMs,
+      decodeTps: event.decodeTps,
+      completionTokens: event.completionTokens ?? 0,
+      computedPromptTokens: Math.max(0, (event.promptTokens ?? 0) - (event.cachedTokens ?? 0)),
+      failed: event.error !== null || (event.status !== null && event.status >= 400),
+    });
   }
 }
 

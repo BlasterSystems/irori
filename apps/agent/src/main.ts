@@ -12,7 +12,7 @@ import { applyDockerLogRotation, auditHygiene, cleanHygiene } from "./hygiene.js
 import { buildInventory, resolveCacheHome, resolveLocalUser } from "./inventory.js";
 import { runNasDeleteApply, runNasDeleteBatch } from "./delete-preflight.js";
 import { runPruneCleanupQuarantine, runQuarantinePrune, runStagingTreeAudit } from "./staging-trees.js";
-import { hygieneCleanParamsSchema, recipeInstallParamsSchema, type HardwareSnapshot, type HygieneAudit } from "@irori/core";
+import { hygieneCleanParamsSchema, recipeInstallParamsSchema, type HardwareSnapshot, type HygieneAudit, type LlmLivePort } from "@irori/core";
 import { JobManager, reconcileOrphanedJobs } from "./jobs.js";
 import { SetupDriver, type SetupCaptureHooks } from "./setups.js";
 import { MAX_USAGE_BATCH, MAX_LOG_BATCH } from "@irori/core";
@@ -34,6 +34,9 @@ function fail(message: string): never {
   logger.fatal(message);
   process.exit(1);
 }
+
+/** IR-326: the capture-proxy live window — matches the web hero's 60 s. */
+const LLM_LIVE_WINDOW_MS = 60_000;
 
 async function run(): Promise<void> {
   const config = loadConfig();
@@ -405,6 +408,19 @@ async function run(): Promise<void> {
         return raw.map((snap) => withProvenance(snap, listeners, driver, process.pid, agentStartTicks));
       })(),
     onLlmConfig: mergeLlmConfig,
+    // IR-325/326: the capture proxy owns the only realtime view of a
+    // metrics-less engine; its figures ride the probe cadence per port.
+    collectLlmLive: () => {
+      const out: LlmLivePort[] = [];
+      for (const probe of probes.all()) {
+        if (probe.host !== "127.0.0.1") continue;
+        for (const proxy of proxies.values()) {
+          if (proxy.listenPort !== probe.port) continue;
+          out.push({ port: probe.port, host: probe.host, ...proxy.liveStats(LLM_LIVE_WINDOW_MS) });
+        }
+      }
+      return out;
+    },
     onJobRequest: (jobId, kind, params) => {
       if (!jobs.start(jobId, kind, params)) {
         transport.sendAgentServer({

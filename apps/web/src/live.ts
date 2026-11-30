@@ -2,9 +2,11 @@ import { computed, reactive, ref } from "vue";
 import type { ComputedRef, Ref } from "vue";
 import {
   llmEventSchema,
+  llmLiveEventSchema,
   sseEventSchema,
   type HardwareSnapshot,
   type HealthFinding,
+  type LlmLivePort,
   type LlmPortSnapshot,
   type LogUpdateEvent,
   type NetRatesEvent,
@@ -23,6 +25,13 @@ const USAGE_LATEST_CAP = 50;
 export interface LlmEntry {
   ports: LlmPortSnapshot[];
   /** Server receive time of the probe, ISO. */
+  updatedAt: string;
+}
+
+/** IR-326: latest capture-derived live block per node (ephemeral SSE). */
+export interface LlmLiveEntry {
+  ports: LlmLivePort[];
+  /** Server receive time of the frame, ISO. */
   updatedAt: string;
 }
 
@@ -61,6 +70,8 @@ export interface LiveStore {
   snapshotAt: Map<string, number>;
   /** Latest LLM probe per node (id → entry), from SSE llm events. */
   llm: Map<string, LlmEntry>;
+  /** IR-326: latest capture-derived live block per node (ephemeral SSE). */
+  llmLive: Map<string, LlmLiveEntry>;
   /** Latest bench frame per run id, from SSE bench events (M6). */
   benches: Map<string, BenchLive>;
   /** IRI-164: latest live fabric-rate frame per node (only while a live lease runs). */
@@ -87,6 +98,8 @@ export interface LiveStore {
   refreshFindings(): Promise<void>;
   /** Latest LLM entry for a node, null when no probe has arrived yet. */
   getLlm(nodeId: string): LlmEntry | null;
+  /** IR-326: latest live block for a node, null when none has arrived yet. */
+  getLlmLive(nodeId: string): LlmLiveEntry | null;
   /** ms since the last SSE frame arrived (refreshed by a tick), null before the first event. */
   lastEventAgeMs: Ref<number | null>;
   /** True while the EventSource is in the OPEN state. */
@@ -121,6 +134,8 @@ export function createLiveStore(options: LiveStoreOptions = {}): LiveStore {
   const snapshots = reactive(new Map<string, HardwareSnapshot>());
   const snapshotAt = reactive(new Map<string, number>());
   const llm = reactive(new Map<string, LlmEntry>());
+  /** IR-326: latest capture-derived live block per node (ephemeral). */
+  const llmLive = reactive(new Map<string, LlmLiveEntry>());
   const benches = reactive(new Map<string, BenchLive>());
   const netRates = reactive(new Map<string, NetRatesLive>());
   const netTestPulse = ref<NetworkTestEvent | null>(null);
@@ -165,6 +180,18 @@ export function createLiveStore(options: LiveStoreOptions = {}): LiveStore {
       llm.set(llmEvt.data.nodeId, {
         ports: llmEvt.data.ports,
         updatedAt: new Date(llmEvt.data.serverTimeMs).toISOString(),
+      });
+      return;
+    }
+    // IR-326: the live block ships on its own ephemeral frame — parse it the
+    // same way, because older cores' SSE union does not carry the type.
+    const llmLiveEvt = llmLiveEventSchema.safeParse(parsed);
+    if (llmLiveEvt.success) {
+      lastEventAtMs.value = now();
+      lastEventAgeMs.value = 0;
+      llmLive.set(llmLiveEvt.data.nodeId, {
+        ports: llmLiveEvt.data.ports,
+        updatedAt: new Date(llmLiveEvt.data.serverTimeMs).toISOString(),
       });
       return;
     }
@@ -432,6 +459,10 @@ export function createLiveStore(options: LiveStoreOptions = {}): LiveStore {
     return llm.get(nodeId) ?? null;
   }
 
+  function getLlmLive(nodeId: string): LlmLiveEntry | null {
+    return llmLive.get(nodeId) ?? null;
+  }
+
   function stop(): void {
     stopped = true;
     connected.value = false;
@@ -451,6 +482,7 @@ export function createLiveStore(options: LiveStoreOptions = {}): LiveStore {
     snapshots,
     snapshotAt,
     llm,
+    llmLive,
     benches,
     netRates,
     netTestPulse,
@@ -460,6 +492,7 @@ export function createLiveStore(options: LiveStoreOptions = {}): LiveStore {
     logPulse,
     findings,
     getLlm,
+    getLlmLive,
     lastEventAgeMs,
     connected,
     sortedNodes,

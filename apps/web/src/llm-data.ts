@@ -22,6 +22,7 @@ const BACKEND_LABELS: Record<LlmBackend, string> = {
   lmstudio: "LM Studio",
   ollama: "Ollama",
   ds4: "ds4",
+  dsgb10: "dsgb10",
   unknown: "unknown",
 };
 

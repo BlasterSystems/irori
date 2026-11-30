@@ -42,6 +42,12 @@ describe("event feed", () => {
     expect(events.map((e) => e.type)).toEqual(["node-online", "thermal"]);
   });
 
+  it("skips llm-live frames (IR-326)", () => {
+    const feed = createEventFeed(createSseHub({ heartbeatMs: 0 }), 10);
+    feed.send({ type: "llm-live", serverTimeMs: 5, nodeId: randomUUID(), ports: [] });
+    expect(feed.recent()).toEqual([]);
+  });
+
   it("bounds the ring at cap (drop oldest)", () => {
     const feed = createEventFeed(createSseHub({ heartbeatMs: 0 }), 3);
     for (let i = 0; i < 5; i++) feed.send(onlineEvent(i));

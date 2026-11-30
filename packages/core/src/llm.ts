@@ -10,6 +10,8 @@ export const LLM_BACKENDS = [
   "lmstudio",
   "ollama",
   "ds4",
+  // IR-328: the pico-dgx-ds4 front-end (dsfront) — owned_by "dsgb10".
+  "dsgb10",
   "unknown",
 ] as const;
 
@@ -115,6 +117,52 @@ export const llmEventSchema = z.object({
 });
 
 export type LlmEvent = z.infer<typeof llmEventSchema>;
+
+/* ── IR-325/326: ephemeral capture-derived live figures ───────────────────── */
+
+/**
+ * One port's live figures from the agent's capture proxy (IR-325). Ephemeral:
+ * never persisted, never rolled up, never journaled (the net-rates rule).
+ * Nulls mean "no sample in the window", never zero.
+ */
+export const llmLivePortSchema = z.object({
+  port: z.number().int().positive(),
+  host: z.string().min(1).default("127.0.0.1"),
+  windowSec: z.number().int().positive(),
+  inFlight: z.number().int().nonnegative(),
+  requests: z.number().int().nonnegative(),
+  errors: z.number().int().nonnegative(),
+  /** Requests that carried TTFT — the percentile denominator. */
+  timedRequests: z.number().int().nonnegative(),
+  /** Requests that carried a decode rate — the per-stream denominator. */
+  decodeRequests: z.number().int().nonnegative(),
+  /** Uncontended requests behind the prefill estimate. */
+  prefillRequests: z.number().int().nonnegative(),
+  decodeTpsPerStream: z.number().nonnegative().nullable().default(null),
+  decodeTpsTotal: z.number().nonnegative().nullable().default(null),
+  ttftP50Ms: z.number().nonnegative().nullable().default(null),
+  ttftP95Ms: z.number().nonnegative().nullable().default(null),
+  prefillTps: z.number().nonnegative().nullable().default(null),
+});
+export type LlmLivePort = z.infer<typeof llmLivePortSchema>;
+
+/** Agent → server: the agent's capture-proxy live block, at the probe cadence. */
+export const llmLiveMsgSchema = z.object({
+  type: z.literal("llm-live"),
+  schemaVersion: z.number().int().nonnegative(),
+  agentVersion: z.string().min(1),
+  ports: z.array(llmLivePortSchema),
+});
+export type LlmLiveMsg = z.infer<typeof llmLiveMsgSchema>;
+
+/** Server → browser event (SSE only). */
+export const llmLiveEventSchema = z.object({
+  type: z.literal("llm-live"),
+  serverTimeMs: z.number(),
+  nodeId: z.string().uuid(),
+  ports: z.array(llmLivePortSchema),
+});
+export type LlmLiveEvent = z.infer<typeof llmLiveEventSchema>;
 
 export const MAX_ENGINE_API_KEY_LENGTH = 512;
 

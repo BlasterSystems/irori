@@ -17,7 +17,7 @@ import { isHistoryRange, type HistoryResponse, type HistoryRange } from "./histo
 import { type AnalyticsService } from "./analytics.js";
 import { type CleanupService } from "./cleanup-service.js";
 import { inventoryStale, type InventoryService } from "./inventory-service.js";
-import { analyticsLensSchema, analyticsRangeSchema, usageCostGroupBySchema, usageRangeSchema, type UsageRange } from "@irori/core";
+import { analyticsLensSchema, analyticsRangeSchema, usageCostGroupBySchema, usageLiveQuerySchema, usageRangeSchema, type UsageRange } from "@irori/core";
 import { energyCostPutSchema, tokenCostPutSchema, modelPricePutSchema, modelctlPinPutSchema, type EnergyCost, type TokenCost, type ModelctlPinResponse, type ModelPricesResponse } from "@irori/core";
 import type { CostService } from "./cost.js";
 import type { HealthService } from "./health.js";
@@ -916,6 +916,15 @@ export function createApp(deps: AppDeps): Express {
     const filters = usageFilters(req);
     if (filters === null) return res.status(400).json({ error: "unknown range" });
     res.json(await usage.overview(filters));
+  });
+
+  // IR-323: true short-window KPIs over raw rows (the card's "now" source).
+  app.get("/api/v1/usage/live", async (req, res) => {
+    const usage = requireUsage(res);
+    if (usage === null) return;
+    const parsed = usageLiveQuerySchema.safeParse(req.query);
+    if (!parsed.success) return sendZodError(res, parsed.error);
+    res.json(await usage.live(parsed.data));
   });
 
   // IRI-072: per-group cost rows (model|client|setup|day|node).

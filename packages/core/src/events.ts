@@ -1,10 +1,10 @@
 import { z } from "zod";
 import { netRatesEventSchema } from "./network.js";
 import { hardwareSnapshotSchema } from "./snapshot.js";
-import { llmEventSchema, type LlmEvent } from "./llm.js";
+import { llmEventSchema, llmLiveEventSchema, type LlmEvent, type LlmLiveEvent } from "./llm.js";
 import { usagePartMetaSchema, usageRequestSchema } from "./usage.js";
 
-export type { LlmEvent };
+export type { LlmEvent, LlmLiveEvent };
 
 /**
  * Server → browser event hub (SSE, GET /api/v1/events). All events carry a
@@ -192,6 +192,9 @@ export const sseEventSchema = z.discriminatedUnion("type", [
   nodeStatusEventSchema,
   heartbeatEventSchema,
   llmEventSchema,
+  // IR-326: capture-derived live figures (ephemeral; excluded from the
+  // feed ring and the journal — they have no durable home).
+  llmLiveEventSchema,
   setupStateEventSchema,
   setupTransferEventSchema,
   setupLogEventSchema,
