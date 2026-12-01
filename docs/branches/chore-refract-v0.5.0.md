@@ -44,6 +44,7 @@ The agent process (skills, `AGENTS.md`, process docs) comes from refract. This b
 
 ## Changelog
 
+- 2026-12-01: `.refract.md` records only the canonical source URL, without the local clone path, so the `refract` skill's source check matches it.
 - 2026-12-01: Second review: `docs/CONFIGURATION.md` no longer says both turn-end hooks are removed. It describes the omp background hook and its timeout caveat, and its PLATFORM_SUPPORT link points to the renamed v0.5.0 heading. Fixed a missing full stop in this document.
 - 2026-12-01: Review fixes: the PR template, CONTRIBUTING and PLAN now use the `IR-<number>` prefix (older `IRI-*` files are history); PLATFORM_SUPPORT notes that the omp hook's 120 s timeout can give a false "timed out" when the agent runs `pnpm test` at the same time; this document no longer names platform folders.
 - 2026-12-01: Upgraded refract v0.4.0 → v0.5.0: IR ticket convention, omp background test hook, adversarial-reviewer subagent, updated skills and docs, `.refract.md` format 1.
