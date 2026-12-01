@@ -15,7 +15,7 @@ The skill has two modes:
 
 ## Install
 
-The skill is never generated or auto-installed. Install on demand:
+Refract never installs this skill. Install on demand:
 
 ```bash
 npx skills add https://github.com/cloudflare/security-audit-skill --skill security-audit
@@ -33,7 +33,7 @@ If the skill is not installed, every moment below falls back to the `security-ch
 |---|---|---|
 | Security question during steps 1–6 | Guidance | Current task |
 | Security-sensitive review in step 6 | Guidance, focused agents allowed | Current diff |
-| Release gate in step 7 | Full audit, `quick` profile | Diff between the last release ref and HEAD |
+| Release gate in step 8 | Full audit, `quick` profile | Diff between the last release ref and HEAD |
 | Epic or milestone boundary | Full audit, `standard` or `deep` | Whole target |
 
 Full audits are expensive and never per-change: one run finds roughly half of what repeated runs find, and runs are additive because reruns read prior coverage ledgers and findings to target gaps. Never describe one run as complete coverage.

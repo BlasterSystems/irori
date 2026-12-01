@@ -7,7 +7,7 @@ Optional integrations with two MIT-licensed planning skills, used at step 2 (Pla
 
 ## Install
 
-The skills are never generated or auto-installed. Install on demand:
+Refract never installs these skills. Install on demand:
 
 ```bash
 npx skills add addyosmani/agent-skills --skill planning-and-task-breakdown

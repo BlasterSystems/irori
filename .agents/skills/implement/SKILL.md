@@ -5,7 +5,7 @@ description: Implement one ticket or task end to end - task file, readiness gate
 
 # Implement a Ticket
 
-Implement the requested ticket or task following `docs/DEVELOPMENT_PROCESS.md`. This skill is the executable form of that process for one unit of work. When they disagree, the process document wins, unless it predates the skill workflow (no "Skill workflow" section); then follow this skill and point the user to the newer process seed.
+Implement the requested ticket or task following `docs/DEVELOPMENT_PROCESS.md`. This skill is the executable form of that process for one unit of work. When they disagree, the process document wins, unless it predates the skill workflow (no "Skill workflow" section); then follow this skill and suggest the user update the process document with the `refract` skill.
 
 ## Phase 0: Resolve the work item
 
@@ -24,7 +24,7 @@ Resolve the ticket key and tracker the same way as the `research` skill: explici
 9. **Tests** for every behaviour change, following project conventions and coverage gates.
 10. **Validate**: the `process-check` skill, the configured test and build commands, and the `docs-check` skill.
 11. **Security check**: apply the `security-check` skill to the diff. Fix every CRITICAL finding before committing.
-    Then get an independent adversarial review of the diff with the `quality-review` skill, run in a fresh read-only context. Resolve every `BLOCK` finding.
+    Then get an independent adversarial review of the diff with the `quality-review` skill, run in a fresh read-only context. Resolve every `BLOCK` finding. If resolving findings changed any file, run steps 10 and 11's `security-check` again before committing.
 12. **Review section** in the task file: summary, decisions, limitations, deploy notes, validation evidence.
     **Version:** when the change ships behaviour, bump the lockstep SemVer version and add the `CHANGELOG.md` entry, per the versioning rule in `docs/RELEASING.md` (fix → PATCH, feature → MINOR, incompatible → MAJOR). Bump once per pull request, above the version on `main`. Docs-, test- and process-only changes do not bump.
 13. **Commit** with the `commit` skill on the feature branch. For an epic run, commit once per finished ticket on one branch; never batch several tickets into one commit.
