@@ -67,7 +67,7 @@ Describe the required outcome.
 
 ## Validation evidence
 
-- Configuration validation:
+- Process check:
 - Tests:
 - Build:
 - Documentation check:
