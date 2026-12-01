@@ -21,7 +21,7 @@ function report(local: Cache[]): NodeInventory {
   return { generatedAtMs: 1, store: null, local, versions: null, updates: null } as NodeInventory;
 }
 
-const SPARK: ProvisionerNode = { kind: "spark", cacheUser: "piresbruno" };
+const SPARK: ProvisionerNode = { kind: "spark", cacheUser: "alice" };
 const NAS: ProvisionerNode = { kind: "nas", cacheUser: null };
 
 describe("needsProvisioning", () => {
@@ -35,10 +35,10 @@ describe("needsProvisioning", () => {
   });
 
   it("is true for a missing or below-pin modelctl, false once converged", () => {
-    expect(needsProvisioning(report([cache("piresbruno", null)]), SPARK, "0.25.0")).toBe(true);
-    expect(needsProvisioning(report([cache("piresbruno", "0.24.0")]), SPARK, "0.25.0")).toBe(true);
-    expect(needsProvisioning(report([cache("piresbruno", "0.25.0")]), SPARK, "0.25.0")).toBe(false);
-    expect(needsProvisioning(report([cache("piresbruno", "0.24.0")]), SPARK, null)).toBe(false);
+    expect(needsProvisioning(report([cache("alice", null)]), SPARK, "0.25.0")).toBe(true);
+    expect(needsProvisioning(report([cache("alice", "0.24.0")]), SPARK, "0.25.0")).toBe(true);
+    expect(needsProvisioning(report([cache("alice", "0.25.0")]), SPARK, "0.25.0")).toBe(false);
+    expect(needsProvisioning(report([cache("alice", "0.24.0")]), SPARK, null)).toBe(false);
   });
 
   it("checks the agent user's row on a node without a cache user (NAS)", () => {
@@ -85,7 +85,7 @@ describe("createProvisioner", () => {
   });
 
   it("only ensures rsync on an online spark whose setup is complete", async () => {
-    const { provisioner, fake } = makeProvisioner({ inventory: report([cache("piresbruno", "0.25.0")]) });
+    const { provisioner, fake } = makeProvisioner({ inventory: report([cache("alice", "0.25.0")]) });
     await provisioner.onAgentOnline("n1");
     expect(kinds(fake)).toEqual(["ensure-rsync"]);
   });
@@ -97,7 +97,7 @@ describe("createProvisioner", () => {
   });
 
   it("reads the inventory on a cache-user change", async () => {
-    const { provisioner, fake } = makeProvisioner({ inventory: report([cache("piresbruno", "0.25.0")]) });
+    const { provisioner, fake } = makeProvisioner({ inventory: report([cache("alice", "0.25.0")]) });
     await provisioner.onCacheUserChanged("n1");
     expect(kinds(fake)).toEqual(["models-inventory"]);
   });
@@ -237,15 +237,15 @@ describe("autoProvisionModelctl (IR-272 changes)", () => {
 
   it("installs a missing binary even with no hub pin, but never upgrades without one", async () => {
     const { created, create } = recorder();
-    await autoProvisionModelctl(create, async () => null, "n1", report([cache("piresbruno", null), cache("root", "0.20.1")]));
-    expect(created).toEqual([{ kind: "modelctl-install", params: { user: "piresbruno" } }]);
+    await autoProvisionModelctl(create, async () => null, "n1", report([cache("alice", null), cache("root", "0.20.1")]));
+    expect(created).toEqual([{ kind: "modelctl-install", params: { user: "alice" } }]);
   });
 
   it("dispatches one auto-install per node and user per cooldown", async () => {
     const { created, create } = recorder();
     const attempts = new Map<string, number>();
     let t = 0;
-    const rep = report([cache("piresbruno", null)]);
+    const rep = report([cache("alice", null)]);
     await autoProvisionModelctl(create, async () => "0.25.0", "n1", rep, attempts, () => t);
     t = AUTO_INSTALL_COOLDOWN_MS - 1;
     await autoProvisionModelctl(create, async () => "0.25.0", "n1", rep, attempts, () => t);
@@ -267,7 +267,7 @@ describe("autoProvisionModelctl (IR-272 changes)", () => {
       return {} as JobRow;
     };
     const attempts = new Map<string, number>();
-    const rep = report([cache("piresbruno", null)]);
+    const rep = report([cache("alice", null)]);
     await autoProvisionModelctl(create, async () => "0.25.0", "n1", rep, attempts, () => 0);
     busy = false;
     await autoProvisionModelctl(create, async () => "0.25.0", "n1", rep, attempts, () => 0);
@@ -311,7 +311,7 @@ describe("node PATCH cache-user hook", () => {
   it("provisions after the config-update when the cache user is set or changed", async () => {
     const { app, fake, events } = makeApp();
     const { id } = await fake.store.create({ name: "dgx-4", kind: "spark", role: "head", host: "dgx-4.local" });
-    expect((await request(app).patch(`/api/v1/nodes/${id}`).send({ cacheUser: "piresbruno" })).status).toBe(200);
+    expect((await request(app).patch(`/api/v1/nodes/${id}`).send({ cacheUser: "alice" })).status).toBe(200);
     await settle();
     expect(events).toEqual([`config:${id}`, `provision:${id}`]);
     events.length = 0;
@@ -323,8 +323,8 @@ describe("node PATCH cache-user hook", () => {
   it("does not provision for an unchanged, cleared or unrelated patch, or an offline node", async () => {
     const { app, fake, events } = makeApp();
     const { id } = await fake.store.create({ name: "dgx-4", kind: "spark", role: "head", host: "dgx-4.local" });
-    await fake.store.patch(id, { cacheUser: "piresbruno" });
-    await request(app).patch(`/api/v1/nodes/${id}`).send({ cacheUser: "piresbruno" });
+    await fake.store.patch(id, { cacheUser: "alice" });
+    await request(app).patch(`/api/v1/nodes/${id}`).send({ cacheUser: "alice" });
     await request(app).patch(`/api/v1/nodes/${id}`).send({ cacheUser: null });
     await request(app).patch(`/api/v1/nodes/${id}`).send({ llmPorts: [8000] });
     await settle();
@@ -332,7 +332,7 @@ describe("node PATCH cache-user hook", () => {
 
     const offline = makeApp({ online: false });
     const node = await offline.fake.store.create({ name: "dgx-5", kind: "spark", role: "head", host: "dgx-5.local" });
-    await request(offline.app).patch(`/api/v1/nodes/${node.id}`).send({ cacheUser: "piresbruno" });
+    await request(offline.app).patch(`/api/v1/nodes/${node.id}`).send({ cacheUser: "alice" });
     await settle();
     // Offline: the hello re-evaluates (the configured user is not reported yet).
     expect(offline.events).toEqual([`config:${node.id}`]);

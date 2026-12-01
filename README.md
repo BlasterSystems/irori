@@ -140,7 +140,7 @@ nevertheless, it is built on top of ideas and products from:
 - **C. Michael Gibbs** — [MikeGibbsOnyx](https://github.com/MikeGibbsOnyx) —
   and **Nyx Voss** (Onyx AI Labs) — the macOS (darwin) SSH collectors in
   sparkDash, whose unit-collector pattern Irori's agent generalizes.
-- **[agentic-bootstrap](https://github.com/piresbruno/agentic-bootstrap)** —
+- **agentic-bootstrap** —
   the provider-neutral project bootstrap tool that generated this
   repository's scaffold (workspace layout, agent instructions, validation
   gates) via `agentic-bootstrap init --platform all`; the generated

@@ -23,7 +23,7 @@ import {
 export interface FabricAddr {
   iface: string;
   ip: string;
-  /** e.g. 10.100.112.0/24 */
+  /** e.g. 10.40.40.0/24 */
   subnet: string;
   /** IRI-168: the RoCE port bound to the interface (RDMA tests). */
   rdma?: { device: string; port: number } | null;
@@ -39,7 +39,7 @@ export interface NetTestDeps {
   rdmaGid?: (device: string, port: number, ip: string) => Promise<number | null>;
 }
 
-/** The IPv4-mapped GID string sysfs prints for an address, e.g. 0000:…:ffff:0a64:7002. */
+/** The IPv4-mapped GID string sysfs prints for an address, e.g. 0000:…:ffff:0a28:2802. */
 export function ipv4Gid(ip: string): string {
   const o = ip.split(".").map(Number);
   const hex = (a: number, b: number) => ((a << 8) | b).toString(16).padStart(4, "0");

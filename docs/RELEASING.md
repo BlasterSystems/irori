@@ -86,7 +86,7 @@ commits after v0.6.0) is a process violation.
 5. **Registry/deploy in a release:** a `v*` tag triggers
    `.github/workflows/release.yml` — amd64-only GHCR images for the server and
    agent roles plus the agent bundle, installer, systemd unit, and SHA256SUMS
-   release artifacts, built on the self-hosted runner (LXC 110; GitHub-hosted
+   release artifacts, built on the self-hosted runner (GitHub-hosted
    minutes are exhausted). Arm64 was dropped 2026-10-31 — the hub runs on x86,
    agents consume the arch-independent bundle via the hub, and no arm64 consumer
    exists; re-add `docker/setup-qemu-action` + `platforms: linux/amd64,linux/arm64`

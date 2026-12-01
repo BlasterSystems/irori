@@ -131,7 +131,7 @@ export const hardwareSnapshotSchema = z.object({
         driver: z.string().nullable().default(null),
         /** IRI-161: classification; null = old agent (the hub infers it). */
         kind: networkKindSchema.nullable().default(null),
-        /** IRI-161: assigned addresses with prefix length (v4 then v6), e.g. 10.100.112.2/24. */
+        /** IRI-161: assigned addresses with prefix length (v4 then v6), e.g. 10.40.40.2/24. */
         cidrs: z.array(z.string()).default([]),
         /** IRI-161: RDMA device bound to this netdev (RoCE on the CX7), null when none. */
         rdma: rdmaPortSchema.nullable().default(null),

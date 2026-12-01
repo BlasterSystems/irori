@@ -10,7 +10,7 @@
 
 ## Context
 
-The Overview serving hero must show decode, prefill, queue and TTFT for whatever engine answers a probed port. Engines that publish metrics (vLLM, TensorFold, SGLang, q27, ds4, …) are covered by the per-backend probe appliers (IRI-004). At the time of the original decision the DeepSeek-V4.1-Flash deployment (`dsgb10` + `dsfront`, `Picom-code/pico-dgx-ds4`) published no metrics surface — its HTTP API was exactly `/health`, `/v1/models` and `/v1/chat/completions` — so every probe field was null and IR-320/321 substituted captured-request values from a 1 h bucket window, refreshed on the 60 s card timer. The deployed fork (`piresbruno/pico-dgx-ds4`, main `bcab037`: upstream #39 + #49 + #2) now publishes a 13-series `tensorfold:` Prometheus endpoint on the same loopback port. The probe reads it; the probe ring backs the hero chart's 30 m tier (revised 2026-11-30, IR-335 — the chart follows the menu range). KV-pool usage, slots and latency histograms are still not published.
+The Overview serving hero must show decode, prefill, queue and TTFT for whatever engine answers a probed port. Engines that publish metrics (vLLM, TensorFold, SGLang, q27, ds4, …) are covered by the per-backend probe appliers (IRI-004). At the time of the original decision the DeepSeek-V4.1-Flash deployment (`dsgb10` + `dsfront`, `Picom-code/pico-dgx-ds4`) published no metrics surface — its HTTP API was exactly `/health`, `/v1/models` and `/v1/chat/completions` — so every probe field was null and IR-320/321 substituted captured-request values from a 1 h bucket window, refreshed on the 60 s card timer. The deployed fork (an operator fork of `Picom-code/pico-dgx-ds4`, main `bcab037`: upstream #39 + #49 + #2) now publishes a 13-series `tensorfold:` Prometheus endpoint on the same loopback port. The probe reads it; the probe ring backs the hero chart's 30 m tier (revised 2026-11-30, IR-335 — the chart follows the menu range). KV-pool usage, slots and latency histograms are still not published.
 
 The capture proxy already sees every request and every streamed token on the node, in the agent process, and the engine logs per-request timings only to stdout that never reaches the hub (the recipe daemonizes the engine).
 
@@ -100,5 +100,5 @@ dsfront publishes the `tensorfold:` family (contract below). Irori's `dsgb10` ap
 - IR-335 / `tasks/research-overview-hero-chart-range.md` (the range-aware chart revision)
 - Epic IR-322 (stories IR-323…IR-329)
 - ADR-0008 (capture proxy), ADR-0021 (ephemeral SSE rule), ADR-0026/0027/0028 (probe ownership and provenance)
-- `piresbruno/pico-dgx-ds4` fork #1 (upstream #39 + #49) and #2 (TPOT), main `bcab037`; `ds41f-4xgx10-switchless/docs/operations.md` (the `tensorfold:` table), `frontend/src/server.rs` (the exposition).
+- Operator fork of `Picom-code/pico-dgx-ds4`: #1 (upstream #39 + #49) and #2 (TPOT), main `bcab037`; `ds41f-4xgx10-switchless/docs/operations.md` (the `tensorfold:` table), `frontend/src/server.rs` (the exposition).
 - Upstream `Picom-code/pico-dgx-ds4` #39/#49 remain open; the fork is the deployed contract until they merge.

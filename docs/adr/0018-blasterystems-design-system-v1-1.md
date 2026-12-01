@@ -123,7 +123,7 @@ errors in the browser pass.
 
 ## References
 
-- Epic [IR-214](https://blastersystems.atlassian.net/browse/IR-214) and
+- Epic IR-214 and
   children IR-215…IR-223 (sprint 1004)
 - `mockups/PLAN.md` "DS v1.1 adoption round"; `mockups/irori-v11.css`
 - Kit: `~/Developer/BlasterSystems design system v1.1/` (tokens verbatim

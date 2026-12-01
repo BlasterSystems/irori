@@ -43,7 +43,7 @@ function service(opts: { online?: string[]; resolve?: (h: string) => Promise<str
       opts.resolve ??
       (async (h) => {
         resolved.push(h);
-        return [`10.0.10.${h.slice(3, 4)}`];
+        return [`10.0.0.${h.slice(3, 4)}`];
       }),
     now: () => Date.parse("2026-11-27T12:00:00Z"),
   });

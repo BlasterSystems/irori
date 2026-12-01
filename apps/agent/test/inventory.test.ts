@@ -265,24 +265,24 @@ describe("buildInventory", () => {
   it("IR-272: always reports the configured cache user, even before an HF cache or modelctl exists", async () => {
     const dir = tempDir();
     const rootHome = join(dir, "root");
-    const userHome = join(dir, "piresbruno");
+    const userHome = join(dir, "alice");
     const otherHome = join(dir, "other");
     for (const h of [rootHome, userHome, otherHome]) mkdirSync(h, { recursive: true });
     const report = await buildInventory({
       nasRoot: null,
       modelctlPath: "/fake/modelctl",
       agentUser: "root",
-      cacheUser: "piresbruno",
+      cacheUser: "alice",
       // No HF cache anywhere and no per-user binary: before IR-272 the list
       // was empty and the hub never provisioned the fresh cache user.
-      users: [{ user: "root", home: rootHome }, { user: "piresbruno", home: userHome }, { user: "other", home: otherHome }],
+      users: [{ user: "root", home: rootHome }, { user: "alice", home: userHome }, { user: "other", home: otherHome }],
       exec: async () => {
         throw new Error("no modelctl may run here");
       },
     });
     expect(report.local).toHaveLength(1);
     expect(report.local[0]).toMatchObject({
-      user: "piresbruno",
+      user: "alice",
       home: userHome,
       cacheDir: join(userHome, ".cache/huggingface/hub"),
       modelctlVersion: null,

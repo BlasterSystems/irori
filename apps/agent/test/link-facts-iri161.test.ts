@@ -36,10 +36,10 @@ function file(rel: string, content: string): void {
 
 const CX7: Array<[string, string, string, string]> = [
   // netdev, mac, rdma device, pci
-  ["enp1s0f0np0", "38:a7:46:5a:1b:6f", "rocep1s0f0", "0000:01:00.0"],
-  ["enp1s0f1np1", "38:a7:46:5a:1b:70", "rocep1s0f1", "0000:01:00.1"],
-  ["enP2p1s0f0np0", "38:a7:46:5a:1b:73", "roceP2p1s0f0", "0002:01:00.0"],
-  ["enP2p1s0f1np1", "38:a7:46:5a:1b:74", "roceP2p1s0f1", "0002:01:00.1"],
+  ["enp1s0f0np0", "02:00:00:5a:1b:6f", "rocep1s0f0", "0000:01:00.0"],
+  ["enp1s0f1np1", "02:00:00:5a:1b:70", "rocep1s0f1", "0000:01:00.1"],
+  ["enP2p1s0f0np0", "02:00:00:5a:1b:73", "roceP2p1s0f0", "0002:01:00.0"],
+  ["enP2p1s0f1np1", "02:00:00:5a:1b:74", "roceP2p1s0f1", "0002:01:00.1"],
 ];
 
 beforeAll(() => {
@@ -77,10 +77,10 @@ beforeAll(() => {
     "proc/net/arp",
     [
       "IP address       HW type     Flags       HW address            Mask     Device",
-      "10.100.112.1     0x1         0x2         38:a7:46:5a:1a:74     *        enp1s0f0np0",
-      "10.100.113.1     0x1         0x2         38:a7:46:5a:1a:78     *        enP2p1s0f0np0",
-      "10.100.118.4     0x1         0x0         00:00:00:00:00:00     *        enp1s0f1np1",
-      "10.0.10.1        0x1         0x2         aa:bb:cc:dd:ee:ff     *        enP7s7",
+      "10.40.40.1     0x1         0x2         02:00:00:5a:1a:74     *        enp1s0f0np0",
+      "10.40.41.1     0x1         0x2         02:00:00:5a:1a:78     *        enP2p1s0f0np0",
+      "10.40.46.4     0x1         0x0         00:00:00:00:00:00     *        enp1s0f1np1",
+      "10.0.0.1        0x1         0x2         aa:bb:cc:dd:ee:ff     *        enP7s7",
       "",
     ].join("\n"),
   );
@@ -110,11 +110,11 @@ describe("parsers", () => {
   it("keeps only complete, non-zero ARP entries", () => {
     const arp = parseProcNetArp(
       "IP address HW type Flags HW address Mask Device\n" +
-        "10.100.112.1 0x1 0x2 38:A7:46:5A:1A:74 * enp1s0f0np0\n" +
-        "10.100.118.4 0x1 0x0 00:00:00:00:00:00 * enp1s0f1np1\n" +
+        "10.40.40.1 0x1 0x2 02:00:00:5A:1A:74 * enp1s0f0np0\n" +
+        "10.40.46.4 0x1 0x0 00:00:00:00:00:00 * enp1s0f1np1\n" +
         "garbage\n",
     );
-    expect(arp.get("enp1s0f0np0")).toEqual([{ ip: "10.100.112.1", mac: "38:a7:46:5a:1a:74" }]);
+    expect(arp.get("enp1s0f0np0")).toEqual([{ ip: "10.40.40.1", mac: "02:00:00:5a:1a:74" }]);
     expect(arp.has("enp1s0f1np1")).toBe(false);
   });
 
@@ -141,12 +141,12 @@ describe("readLinkFacts on a DGX Spark tree", () => {
     const facts = await readLinkFacts(sys, proc, speeds);
     const f0 = facts.get("enp1s0f0np0")!;
     expect(f0).toEqual({
-      mac: "38:a7:46:5a:1b:6f",
+      mac: "02:00:00:5a:1b:6f",
       mtu: 9000,
       driver: "mlx5_core",
       kind: "fabric",
       rdma: { device: "rocep1s0f0", port: 1, linkLayer: "Ethernet", state: "ACTIVE", rateGbps: 200 },
-      neighbors: [{ ip: "10.100.112.1", mac: "38:a7:46:5a:1a:74" }],
+      neighbors: [{ ip: "10.40.40.1", mac: "02:00:00:5a:1a:74" }],
     });
     expect(facts.get("enp1s0f1np1")?.neighbors).toEqual([]); // incomplete ARP entry dropped
     expect(facts.get("enP2p1s0f0np0")?.rdma?.device).toBe("roceP2p1s0f0");
@@ -197,7 +197,7 @@ describe("snapshot compatibility (ADR-0006)", () => {
   it("a new hub parses an old agent's network entry with defaults", () => {
     const parsed = hardwareSnapshotSchema.parse({
       ...base,
-      network: [{ iface: "enp1s0f0np0", rxBps: 0, txBps: 0, speedMbps: 200000, operState: "up", addrs: ["10.100.112.2"] }],
+      network: [{ iface: "enp1s0f0np0", rxBps: 0, txBps: 0, speedMbps: 200000, operState: "up", addrs: ["10.40.40.2"] }],
     });
     expect(parsed.network[0]).toMatchObject({ mac: null, mtu: null, kind: null, cidrs: [], rdma: null, neighbors: [], rdmaRxBps: null });
     expect(parsed.linkProbes).toBeUndefined();
@@ -210,7 +210,7 @@ describe("snapshot compatibility (ADR-0006)", () => {
       [
         "enp1s0f0np0",
         {
-          mac: "38:a7:46:5a:1b:6f",
+          mac: "02:00:00:5a:1b:6f",
           mtu: 9000,
           driver: "mlx5_core",
           kind: "fabric" as const,
@@ -219,11 +219,11 @@ describe("snapshot compatibility (ADR-0006)", () => {
         },
       ],
     ]);
-    const link = new Map([["enp1s0f0np0", { speedMbps: 200000, operState: "up", addrs: ["10.100.112.2"], cidrs: ["10.100.112.2/24"] }]]);
+    const link = new Map([["enp1s0f0np0", { speedMbps: 200000, operState: "up", addrs: ["10.40.40.2"], cidrs: ["10.40.40.2/24"] }]]);
     const rdma0 = new Map([["enp1s0f0np0", { rx: 0, tx: 0 }]]);
     const rdma1 = new Map([["enp1s0f0np0", { rx: 4_000_000, tx: 8_000_000 }]]);
     const network = networkRates(net0, net1, 1000, link, facts, { rdma0, rdma1 });
-    expect(network[0]).toMatchObject({ kind: "fabric", cidrs: ["10.100.112.2/24"], rdmaRxBps: 4_000_000, rdmaTxBps: 8_000_000 });
+    expect(network[0]).toMatchObject({ kind: "fabric", cidrs: ["10.40.40.2/24"], rdmaRxBps: 4_000_000, rdmaTxBps: 8_000_000 });
     const parsed = hardwareSnapshotSchema.parse({ ...base, network: [{ ...network[0], futureField: 1 }] });
     expect(parsed.network[0]).toEqual(network[0]);
   });

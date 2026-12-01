@@ -60,7 +60,7 @@ export type LaneEvidence = "confirmed" | "neighbor" | "subnet";
 export interface TopologyLane {
   a: TopologyEndpoint;
   b: TopologyEndpoint;
-  /** e.g. 10.100.112.0/24; null for a neighbour-only lane. */
+  /** e.g. 10.40.40.0/24; null for a neighbour-only lane. */
   subnet: string | null;
   /** confirmed = both sides list the other's MAC; neighbor = one side; subnet = shared subnet only. */
   evidence: LaneEvidence;
@@ -168,7 +168,7 @@ function intToIpv4(n: number): string {
   return [n >>> 24, (n >>> 16) & 255, (n >>> 8) & 255, n & 255].join(".");
 }
 
-/** "10.100.112.2/24" → { ip, prefix, subnet: "10.100.112.0/24" }; IPv4 only. */
+/** "10.40.40.2/24" → { ip, prefix, subnet: "10.40.40.0/24" }; IPv4 only. */
 export function parseIpv4Cidr(cidr: string): { ip: string; prefix: number; subnet: string } | null {
   const [ip, prefixRaw] = cidr.split("/");
   if (ip === undefined || prefixRaw === undefined) return null;

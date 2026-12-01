@@ -4,20 +4,20 @@
 
 First real deploy: tag `dev-0.1.0-dev.2` → run 39080561043 **success**
 (test gate on the self-hosted runner → deploy on `iroiri-dev-vm`) — container
-`irori-dev` up on **10.0.10.9:3947**, `/healthz` ok, SPA served
+`irori-dev` up on **10.0.0.9:3947**, `/healthz` ok, SPA served
 (`IRORI_STATIC_DIR=/srv/irori-web`), `deploy/.env` preserved.
 
 **2026-10-30: all jobs (test gate included) run on the self-hosted runner**
 — GitHub-hosted build minutes are exhausted (billing), so `ubuntu-latest` was
 replaced everywhere except `release.yml`. The Postgres service container was
-replaced by a throwaway cluster: the runner VM (LXC 110) has `postgresql-17`
+replaced by a throwaway cluster: the runner VM has `postgresql-17`
 binaries installed (default cluster service disabled) and each job `initdb`s
 a fresh cluster into a temp dir, points `IRORI_TEST_DATABASE_URL` at it, and
 stops/deletes it in an `always()` step.
 
-Topology (corrected): the **deploy VM is LXC 106 `docker` = 10.0.10.9**
-(deploy user, docker 29.8.2); the **runner VM is LXC 110 `gh-runner` =
-10.0.10.10** (all GH runners, user `ghrunner`). The self-hosted runner
+Topology (corrected): the **deploy VM is `docker` = 10.0.0.9**
+(deploy user, docker 29.8.2); the **runner VM is `gh-runner` =
+10.0.0.10** (all GH runners, user `ghrunner`). The self-hosted runner
 `iroiri-dev-vm` is registered to this repo and runs from
 `/opt/github-runner-iriori`. NOTE: the repo was renamed
 `iriori` → **`irori`** on 2026-10-17 — registration/config URLs must use the
@@ -34,11 +34,11 @@ build never reuses a deployed version: see the versioning rule in
 changed without a version bump.
 It runs the full verify gate (typecheck, tests
 against a throwaway Postgres cluster on the runner VM, validate, docs-check)
-on the self-hosted runner (LXC 110), then
+on the self-hosted runner, then
 deploys from the same runner:
 
 1. Test gate passes → runner creates a git bundle of the exact commit.
-2. SSH (localhost from the runner VM to 10.0.10.9) → fetch bundle into
+2. SSH (localhost from the runner VM to 10.0.0.9) → fetch bundle into
    `/opt/irori`, `checkout --detach`.
 3. `docker compose -f deploy/docker-compose.yml build --pull irori`
    (server role of `docker/Dockerfile`), remembers the previous image ID. The
@@ -55,11 +55,11 @@ Secrets/variables (repo `BlasterSystems/irori`, environment `development`):
 | Name | Kind | Value |
 |---|---|---|
 | `DEV_VM_SSH_KEY` | secret | SSH private key accepted by the VM for `$DEV_VM_USER` (irori-dev-cd keypair) |
-| `DEV_VM_HOST` | variable | `10.0.10.9` |
+| `DEV_VM_HOST` | variable | `10.0.0.9` |
 | `DEV_VM_USER` | variable | `deploy` |
 | `DEV_DEPLOY_DIR` | variable | `/opt/irori` |
 
-Database: PostgreSQL on the Proxmox pgsql server **10.0.10.136** (role/db
+Database: PostgreSQL on the Proxmox pgsql server **10.0.0.136** (role/db
 `irori_dev` for dev) — referenced from `deploy/.env` on the VM; nothing is
 persisted on the VM itself. Boot migrations apply automatically and are
 advisory-locked (ADR-0002).
@@ -68,11 +68,11 @@ advisory-locked (ADR-0002).
 
 - Rollback: the previous image ID is saved to `/tmp/irori-dev.prev`; a failed
   health gate retags + restarts it automatically. Manual rollback:
-  `docker tag <prev-id> irori-dev:latest && docker compose -f deploy/docker-compose.yml up -d --no-deps irori` (on 10.0.10.9).
+  `docker tag <prev-id> irori-dev:latest && docker compose -f deploy/docker-compose.yml up -d --no-deps irori` (on 10.0.0.9).
 - Runner service: `actions.runner.BlasterSystems-irori.iriori-dev-vm.service`
-  on LXC 110. Re-register only with the CURRENT repo name (see rename note).
+  on the runner VM. Re-register only with the CURRENT repo name (see rename note).
 - Logs: `journalctl -u actions.runner.BlasterSystems-irori.iriori-dev-vm.service`
-  (LXC 110); container logs: `docker logs irori-dev` (LXC 106).
+  (runner VM); container logs: `docker logs irori-dev` (deploy VM).
 
 ## Agent
 
@@ -186,10 +186,10 @@ link, and fails `sync-local` with a plain message before modelctl starts.
 
 #### Behind a TLS reverse proxy (IRI-156)
 
-The dev hub is also published as `https://irori.as267.com` through Nginx Proxy
-Manager (LXC 104) → `http://10.0.10.9:3947`. Two things must hold:
+The dev hub is also published as `https://irori.example.com` through Nginx Proxy
+Manager → `http://10.0.0.9:3947`. Two things must hold:
 
-- **Agents dial `wss://`**, e.g. `--server wss://irori.as267.com/agent-ws`.
+- **Agents dial `wss://`**, e.g. `--server wss://irori.example.com/agent-ws`.
   Plain `ws://` hits the proxy's 301 to https, and WebSocket clients do not
   follow redirects (`connection error: Unexpected server response: 301`). The
   Add-node modal derives the scheme from the page, so opened over https it
@@ -205,7 +205,7 @@ Quick check from any host: a `101 Switching Protocols` means the path is good.
 ```sh
 curl --http1.1 -sS -o /dev/null -w '%{http_code}\n' --max-time 3 \
   -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' \
-  -H 'Sec-WebSocket-Key: aXJvcmktcHJlZmxpZ2h0IQ==' https://irori.as267.com/agent-ws
+  -H 'Sec-WebSocket-Key: aXJvcmktcHJlZmxpZ2h0IQ==' https://irori.example.com/agent-ws
 ```
 
 GitHub release artifacts remain the fallback (`--bundle-url` may be omitted to

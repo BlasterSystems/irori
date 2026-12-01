@@ -27,7 +27,7 @@ Use the `semantic-versioning` skill for version bumps, releases, and Git tags.
 5. **Registry/deploy in a release:** a `v*` tag triggers
    `.github/workflows/release.yml` — **amd64-only** GHCR images for the
    server and agent roles plus the agent bundle/install-script/systemd-unit
-   release artifacts, built on the self-hosted runner (LXC 110, docker +
+   release artifacts, built on the self-hosted runner (docker +
    buildx installed 2026-10-31; GitHub-hosted minutes are exhausted). Arm64
    was dropped 2026-10-31 — the hub runs on x86, agents consume the
    arch-independent bundle via the hub, and no arm64 consumer exists; re-add

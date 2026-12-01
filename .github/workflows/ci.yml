@@ -33,7 +33,7 @@ jobs:
           python3 scripts/check-version-bump.py --base "$BASE"
 
   verify:
-    # Self-hosted runner (LXC 110): GitHub-hosted build minutes are exhausted.
+    # Self-hosted runner: GitHub-hosted build minutes are exhausted.
     # Postgres runs as a throwaway cluster started/stopped per job — no docker
     # on this runner, so no services: block.
     runs-on: iroiri-dev-vm

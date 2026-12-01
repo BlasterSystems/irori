@@ -1,4 +1,4 @@
-const cov = JSON.parse(await Bun.file("/Users/operator/Developer/irori/apps/web/coverage/coverage-final.json").text());
+const cov = JSON.parse(await Bun.file(`${import.meta.dir}/../coverage/coverage-final.json`).text());
 const target = process.argv[2] ?? "models";
 for (const [file, data] of Object.entries(cov)) {
   if (!file.includes(target)) continue;
