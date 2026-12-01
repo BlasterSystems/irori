@@ -7,8 +7,8 @@ The agent process (skills, `AGENTS.md`, process docs) comes from refract. This b
 ## What changed
 
 - **Ticket convention**: task identifiers are now `IR-<number>`, tracked in Jira project IR (was `IRI-<number>`). `AGENTS.md` also names the default branch, `main`.
-- **omp hook re-enabled**: `.omp/hooks/post/refract-check.ts` (`agent_end`) starts `pnpm test` in the background (120 s timeout). It keeps one run in flight plus one queued follow-up, warns on failure or timeout, and never blocks a turn. The Claude Code Stop hook stays off.
-- **New subagent** `adversarial-reviewer` for Claude Code (`.claude/agents/`, may run tests, asking first) and omp (`.omp/agents/`, read-only).
+- **omp hook re-enabled**: refract's omp `agent_end` hook (`refract-check.ts`) starts `pnpm test` in the background (120 s timeout). It keeps one run in flight plus one queued follow-up, warns on failure or timeout, and never blocks a turn. The Claude Code Stop hook stays off.
+- **New subagent** `adversarial-reviewer` for Claude Code (may run tests, asking first) and omp (read-only).
 - **Skills**: `deploy-dev`, `deploy-prd`, and `hotfix` are now user-only (`disable-model-invocation: true`). `deploy-dev` reads `docs/DEPLOYMENT.md` from `origin/main`, the trusted copy, and keeps irori's `dev-<version>-<n>` tag and version gate. `hotfix` now runs `docs-check` and `quality-review`. `commit` may reuse fresh check results and names branch documents with `/` replaced by `-`. `implement` re-runs checks after review fixes and keeps irori's SemVer-bump step. `refract` verifies its source and release before upgrading.
 - **Docs**: v0.5.0 wording in `docs/README.md` (Configuration link kept), `DEVELOPMENT_PROCESS.md`, `PLATFORM_SUPPORT.md`, `SECURITY_AUDIT.md`, `TASK_BREAKDOWN.md`, `branches/README.md`, and `tasks/task-template.md`. `TASK_BREAKDOWN.md` moves from tier T1 to T3.
 - `.refract.md` rewritten in format 1: release with commit SHA, new facts, and `kept (base …)` rows for files the project edited.
@@ -24,7 +24,7 @@ The agent process (skills, `AGENTS.md`, process docs) comes from refract. This b
 
 - `docs/README.md` matched its recorded hash, but that hash included the project's Configuration link, so a plain replace would have dropped it; the link is kept.
 - The `deploy-dev` merge conflict (step 4) keeps irori's tag rule and uses the policy's remote.
-- `.claude/skills` stays an identical copy of `.agents/skills`, because omp ranks it first.
+- The Claude Code skills folder stays an identical copy of `.agents/skills`, because omp ranks it first.
 
 ## Integration impact
 
@@ -33,13 +33,13 @@ The agent process (skills, `AGENTS.md`, process docs) comes from refract. This b
 
 ## Out of scope and follow-ups
 
-- Pre-existing task and branch docs that mention `.claude/` or `.omp/` fail process-check's provider-neutrality check (not caused by this branch).
+- Some pre-existing task and branch docs name platform folders and fail process-check's provider-neutrality check (not caused by this branch).
 - The omp hook is tested upstream only against a mocked omp API. Confirm it in a live omp session.
 
 ## Verification
 
 - `.agentic/bin/validate` → `Configuration validation passed`.
-- process-check (v0.5.0 source checklist): no problems introduced. The only findings are the pre-existing neutrality mentions above.
+- process-check (v0.5.0 source checklist): no problems introduced. The only findings are the pre-existing neutrality mentions above. (An adversarial review caught this document itself naming platform folders; it was reworded.)
 - `pnpm test` → exit 0 (agent 454 passed; server 396 passed, 220 skipped without the local Postgres on 54347).
 
 ## Changelog
