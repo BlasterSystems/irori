@@ -30,7 +30,7 @@ All configuration refract writes is project-scoped. Agents must not install skil
 | Surface | File | Behavior |
 |---|---|---|
 | Claude Code hook | `.claude/settings.json` | Not installed — `Stop` hook removed by the user |
-| omp hook | `.omp/hooks/post/refract-check.ts` | `agent_end`: starts `pnpm test` in the background (refract v0.5.0), so the handler returns within omp's fixed 30 000 ms cap; one run in flight plus one queued follow-up; warns on failure or timeout, never blocks a turn; does nothing without a UI. Re-enabled 2026-12-01 after the IRI-170 removal of the synchronous hook |
+| omp hook | `.omp/hooks/post/refract-check.ts` | `agent_end`: starts `pnpm test` in the background (refract v0.5.0), so the handler returns within omp's fixed 30 000 ms cap; one run in flight plus one queued follow-up; warns on failure or timeout, never blocks a turn; does nothing without a UI. Re-enabled 2026-12-01 after the IRI-170 removal of the synchronous hook. Caveat: the run times out at 120 s, and one `pnpm test` takes about 104 s on a 4-core host; when the agent runs the suite at the same time (both took ~147 s), the hook can warn "timed out" on a green suite. Treat a timeout warning as unknown, not as a failure |
 | omp settings | `.omp/settings.json` | `autolearn` disabled — sessions never mint user-level skills |
 | omp rules | `.omp/RULES.md` | Sticky invariants loaded every turn (credentials, refract-gated setup changes, review process) |
 | MCP | `.mcp.json`, `.omp/mcp.json` | context7 docs server; omp reads both files, so it is declared twice. serena lives only in `.mcp.json` |

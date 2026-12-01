@@ -33,7 +33,8 @@ pnpm typecheck
 
 ## Conventions
 
-- Tasks are `IRI-<number>` files in `tasks/`; epics and milestones live in
+- Tasks are `IR-<number>` files in `tasks/`, named by their Jira key (older
+  `IRI-<number>` files are history); epics and milestones live in
   `docs/PLAN.md`. Durable, cross-cutting decisions need an ADR
   (`docs/adr/template.md`).
 - UI changes are **mockup-first**: iterate `mockups/*.html` against the
@@ -45,7 +46,7 @@ pnpm typecheck
 ## Pull requests
 
 Open PRs against `main` using the template. Small, single-purpose PRs with
-the task ID in the title (`feat(server): … (IRI-xxx)`) review fastest.
+the task ID in the title (`feat(server): … (IR-xxx)`) review fastest.
 
 CI runs on the maintainers' self-hosted infrastructure: the **first workflow
 run from an outside collaborator requires maintainer approval**, and later
