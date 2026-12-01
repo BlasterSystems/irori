@@ -34,7 +34,7 @@ Deploy skills act only on explicit request and only after the readiness check in
 
 - Create or update a task file from `tasks/task-template.md`.
 - Break work into independently verifiable steps.
-- For multi-step or ambiguous work, use the planning-and-task-breakdown skill; the task list target and tracker mapping are defined in `docs/TASK_BREAKDOWN.md`.
+- For multi-step or ambiguous work, use the planning-and-task-breakdown skill if it is installed; the task list target and tracker mapping are defined in `docs/TASK_BREAKDOWN.md`. If it is not installed, break the work down in the task file. Don't stop to install it without asking.
 - Record expected tests and documentation changes.
 - Decide whether the task has architectural impact.
 - To re-run or upgrade the agent setup itself, use the `refract` skill.
@@ -95,7 +95,7 @@ Deployments follow `docs/DEPLOYMENT.md`. Deploy-affecting changes name an artifa
 
 - Ensure acceptance criteria are met.
 - Ensure new or superseding ADRs are indexed and linked.
-- Confirm generated configuration still validates.
+- If agent configuration, skills, or ADRs changed, run the `process-check` skill again.
 - Provide a concise summary of changes, validation, and remaining risks.
 - Before tagging a release that touches security-relevant surfaces, run the scoped release-gate audit described in `docs/SECURITY_AUDIT.md`.
 - Every pull request that changes shipped behaviour bumps the SemVer version (fix → PATCH, feature → MINOR, incompatible → MAJOR; lockstep `package.json` files plus a `CHANGELOG.md` entry). See the versioning rule in `docs/RELEASING.md`. The hub and agent versions of every deployed build must identify its features and fixes.
@@ -103,7 +103,7 @@ Deployments follow `docs/DEPLOYMENT.md`. Deploy-affecting changes name an artifa
 
 ## 9. Ticket lifecycle
 
-Work is tracked in the project's issue tracker: task identifiers use the `IRI-<number>` convention. **Status transitions are part of the definition of done: a ticket is never left in a state that contradicts the code.**
+Work is tracked in the project's issue tracker: task identifiers use the `IR-<number>` convention. **Status transitions are part of the definition of done: a ticket is never left in a state that contradicts the code.**
 
 1. **Fetch** the ticket (description + acceptance criteria) before implementing anything.
 2. **Before coding**: transition the ticket to "In Progress" and assign yourself; record the assignment in the ticket.

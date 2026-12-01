@@ -7,7 +7,7 @@ description: Research a feature, epic, or problem before any code is written - e
 
 Produce a grounded research document and, **only after explicit human approval**, tracker tickets. This skill never writes implementation code, creates branches, opens pull requests, or adds migration files.
 
-It is the planning half of `docs/DEVELOPMENT_PROCESS.md`; the `implement` skill is the execution half. When this skill and the process document disagree, the process document wins, unless it predates the skill workflow (no "Skill workflow" section); then follow this skill and point the user to the newer process seed.
+It is the planning half of `docs/DEVELOPMENT_PROCESS.md`; the `implement` skill is the execution half. When this skill and the process document disagree, the process document wins, unless it predates the skill workflow (no "Skill workflow" section); then follow this skill and suggest the user update the process document with the `refract` skill.
 
 ## Phase 0: Resolve the tracker target
 
@@ -23,7 +23,7 @@ If no tracker is configured, the research document is the only output. Record th
 
 1. **Scope the request.** Identify the affected domains from this repository's architecture documents, not from assumptions: data model, interfaces, authorization, data isolation, background work, integrations, deployment.
 2. **Load context.** `AGENTS.md`, `docs/DEVELOPMENT_PROCESS.md`, `docs/ARCHITECTURE.md`, the ADR index and only matching ADRs, interface contracts, and project skills for the touched domains. Read what exists; skip what does not.
-3. **Research the code.** Ground every claim in `path:line` evidence. Mark anything unverified as `[INFERENCE]`. For large surfaces, use parallel helpers only if they are restricted to read-only tools (for example the generated architecture reviewer); a general-purpose helper may be able to edit, run commands, or push without further approval.
+3. **Research the code.** Ground every claim in `path:line` evidence. Mark anything unverified as `[INFERENCE]`. For large surfaces, use parallel helpers only if they are restricted to read-only tools (for example the architecture-reviewer subagent, when it was set up); a general-purpose helper may be able to edit, run commands, or push without further approval.
 4. **Check for overlap** in the tracker before proposing tickets: open epics and keyword searches. Reuse or link existing tickets instead of duplicating them.
 5. **Analyse implications** per area: schema and migration (backfill, rollback), state transitions, interface changes and contract docs, authorization and data isolation, background work, feature flags or kill switches, idempotency, rate limits, test strategy, rollout and rollback, and whether the change is deploy-affecting (see `docs/DEPLOYMENT.md`).
 6. **Write `tasks/research-<slug>.md`** with these sections: Tracker target, Summary, Current state (evidence), Gap analysis, Proposed design (decision and rejected alternatives), Phased delivery plan (epic and stories with acceptance criteria), Risks and open questions, Overlap findings. Flag decisions that need an ADR.

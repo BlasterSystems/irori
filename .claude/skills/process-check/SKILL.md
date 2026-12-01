@@ -11,8 +11,8 @@ A read-only checklist. Report every failure with its file and line; do not fix a
 
 1. `AGENTS.md` exists and has these sections: `## Project`, `## Working Agreement`, `## Progressive Disclosure`, `## Architecture Decisions`, `## Validation`.
 2. Every file path named in the `AGENTS.md` progressive-disclosure table exists.
-3. No file contains a leftover setup placeholder: two opening curly braces, an upper-case name with underscores, and two closing curly braces. GitHub expressions that start with `${{` are not placeholders.
-4. If a `CLAUDE.md` exists, it contains the line `@AGENTS.md`. Claude Code otherwise ignores `AGENTS.md`.
+3. No file that refract wrote (the paths `.refract.md` records as `created`, `replaced`, `matched`, or `merged`; without a `.refract.md`, `AGENTS.md`, `docs/`, `tasks/`, and `.agents/skills/`) contains a leftover setup placeholder: two opening curly braces, an upper-case name with underscores, and two closing curly braces. GitHub expressions that start with `${{` are not placeholders.
+4. Only when Claude Code is a selected platform (in `.refract.md`, or, without one, when `.claude/` exists): if the project or any parent folder has a `CLAUDE.md`, `.claude/CLAUDE.md`, or `CLAUDE.local.md`, the project's `CLAUDE.md` or `.claude/CLAUDE.md` contains the line `@AGENTS.md`. Any one of those files makes Claude Code ignore `AGENTS.md` unless it is imported. Look in parent folders read-only, and name the file you found.
 
 ## Portable core stays provider-neutral
 
