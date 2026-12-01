@@ -28,7 +28,7 @@ The agent process (skills, `AGENTS.md`, process docs) comes from refract. This b
 
 ## Integration impact
 
-- Agents now cite `IR-<n>` in task files, branches, and commits. Older `IRI-<n>` files remain as history.
+- Agents now cite `IR-<n>` in task files, branches, and commits. Older `IRI-<n>` files remain as history The PR template, `CONTRIBUTING.md`, and `docs/PLAN.md` say the same.
 - omp sessions show a warning toast when `pnpm test` fails after a turn.
 
 ## Out of scope and follow-ups
@@ -44,4 +44,5 @@ The agent process (skills, `AGENTS.md`, process docs) comes from refract. This b
 
 ## Changelog
 
+- 2026-12-01: Review fixes: the PR template, CONTRIBUTING and PLAN now use the `IR-<number>` prefix (older `IRI-*` files are history); PLATFORM_SUPPORT notes that the omp hook's 120 s timeout can give a false "timed out" when the agent runs `pnpm test` at the same time; this document no longer names platform folders.
 - 2026-12-01: Upgraded refract v0.4.0 → v0.5.0: IR ticket convention, omp background test hook, adversarial-reviewer subagent, updated skills and docs, `.refract.md` format 1.
