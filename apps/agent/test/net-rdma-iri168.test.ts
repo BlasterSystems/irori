@@ -23,7 +23,7 @@ const SEND_LAT = `
  2       1000          1.63           5.21         1.68               1.70             0.08            2.04                   5.21
 `;
 
-const FABRIC = [{ iface: "enp1s0f0np0", ip: "10.100.112.2", subnet: "10.100.112.0/24", rdma: { device: "rocep1s0f0", port: 1 } }];
+const FABRIC = [{ iface: "enp1s0f0np0", ip: "10.40.40.2", subnet: "10.40.40.0/24", rdma: { device: "rocep1s0f0", port: 1 } }];
 const deps = (run: ProcRunner, gid: number | null = 3): NetTestDeps => ({ fabricAddrs: async () => FABRIC, run, sleep: async () => {}, rdmaGid: async () => gid });
 const signal = () => new AbortController().signal;
 
@@ -32,18 +32,18 @@ afterAll(() => roots.forEach((r) => rmSync(r, { recursive: true, force: true }))
 
 describe("contracts", () => {
   it("keeps each tool inside its own port range", () => {
-    const base = { bindIp: "10.100.112.2", runs: 2, timeoutS: 60 };
+    const base = { bindIp: "10.40.40.2", runs: 2, timeoutS: 60 };
     expect(netTestServerParamsSchema.safeParse({ ...base, tool: "rdma", port: 18515 }).success).toBe(true);
     expect(netTestServerParamsSchema.safeParse({ ...base, tool: "rdma", port: 5201 }).success).toBe(false);
     expect(netTestServerParamsSchema.safeParse({ ...base, tool: "iperf3", port: 18515 }).success).toBe(false);
-    expect(netTestClientParamsSchema.safeParse({ bindIp: "10.100.112.2", targetIp: "10.100.112.1", port: 18520, durationS: 10, streams: 1, reverse: false, pings: 0, tool: "rdma" }).success).toBe(true);
+    expect(netTestClientParamsSchema.safeParse({ bindIp: "10.40.40.2", targetIp: "10.40.40.1", port: 18520, durationS: 10, streams: 1, reverse: false, pings: 0, tool: "rdma" }).success).toBe(true);
   });
 });
 
 describe("parsers", () => {
   it("reads the BW average and the latency percentiles", () => {
     expect(parseIbWriteBw(WRITE_BW)).toBe(186.33);
-    expect(parseIbWriteBw("Couldn't connect to 10.100.112.1:18515")).toBeNull();
+    expect(parseIbWriteBw("Couldn't connect to 10.40.40.1:18515")).toBeNull();
     expect(parseIbSendLat(SEND_LAT)).toEqual({ p50: 0.00168, p99: 0.00204 });
     expect(parseIbSendLat("")).toEqual({ p50: null, p99: null });
   });
@@ -59,12 +59,12 @@ describe("parsers", () => {
       writeFileSync(path.join(base, "gid_attrs", "types", String(n)), `${type}\n`);
     };
     set(0, "fe80:0000:0000:0000:3aa7:46ff:fe5a:1b6f", "IB/RoCE v1");
-    set(2, ipv4Gid("10.100.112.2"), "IB/RoCE v1");
-    set(3, ipv4Gid("10.100.112.2"), "RoCE v2");
-    expect(ipv4Gid("10.100.112.2")).toBe("0000:0000:0000:0000:0000:ffff:0a64:7002");
-    expect(await sysfsRdmaGid(root)("rocep1s0f0", 1, "10.100.112.2")).toBe(3);
-    expect(await sysfsRdmaGid(root)("rocep1s0f0", 1, "10.100.113.2")).toBeNull();
-    expect(await sysfsRdmaGid(root)("missing", 1, "10.100.112.2")).toBeNull();
+    set(2, ipv4Gid("10.40.40.2"), "IB/RoCE v1");
+    set(3, ipv4Gid("10.40.40.2"), "RoCE v2");
+    expect(ipv4Gid("10.40.40.2")).toBe("0000:0000:0000:0000:0000:ffff:0a28:2802");
+    expect(await sysfsRdmaGid(root)("rocep1s0f0", 1, "10.40.40.2")).toBe(3);
+    expect(await sysfsRdmaGid(root)("rocep1s0f0", 1, "10.40.41.2")).toBeNull();
+    expect(await sysfsRdmaGid(root)("missing", 1, "10.40.40.2")).toBeNull();
   });
 });
 
@@ -77,7 +77,7 @@ describe("RDMA runners", () => {
       return { code: 0, stdout: "", stderr: "" };
     };
     const lines: string[] = [];
-    const out = await runNetTestServer({ tool: "rdma", bindIp: "10.100.112.2", port: 18517, runs: 2, timeoutS: 80 }, (l) => lines.push(l), signal(), deps(run));
+    const out = await runNetTestServer({ tool: "rdma", bindIp: "10.40.40.2", port: 18517, runs: 2, timeoutS: 80 }, (l) => lines.push(l), signal(), deps(run));
     expect(out.ok).toBe(true);
     expect(calls).toEqual([
       ["stdbuf", "-oL", "ib_write_bw", "-d", "rocep1s0f0", "-i", "1", "-x", "3", "-F", "-p", "18517", "--report_gbits", "-D", "10"],
@@ -88,9 +88,9 @@ describe("RDMA runners", () => {
 
   it("refuses without an RDMA device or a RoCE v2 GID", async () => {
     const lines: string[] = [];
-    const noGid = await runNetTestServer({ tool: "rdma", bindIp: "10.100.112.2", port: 18517, runs: 2, timeoutS: 80 }, (l) => lines.push(l), signal(), deps(async () => ({ code: 0, stdout: "", stderr: "" }), null));
+    const noGid = await runNetTestServer({ tool: "rdma", bindIp: "10.40.40.2", port: 18517, runs: 2, timeoutS: 80 }, (l) => lines.push(l), signal(), deps(async () => ({ code: 0, stdout: "", stderr: "" }), null));
     expect(noGid.ok).toBe(false);
-    expect(lines[0]).toBe("error: no RoCE v2 GID for 10.100.112.2 on rocep1s0f0");
+    expect(lines[0]).toBe("error: no RoCE v2 GID for 10.40.40.2 on rocep1s0f0");
   });
 
   it("measures write bandwidth and send latency, retrying a refused rendezvous", async () => {
@@ -98,13 +98,13 @@ describe("RDMA runners", () => {
     const run: ProcRunner = async (cmd) => {
       if (cmd === "ib_write_bw") {
         bwTries += 1;
-        return bwTries === 1 ? { code: 1, stdout: " Couldn't connect to 10.100.112.1:18517", stderr: "" } : { code: 0, stdout: WRITE_BW, stderr: "" };
+        return bwTries === 1 ? { code: 1, stdout: " Couldn't connect to 10.40.40.1:18517", stderr: "" } : { code: 0, stdout: WRITE_BW, stderr: "" };
       }
       return { code: 0, stdout: SEND_LAT, stderr: "" };
     };
     const lines: string[] = [];
     const out = await runNetTestClient(
-      { tool: "rdma", bindIp: "10.100.112.2", targetIp: "10.100.112.1", port: 18517, durationS: 10, streams: 1, reverse: false, pings: 0 },
+      { tool: "rdma", bindIp: "10.40.40.2", targetIp: "10.40.40.1", port: 18517, durationS: 10, streams: 1, reverse: false, pings: 0 },
       (l) => lines.push(l),
       signal(),
       deps(run),

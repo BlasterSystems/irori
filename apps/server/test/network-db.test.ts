@@ -45,8 +45,8 @@ d("network tables (db integration)", () => {
     bNodeId: b,
     aIface: "enp1s0f0np0",
     bIface: "enp1s0f1np1",
-    aIp: "10.100.112.2",
-    bIp: "10.100.112.1",
+    aIp: "10.40.40.2",
+    bIp: "10.40.40.1",
     tool: "iperf3" as const,
     status: "running" as const,
     stage: "ensure",
@@ -99,11 +99,11 @@ d("network tables (db integration)", () => {
     const sent: unknown[] = [];
     const svc = createJobsService(db, (_n, msg) => (sent.push(msg), true), undefined, undefined, undefined, undefined, async (_src, params) => ({
       ...params,
-      hosts: ["10.100.112.1", "10.100.113.1"],
+      hosts: ["10.40.40.1", "10.40.41.1"],
     }));
     const row = await svc.create(a, "push", { name: "m", hosts: ["dgx2.lan"], jobs: 4 });
-    expect(row.params).toMatchObject({ hosts: ["10.100.112.1", "10.100.113.1"], jobs: 4 });
-    expect(sent[0]).toMatchObject({ type: "job", kind: "push", params: { hosts: ["10.100.112.1", "10.100.113.1"] } });
+    expect(row.params).toMatchObject({ hosts: ["10.40.40.1", "10.40.41.1"], jobs: 4 });
+    expect(sent[0]).toMatchObject({ type: "job", kind: "push", params: { hosts: ["10.40.40.1", "10.40.41.1"] } });
     await db.delete(jobs).where(eq(jobs.id, row.id));
   });
 
@@ -147,7 +147,7 @@ d("network tables (db integration)", () => {
     await cleanup();
     try {
       await db.insert(nodeInventory).values([{ nodeId: a, report }, { nodeId: b, report }]);
-      const ok = await svc.create(a, "push", { name: "iri182-model", hosts: ["op@10.100.112.1", "op@10.100.113.1"], _destNodeIds: ["caller-supplied"] });
+      const ok = await svc.create(a, "push", { name: "iri182-model", hosts: ["op@10.40.40.1", "op@10.40.41.1"], _destNodeIds: ["caller-supplied"] });
       expect((ok.params as { _destNodeIds: string[] })._destNodeIds).toEqual([b]);
       await svc.onDone(a, ok.id, "succeeded", 0);
       expect(await holders("iri182-model")).toEqual([a, b].sort());
@@ -157,7 +157,7 @@ d("network tables (db integration)", () => {
       // Failed and cancelled pushes record nothing for the destination.
       await db.insert(nodeInventory).values({ nodeId: b, report });
       for (const status of ["failed", "canceled"] as const) {
-        const job = await svc.create(a, "push", { name: `iri182-${status}`, hosts: ["op@10.100.112.1"] });
+        const job = await svc.create(a, "push", { name: `iri182-${status}`, hosts: ["op@10.40.40.1"] });
         await svc.onDone(a, job.id, status, status === "failed" ? 1 : null);
         expect(await holders(`iri182-${status}`)).toEqual([]);
       }
@@ -166,13 +166,13 @@ d("network tables (db integration)", () => {
       // Ids that are not node ids, a node that does not exist, and the
       // source itself are ignored; the settle still succeeds.
       dest.ids = ["not-a-uuid", 7, null, randomUUID(), a];
-      const odd = await svc.create(a, "push", { name: "iri182-odd", hosts: ["op@10.100.112.1"] });
+      const odd = await svc.create(a, "push", { name: "iri182-odd", hosts: ["op@10.40.40.1"] });
       await svc.onDone(a, odd.id, "succeeded", 0);
       expect(await holders("iri182-odd")).toEqual([a]);
       expect((await svc.get(odd.id))?.status).toBe("succeeded");
       expect(await db.select().from(nodeInventory).where(eq(nodeInventory.nodeId, b))).toHaveLength(1);
       dest.ids = "nonsense";
-      const none = await svc.create(a, "push", { name: "iri182-none", hosts: ["op@10.100.112.1"] });
+      const none = await svc.create(a, "push", { name: "iri182-none", hosts: ["op@10.40.40.1"] });
       await svc.onDone(a, none.id, "succeeded", 0);
       expect(await holders("iri182-none")).toEqual([a]);
     } finally {
@@ -202,7 +202,7 @@ d("network tables (db integration)", () => {
       const scan = await svc.create(b, "models-inventory", {});
       await new Promise((r) => setTimeout(r, 15));
       // …the push from the other node settles while it runs…
-      const push = await svc.create(a, "push", { name: "iri182-race", hosts: ["op@10.100.112.1"] });
+      const push = await svc.create(a, "push", { name: "iri182-race", hosts: ["op@10.40.40.1"] });
       await svc.onDone(a, push.id, "succeeded", 0);
       expect(await holders("iri182-race")).toEqual([a, b].sort());
       // …then the older scan settles. It must not undo the push.

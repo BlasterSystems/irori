@@ -7,8 +7,8 @@ import { fabricAddrsOf, parseIperfJson, parsePingBurst, runNetTestClient, runNet
 /** IRI-166 (ADR-0021): link-test runners — validation first, then iperf3/ping with injected output. */
 
 const FABRIC = [
-  { iface: "enp1s0f0np0", ip: "10.100.112.2", subnet: "10.100.112.0/24" },
-  { iface: "enP2p1s0f0np0", ip: "10.100.113.2", subnet: "10.100.113.0/24" },
+  { iface: "enp1s0f0np0", ip: "10.40.40.2", subnet: "10.40.40.0/24" },
+  { iface: "enP2p1s0f0np0", ip: "10.40.41.2", subnet: "10.40.41.0/24" },
 ];
 
 const iperfOk = (bps: number, retransmits = 3) => JSON.stringify({ end: { sum_received: { bits_per_second: bps }, sum_sent: { retransmits } } });
@@ -45,8 +45,8 @@ describe("runNetTestServer", () => {
 
   it("refuses out-of-range ports and unknown keys", async () => {
     const lines: string[] = [];
-    expect((await runNetTestServer({ bindIp: "10.100.112.2", port: 22, runs: 1, timeoutS: 60 }, (l) => lines.push(l), signal(), deps(vi.fn()))).ok).toBe(false);
-    expect((await runNetTestServer({ bindIp: "10.100.112.2", port: 5201, runs: 1, timeoutS: 60, extra: "-D" }, (l) => lines.push(l), signal(), deps(vi.fn()))).ok).toBe(false);
+    expect((await runNetTestServer({ bindIp: "10.40.40.2", port: 22, runs: 1, timeoutS: 60 }, (l) => lines.push(l), signal(), deps(vi.fn()))).ok).toBe(false);
+    expect((await runNetTestServer({ bindIp: "10.40.40.2", port: 5201, runs: 1, timeoutS: 60, extra: "-D" }, (l) => lines.push(l), signal(), deps(vi.fn()))).ok).toBe(false);
     expect(lines.every((l) => l.startsWith("error: invalid net-test-server params"))).toBe(true);
   });
 
@@ -59,13 +59,13 @@ describe("runNetTestServer", () => {
       return { code: 0, stdout: "", stderr: "" };
     };
     const lines: string[] = [];
-    const out = await runNetTestServer({ bindIp: "10.100.112.2", port: 5203, runs: 2, timeoutS: 60 }, (l) => lines.push(l), signal(), deps(run));
+    const out = await runNetTestServer({ bindIp: "10.40.40.2", port: 5203, runs: 2, timeoutS: 60 }, (l) => lines.push(l), signal(), deps(run));
     expect(out.ok).toBe(true);
     expect(calls).toEqual([
-      ["stdbuf", "-oL", "iperf3", "-s", "-1", "-B", "10.100.112.2", "-p", "5203"],
-      ["stdbuf", "-oL", "iperf3", "-s", "-1", "-B", "10.100.112.2", "-p", "5203"],
+      ["stdbuf", "-oL", "iperf3", "-s", "-1", "-B", "10.40.40.2", "-p", "5203"],
+      ["stdbuf", "-oL", "iperf3", "-s", "-1", "-B", "10.40.40.2", "-p", "5203"],
     ]);
-    expect(lines.filter((l) => l.startsWith("IRORI_NET_LISTENING"))).toEqual(["IRORI_NET_LISTENING enp1s0f0np0 10.100.112.2:5203"]);
+    expect(lines.filter((l) => l.startsWith("IRORI_NET_LISTENING"))).toEqual(["IRORI_NET_LISTENING enp1s0f0np0 10.40.40.2:5203"]);
   });
 });
 
@@ -79,7 +79,7 @@ describe("listener readiness without a flushed status line (review F1)", () => {
     };
     const lines: string[] = [];
     const started = Date.now();
-    const out = await runNetTestServer({ bindIp: "10.100.112.2", port: 5203, runs: 1, timeoutS: 60 }, (l) => {
+    const out = await runNetTestServer({ bindIp: "10.40.40.2", port: 5203, runs: 1, timeoutS: 60 }, (l) => {
       if (l.startsWith("IRORI_NET_LISTENING")) lines.push(`${Date.now() - started}`);
     }, signal(), deps(run));
     expect(out.ok).toBe(true);
@@ -90,7 +90,7 @@ describe("listener readiness without a flushed status line (review F1)", () => {
   it("does not announce a listener that exits at once (bad address, port taken)", async () => {
     const run: ProcRunner = async () => ({ code: 1, stdout: "", stderr: "iperf3: error - unable to start listener for connections: Address already in use" });
     const lines: string[] = [];
-    const out = await runNetTestServer({ bindIp: "10.100.112.2", port: 5203, runs: 1, timeoutS: 60 }, (l) => lines.push(l), signal(), deps(run));
+    const out = await runNetTestServer({ bindIp: "10.40.40.2", port: 5203, runs: 1, timeoutS: 60 }, (l) => lines.push(l), signal(), deps(run));
     await new Promise((r) => setTimeout(r, 1600));
     expect(out.ok).toBe(false);
     expect(lines.some((l) => l.startsWith("IRORI_NET_LISTENING"))).toBe(false);
@@ -99,13 +99,13 @@ describe("listener readiness without a flushed status line (review F1)", () => {
 });
 
 describe("runNetTestClient", () => {
-  const params = { bindIp: "10.100.112.2", targetIp: "10.100.112.1", port: 5201, durationS: 10, streams: 4, reverse: true, pings: 100 };
+  const params = { bindIp: "10.40.40.2", targetIp: "10.40.40.1", port: 5201, durationS: 10, streams: 4, reverse: true, pings: 100 };
 
   it("refuses a target outside the bind interface's subnet (no flood tool)", async () => {
     const lines: string[] = [];
     const out = await runNetTestClient({ ...params, targetIp: "10.0.0.1" }, (l) => lines.push(l), signal(), deps(vi.fn()));
     expect(out.ok).toBe(false);
-    expect(lines[0]).toBe("error: target 10.0.0.1 is not a peer inside 10.100.112.0/24");
+    expect(lines[0]).toBe("error: target 10.0.0.1 is not a peer inside 10.40.40.0/24");
     expect((await runNetTestClient({ ...params, durationS: 300 }, () => {}, signal(), deps(vi.fn()))).ok).toBe(false);
     expect((await runNetTestClient({ ...params, streams: 64 }, () => {}, signal(), deps(vi.fn()))).ok).toBe(false);
   });
@@ -116,7 +116,7 @@ describe("runNetTestClient", () => {
     const run: ProcRunner = async (cmd, args) => {
       calls.push([cmd, ...args]);
       if (cmd === "ping") {
-        const lines = Array.from({ length: 98 }, (_, i) => `64 bytes from 10.100.112.1: icmp_seq=${i + 1} ttl=64 time=0.0${(i % 9) + 1} ms`);
+        const lines = Array.from({ length: 98 }, (_, i) => `64 bytes from 10.40.40.1: icmp_seq=${i + 1} ttl=64 time=0.0${(i % 9) + 1} ms`);
         return { code: 0, stdout: lines.join("\n"), stderr: "" };
       }
       if (args.includes("-R")) {
@@ -128,9 +128,9 @@ describe("runNetTestClient", () => {
     const lines: string[] = [];
     const out = await runNetTestClient(params, (l) => lines.push(l), signal(), deps(run));
     expect(out.ok).toBe(true);
-    expect(calls[0]).toEqual(["iperf3", "-c", "10.100.112.1", "-B", "10.100.112.2", "-p", "5201", "-J", "-t", "10", "-P", "4"]);
+    expect(calls[0]).toEqual(["iperf3", "-c", "10.40.40.1", "-B", "10.40.40.2", "-p", "5201", "-J", "-t", "10", "-P", "4"]);
     expect(reverseAttempts).toBe(2);
-    expect(calls.at(-1)).toEqual(["ping", "-n", "-c", "100", "-i", "0.01", "-W", "1", "-I", "10.100.112.2", "10.100.112.1"]);
+    expect(calls.at(-1)).toEqual(["ping", "-n", "-c", "100", "-i", "0.01", "-W", "1", "-I", "10.40.40.2", "10.40.40.1"]);
     const resultLine = lines.find((l) => l.startsWith(NET_RESULT_MARKER))!;
     const result = netTestResultSchema.parse(JSON.parse(resultLine.slice(NET_RESULT_MARKER.length)));
     expect(result).toMatchObject({ tool: "iperf3", forwardGbps: 94.21, reverseGbps: 93.7, retransmits: 4, lossPct: 2, durationS: 10, streams: 4, errors: [] });
@@ -163,14 +163,14 @@ describe("parsers and fabric addresses", () => {
 
   it("lists only fabric IPv4 addresses", () => {
     const detail = new Map([
-      ["enp1s0f0np0", { cidrs: ["10.100.112.2/24", "fe80::1/64"] }],
+      ["enp1s0f0np0", { cidrs: ["10.40.40.2/24", "fe80::1/64"] }],
       ["enP7s7", { cidrs: ["10.0.0.4/24"] }],
     ]);
     const facts = new Map([
       ["enp1s0f0np0", { kind: "fabric" }],
       ["enP7s7", { kind: "lan" }],
     ]);
-    expect(fabricAddrsOf(detail, facts)).toEqual([{ iface: "enp1s0f0np0", ip: "10.100.112.2", subnet: "10.100.112.0/24", rdma: null }]);
+    expect(fabricAddrsOf(detail, facts)).toEqual([{ iface: "enp1s0f0np0", ip: "10.40.40.2", subnet: "10.40.40.0/24", rdma: null }]);
   });
 });
 

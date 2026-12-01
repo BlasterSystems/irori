@@ -58,10 +58,10 @@ async function helloConfig(url: string, token: string): Promise<Record<string, u
 describe("config-update prober fields", () => {
   it("carries the interval and expected peers", async () => {
     const { url, created } = await hubWith({
-      getNetConfig: async () => ({ netProbeIntervalS: 10, netPeers: [{ iface: "enp1s0f0np0", ip: "10.100.112.1" }] }),
+      getNetConfig: async () => ({ netProbeIntervalS: 10, netPeers: [{ iface: "enp1s0f0np0", ip: "10.40.40.1" }] }),
     });
     const config = await helloConfig(url, created.token);
-    expect(config).toMatchObject({ type: "config-update", netProbeIntervalS: 10, netPeers: [{ iface: "enp1s0f0np0", ip: "10.100.112.1" }] });
+    expect(config).toMatchObject({ type: "config-update", netProbeIntervalS: 10, netPeers: [{ iface: "enp1s0f0np0", ip: "10.40.40.1" }] });
   });
 
   it("omits the keys when the network service is not ready", async () => {

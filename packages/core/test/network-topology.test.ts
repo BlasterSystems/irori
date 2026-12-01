@@ -92,7 +92,7 @@ describe("deriveTopology on the real fleet capture (four-node ring)", () => {
       expect(l.lanes.every((x) => x.evidence === "subnet")).toBe(true);
     }
     const d12 = t.links.find((l) => [l.a, l.b].sort().join() === [id("DGX-1"), id("DGX-2")].sort().join())!;
-    expect(d12.lanes.map((x) => x.subnet).sort()).toEqual(["10.100.112.0/24", "10.100.113.0/24"]);
+    expect(d12.lanes.map((x) => x.subnet).sort()).toEqual(["10.40.40.0/24", "10.40.41.0/24"]);
     expect(t.switches).toEqual([]);
   });
 
@@ -240,11 +240,11 @@ describe("deriveTopology on synthetic layouts", () => {
 
 describe("helpers", () => {
   it("parses CIDRs and subnet membership", () => {
-    expect(parseIpv4Cidr("10.100.112.2/24")).toEqual({ ip: "10.100.112.2", prefix: 24, subnet: "10.100.112.0/24" });
+    expect(parseIpv4Cidr("10.40.40.2/24")).toEqual({ ip: "10.40.40.2", prefix: 24, subnet: "10.40.40.0/24" });
     expect(parseIpv4Cidr("fe80::1/64")).toBeNull();
     expect(parseIpv4Cidr("10.0.0.1/33")).toBeNull();
-    expect(ipv4InSubnet("10.100.112.1", "10.100.112.0/24")).toBe(true);
-    expect(ipv4InSubnet("10.100.113.1", "10.100.112.0/24")).toBe(false);
+    expect(ipv4InSubnet("10.40.40.1", "10.40.40.0/24")).toBe(true);
+    expect(ipv4InSubnet("10.40.41.1", "10.40.40.0/24")).toBe(false);
   });
 
   it("sums lane rates from node a's side, taking the larger of RDMA and netdev", () => {
