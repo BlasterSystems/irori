@@ -179,21 +179,21 @@ a boolean `hasWebhook`, never the URL. On a rule transition the hub POSTs
 URL (appear is cooldown-bounded; clear is always sent). Setting/clearing is
 audited as `health.rule.put`.
 
-## Agent tooling (refract v0.4.0)
+## Agent tooling (refract v0.5.0)
 
 The agent setup is recorded in `.refract.md` (facts, enabled features, and a
 SHA-256 for every file refract wrote). Re-run or upgrade it through the
 `refract` skill; do not hand-edit managed files outside that flow. The
 per-platform files (hooks, settings, MCP, subagents) are tabulated in
-[PLATFORM_SUPPORT.md](PLATFORM_SUPPORT.md#agent-tooling-configuration-refract-v040).
+[PLATFORM_SUPPORT.md](PLATFORM_SUPPORT.md#agent-tooling-configuration-refract-v050).
 
-Turn-end test hooks (Claude Code `Stop`, omp `agent_end`) are removed
-(IRI-170, 2026-11-30). omp caps every extension event handler at a
-hard-coded 30 000 ms with no settings key (`EXTENSION_HANDLER_TIMEOUT_MS` in
-the extension runner; only `tool_call` has a tunable budget), so an omp hook
-running the full suite could never complete and every turn ended in
-`handler timed out after 30000ms`. Full-suite `pnpm test` enforcement stays
-with CI and the local validation workflow (`DEVELOPMENT_PROCESS.md` §5); no
-per-turn hook runs it. Revisit trigger: reintroduce a synchronous omp hook
-only if omp exposes a configurable event-handler timeout (see
-`.refract.md`).
+Turn-end test hooks: the Claude Code `Stop` hook stays off. The omp
+`agent_end` hook is back since refract v0.5.0 (2026-12-01). omp caps every
+extension event handler at a hard-coded 30 000 ms with no settings key
+(`EXTENSION_HANDLER_TIMEOUT_MS` in the extension runner), which is why the
+synchronous hook was removed in IRI-170 (2026-11-30). The v0.5.0 hook starts
+`pnpm test` in the background and returns at once: one run in flight plus one
+queued follow-up, a 120 s timeout, and a warning (never a block) when a run
+fails or times out. A run that overlaps the agent's own `pnpm test` can time
+out on a green suite (see PLATFORM_SUPPORT.md). Full-suite enforcement stays
+with CI and the local validation workflow (`DEVELOPMENT_PROCESS.md` §5).
