@@ -823,6 +823,276 @@ it("keeps a 12-series engine working when TPOT is absent (IR-330)", async () => 
   expect(seed.engineMeta).not.toHaveProperty("completedDecodeTps");
 });
 
+// ─── Atlas (IR-338) ───────────────────────────────────────────────────────
+
+/** Verbatim `/metrics` from the Atlas engine on DGX-1:8083 (2026-12-02). */
+const ATLAS_METRICS = `# HELP atlas_decoded_tokens_total Tokens decoded, counted as they are produced (rate-friendly)
+# TYPE atlas_decoded_tokens_total counter
+atlas_decoded_tokens_total 71
+# HELP atlas_generation_tokens_total Total tokens generated
+# TYPE atlas_generation_tokens_total counter
+atlas_generation_tokens_total 111
+# HELP atlas_http_bytes_in_total Total HTTP request body bytes
+# TYPE atlas_http_bytes_in_total counter
+atlas_http_bytes_in_total 1958512
+# HELP atlas_http_bytes_out_total Total HTTP response body bytes
+# TYPE atlas_http_bytes_out_total counter
+atlas_http_bytes_out_total 1140076
+# HELP atlas_prompt_tokens_total Total prompt tokens processed
+# TYPE atlas_prompt_tokens_total counter
+atlas_prompt_tokens_total 458034
+# HELP atlas_requests_active Currently active requests
+# TYPE atlas_requests_active gauge
+atlas_requests_active 0
+# HELP atlas_requests_total Total requests processed
+# TYPE atlas_requests_total counter
+atlas_requests_total 24
+# HELP atlas_spec_decode_verify_total MTP draft verify outcomes by K and result
+# TYPE atlas_spec_decode_verify_total counter
+atlas_spec_decode_verify_total{k="dflash",outcome="accept_all"} 2
+atlas_spec_decode_verify_total{k="dflash",outcome="accept_partial"} 8
+# HELP atlas_time_to_first_token_seconds Time to first token
+# TYPE atlas_time_to_first_token_seconds histogram
+atlas_time_to_first_token_seconds_bucket{model="glm-5.3-flash-atlas",le="0.05"} 0
+atlas_time_to_first_token_seconds_bucket{model="glm-5.3-flash-atlas",le="0.1"} 0
+atlas_time_to_first_token_seconds_bucket{model="glm-5.3-flash-atlas",le="0.25"} 3
+atlas_time_to_first_token_seconds_bucket{model="glm-5.3-flash-atlas",le="0.5"} 5
+atlas_time_to_first_token_seconds_bucket{model="glm-5.3-flash-atlas",le="1"} 9
+atlas_time_to_first_token_seconds_bucket{model="glm-5.3-flash-atlas",le="2.5"} 16
+atlas_time_to_first_token_seconds_bucket{model="glm-5.3-flash-atlas",le="5"} 19
+atlas_time_to_first_token_seconds_bucket{model="glm-5.3-flash-atlas",le="10"} 22
+atlas_time_to_first_token_seconds_bucket{model="glm-5.3-flash-atlas",le="30"} 24
+atlas_time_to_first_token_seconds_bucket{model="glm-5.3-flash-atlas",le="60"} 24
+atlas_time_to_first_token_seconds_bucket{model="glm-5.3-flash-atlas",le="+Inf"} 24
+atlas_time_to_first_token_seconds_sum{model="glm-5.3-flash-atlas"} 102.789258379
+atlas_time_to_first_token_seconds_count{model="glm-5.3-flash-atlas"} 24
+# HELP vllm:spec_decode_num_accepted_tokens_total Draft tokens the verify accepted
+# TYPE vllm:spec_decode_num_accepted_tokens_total counter
+vllm:spec_decode_num_accepted_tokens_total 67
+# HELP vllm:spec_decode_num_draft_tokens_total Draft tokens verified
+# TYPE vllm:spec_decode_num_draft_tokens_total counter
+vllm:spec_decode_num_draft_tokens_total 192
+# HELP vllm:spec_decode_num_drafts_total Sequence verifies of a speculative draft
+# TYPE vllm:spec_decode_num_drafts_total counter
+vllm:spec_decode_num_drafts_total 34
+# HELP atlas_prefix_cache_hits_total Prefix cache lookups that found cached blocks
+# TYPE atlas_prefix_cache_hits_total counter
+atlas_prefix_cache_hits_total 16
+# HELP atlas_prefix_cache_misses_total Prefix cache lookups with no match
+# TYPE atlas_prefix_cache_misses_total counter
+atlas_prefix_cache_misses_total 8
+# HELP atlas_prefix_cache_hit_tokens_total Tokens reused from prefix cache
+# TYPE atlas_prefix_cache_hit_tokens_total counter
+atlas_prefix_cache_hit_tokens_total 256
+# HELP atlas_prefix_cache_hit_rate Prefix cache hit rate (0-1)
+# TYPE atlas_prefix_cache_hit_rate gauge
+atlas_prefix_cache_hit_rate 0.6667
+# HELP atlas_kernel_lookups_unresolved Kernel lookups that did not resolve for the live model
+# TYPE atlas_kernel_lookups_unresolved gauge
+atlas_kernel_lookups_unresolved 0
+# HELP atlas_token_entropy_last Most recent per-token entropy (nats)
+# TYPE atlas_token_entropy_last gauge
+atlas_token_entropy_last 0.0000
+# HELP atlas_low_entropy_tokens_total Tokens with entropy below 0.3
+# TYPE atlas_low_entropy_tokens_total counter
+atlas_low_entropy_tokens_total 0
+# HELP atlas_low_entropy_ratio Fraction of tokens with entropy below 0.3
+# TYPE atlas_low_entropy_ratio gauge
+atlas_low_entropy_ratio 0.0000
+`;
+
+const ATLAS_MODELS = {
+  object: "list",
+  data: [{ id: "glm-5.3-flash-atlas", object: "model", owned_by: "atlas-spark", max_model_len: 716800 }],
+};
+
+/** Advance the live counters of the Atlas fixture. */
+function atlasAt(o: { decoded: number; generated: number; prompt: number; cached: number; active: number }): string {
+  return ATLAS_METRICS.replace("atlas_decoded_tokens_total 71", `atlas_decoded_tokens_total ${o.decoded}`)
+    .replace("atlas_generation_tokens_total 111", `atlas_generation_tokens_total ${o.generated}`)
+    .replace("atlas_prompt_tokens_total 458034", `atlas_prompt_tokens_total ${o.prompt}`)
+    .replace("atlas_prefix_cache_hit_tokens_total 256", `atlas_prefix_cache_hit_tokens_total ${o.cached}`)
+    .replace("atlas_requests_active 0", `atlas_requests_active ${o.active}`);
+}
+
+it("detects Atlas from owned_by atlas-spark and reads its atlas_* /metrics (IR-338)", async () => {
+  const clock = makeClock();
+  const state = { metrics: ATLAS_METRICS };
+  const srv = await startTracked({
+    "/v1/models": () => ({ json: ATLAS_MODELS }),
+    "/health": () => ({ json: { status: "ready", model: "glm-5.3-flash-atlas" } }),
+    "/metrics": () => ({ text: state.metrics }),
+  });
+  const probe = new LlmPortProbe({ port: srv.port, now: clock.now });
+
+  const seed = parseSnapshot(await probe.probe(false));
+  expect(seed.backend).toBe("atlas"); // not the vllm fallback
+  expect(seed.detected).toBe(true);
+  expect(seed.model).toBe("glm-5.3-flash-atlas");
+  expect(seed.decodeTps).toBe(0); // counters seeded → rate 0
+  expect(seed.prefillTps).toBe(0);
+  expect(seed.queueRunning).toBe(0);
+  // p95 target 22.8 of 24 lands in (10, 30]: 10 + 20 × (0.8 / 2) = 18 s.
+  expect(seed.ttftP95Ms).toBe(18000);
+  expect(seed.ttftMeanMs).toBe(4282.89); // 102.789 s / 24
+  expect(seed.tokens).toEqual({ generated: 111, prompt: 458034, cached: 256 });
+  expect(seed.engineMeta).toEqual({
+    contextLength: 716800,
+    prefixCacheHitRate: 0.6667,
+    specAcceptRatio: 0.35, // 67 / 192
+    requestsTotal: 24,
+  });
+  // Not published: never fabricated.
+  expect(seed.queueWaiting).toBeNull();
+  expect(seed.kvCachePct).toBeNull();
+  expect(seed.e2eP95Ms).toBeNull();
+  expect(seed.itlP95Ms).toBeNull();
+
+  clock.advance(2000);
+  state.metrics = atlasAt({ decoded: 471, generated: 520, prompt: 478034, cached: 4256, active: 2 });
+  const live = parseSnapshot(await probe.probe(false));
+  expect(live.decodeTps).toBe(200); // Δ400 decoded / 2 s (not the generation counter)
+  expect(live.prefillTps).toBe(8000); // (Δ20000 prompt − Δ4000 cached) / 2 s
+  expect(live.queueRunning).toBe(2);
+  expect(live.tokens).toEqual({ generated: 520, prompt: 478034, cached: 4256 });
+});
+
+it("classifies a 401 /v1/models engine from its atlas_* metrics (IR-338)", async () => {
+  const clock = makeClock();
+  const srv = await startTracked({
+    "/v1/models": () => ({ status: 401, json: { error: "invalid API key" } }),
+    "/metrics": () => ({ text: ATLAS_METRICS }),
+  });
+  const probe = new LlmPortProbe({ port: srv.port, now: clock.now });
+  const seed = parseSnapshot(await probe.probe(false));
+  expect(seed.backend).toBe("atlas");
+  expect(seed.detected).toBe(true);
+  expect(seed.model).toBeNull(); // unreadable behind the token
+  expect(seed.ttftP95Ms).toBe(18000);
+  expect(seed.engineMeta).not.toHaveProperty("contextLength");
+});
+
+it("gives null Atlas rates on a counter reset and null p95 on an inconsistent histogram (IR-338)", async () => {
+  const clock = makeClock();
+  const state = { metrics: atlasAt({ decoded: 500, generated: 600, prompt: 10000, cached: 1000, active: 1 }) };
+  const srv = await startTracked({
+    "/v1/models": () => ({ json: ATLAS_MODELS }),
+    "/metrics": () => ({ text: state.metrics }),
+  });
+  const probe = new LlmPortProbe({ port: srv.port, now: clock.now });
+  parseSnapshot(await probe.probe(false)); // seed
+
+  // Engine restart: every counter drops — a reset, never a negative rate.
+  clock.advance(2000);
+  state.metrics = atlasAt({ decoded: 10, generated: 12, prompt: 500, cached: 0, active: 1 });
+  const reset = parseSnapshot(await probe.probe(false));
+  expect(reset.decodeTps).toBeNull();
+  expect(reset.prefillTps).toBeNull();
+
+  // A truncated body whose +Inf bucket disagrees with _count: p95 is not
+  // computable, the mean (sum/count) still is.
+  clock.advance(2000);
+  state.metrics = ATLAS_METRICS.replace(
+    `atlas_time_to_first_token_seconds_bucket{model="glm-5.3-flash-atlas",le="+Inf"} 24`,
+    `atlas_time_to_first_token_seconds_bucket{model="glm-5.3-flash-atlas",le="+Inf"} 20`,
+  );
+  const torn = parseSnapshot(await probe.probe(false));
+  expect(torn.ttftP95Ms).toBeNull();
+  expect(torn.ttftMeanMs).toBe(4282.89);
+});
+
+it("falls back to the generation counter for Atlas decode when decoded is absent (IR-338)", async () => {
+  const clock = makeClock();
+  const strip = (s: string): string => s.replace(/^atlas_decoded_tokens_total .*\n/m, "");
+  const state = { metrics: strip(ATLAS_METRICS) };
+  const srv = await startTracked({
+    "/v1/models": () => ({ json: ATLAS_MODELS }),
+    "/metrics": () => ({ text: state.metrics }),
+  });
+  const probe = new LlmPortProbe({ port: srv.port, now: clock.now });
+  parseSnapshot(await probe.probe(false));
+  clock.advance(2000);
+  state.metrics = strip(atlasAt({ decoded: 0, generated: 311, prompt: 458034, cached: 256, active: 1 }));
+  const live = parseSnapshot(await probe.probe(false));
+  expect(live.backend).toBe("atlas");
+  expect(live.decodeTps).toBe(100); // Δ200 generated / 2 s
+  expect(live.tokens).toEqual({ generated: 311, prompt: 458034, cached: 256 });
+});
+
+it("treats negative Atlas values as unpublished so the node's llm frame stays valid (IR-338)", async () => {
+  const clock = makeClock();
+  const metrics = ATLAS_METRICS.replace("atlas_prompt_tokens_total 458034", "atlas_prompt_tokens_total -5")
+    .replace("atlas_generation_tokens_total 111", "atlas_generation_tokens_total -1")
+    .replace(
+      `atlas_time_to_first_token_seconds_sum{model="glm-5.3-flash-atlas"} 102.789258379`,
+      `atlas_time_to_first_token_seconds_sum{model="glm-5.3-flash-atlas"} -3`,
+    )
+    .replace("atlas_requests_active 0", "atlas_requests_active -2");
+  const srv = await startTracked({
+    "/v1/models": () => ({ json: ATLAS_MODELS }),
+    "/metrics": () => ({ text: metrics }),
+  });
+  const probe = new LlmPortProbe({ port: srv.port, now: clock.now });
+  // parseSnapshot throws on any schema violation — the hub's safeParse would
+  // otherwise drop every port of the node.
+  const snap = parseSnapshot(await probe.probe(false));
+  expect(snap.prefillTps).toBeNull();
+  expect(snap.ttftMeanMs).toBeNull();
+  expect(snap.queueRunning).toBeNull(); // unpublished, not a reported 0
+  // The ledger never switches counters: decoded does not stand in.
+  // With neither ledger counter usable there is no ledger entry at all.
+  expect(snap.tokens).toBeNull();
+});
+
+it("keeps a real vLLM on the vllm applier and an unknown owner without atlas_* metrics on vllm (IR-338)", async () => {
+  const clock = makeClock();
+  const srv = await startTracked({
+    "/v1/models": () => ({ json: { data: [{ id: "m", owned_by: "vllm" }] } }),
+    "/metrics": () => ({ text: VLLM_METRICS }),
+  });
+  const probe = new LlmPortProbe({ port: srv.port, now: clock.now });
+  const snap = parseSnapshot(await probe.probe(false));
+  expect(snap.backend).toBe("vllm");
+  expect(snap.queueRunning).toBe(2);
+
+  for (const [owner, status] of [["some-gateway", 200], ["", 401]] as const) {
+    const other = await startTracked({
+      "/v1/models": () =>
+        status === 401 ? { status, json: { error: "unauthorized" } } : { json: { data: [{ id: "m", owned_by: owner }] } },
+      "/metrics": () => ({ text: "# nothing atlas here\nfoo_total 1\n" }),
+    });
+    const p = new LlmPortProbe({ port: other.port, now: clock.now });
+    expect(parseSnapshot(await p.probe(false)).backend).toBe("vllm");
+  }
+});
+
+it("never mixes the Atlas ledger counters across passes and withholds prefill while the cached window seeds (IR-338)", async () => {
+  const clock = makeClock();
+  const state = { metrics: ATLAS_METRICS.replace(/^atlas_prefix_cache_hit_tokens_total .*\n/m, "") };
+  const srv = await startTracked({
+    "/v1/models": () => ({ json: ATLAS_MODELS }),
+    "/metrics": () => ({ text: state.metrics }),
+  });
+  const probe = new LlmPortProbe({ port: srv.port, now: clock.now });
+  parseSnapshot(await probe.probe(false)); // seed: no cached counter yet
+
+  // The cached counter appears mid-run: its first pass has no window.
+  clock.advance(2000);
+  state.metrics = atlasAt({ decoded: 81, generated: 111, prompt: 478034, cached: 19000, active: 1 }).replace(
+    /^atlas_generation_tokens_total .*\n/m,
+    "",
+  );
+  const first = parseSnapshot(await probe.probe(false));
+  expect(first.prefillTps).toBeNull(); // not 10000 tok/s of cache reuse
+  expect(first.tokens?.generated).toBeNull(); // generation absent → null, never decoded
+
+  clock.advance(2000);
+  state.metrics = atlasAt({ decoded: 91, generated: 141, prompt: 479034, cached: 19200, active: 1 });
+  const next = parseSnapshot(await probe.probe(false));
+  expect(next.prefillTps).toBe(400); // (Δ1000 − Δ200) / 2 s
+  expect(next.tokens?.generated).toBe(141);
+});
+
 it("never reports an earlier engine's model for the next engine on the port (IRI-187)", async () => {
   const clock = makeClock();
   const state = { locked: false };

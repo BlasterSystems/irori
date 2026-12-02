@@ -71,6 +71,7 @@ describe("backend labels", () => {
     expect(backendLabel("exl3")).toBe("EXL3");
     expect(backendLabel("vllm")).toBe("vLLM");
     expect(backendLabel("tensorfold")).toBe("TensorFold");
+    expect(backendLabel("atlas")).toBe("Atlas"); // IR-338
     expect(backendLabel("llama.cpp")).toBe("llama.cpp");
     expect(backendLabel("unknown")).toBe("unknown");
   });
