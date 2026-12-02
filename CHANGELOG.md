@@ -6,6 +6,21 @@ All notable changes to Irori are recorded here. Format follows
 
 ## [Unreleased]
 
+## [0.13.1] — 2026-12-02
+
+### Fixed
+
+- **An engine Irori launched is always its setup's** (IR-339; ADR-0028 §4).
+  When the agent reports that the engine on a setup's port was launched by
+  Irori for that setup, the setup is running and healthy whatever the model
+  ids say — on the start script's exit, driver-truth polls, health ticks and
+  Start (which now adopts it instead of refusing). A setup whose declared
+  model differs from the served one was silently set to `stopped` and its
+  engine shown as "unmanaged" on the Overview; it now carries the note
+  `serving <id>; this setup declares <id>` on its card, and the Overview
+  shows the engine under the setup. Unknown provenance (older agents) and
+  external engines are unchanged.
+
 ## [0.13.0] — 2026-12-02
 
 ### Added

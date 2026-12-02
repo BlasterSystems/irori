@@ -319,6 +319,14 @@ describe("setup cards", () => {
     expect(setupSubline(setup({ status: "stopped", lastStartedAt: "2026-10-16T00:00:00.000Z" }))).toContain("last start");
     expect(setupSubline(setup({ status: "failed", lastError: "start script exited with code 3" }))).toContain("code 3");
   });
+
+  it("shows the hub's model-mismatch note on a healthy setup and nothing otherwise (IR-339)", () => {
+    const note = "serving glm-5.3-flash-atlas; this setup declares Qwen3.8-Flash-Next-FP4-Local";
+    expect(setupSubline(setup({ status: "running", health: "healthy", lastError: note }))).toBe(note);
+    expect(setupSubline(setup({ status: "running", health: "healthy", lastError: null }))).toBe("");
+    // An older error a healthy row briefly holds until the next tick is not shown (review F3).
+    expect(setupSubline(setup({ status: "running", health: "healthy", lastError: "startup timeout: nothing healthy" }))).toBe("");
+  });
 });
 
 describe("board ordering and summary (IR-152)", () => {

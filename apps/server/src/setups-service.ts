@@ -634,6 +634,26 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
     typeof model === "string" && model.trim().length > 0;
 
   /**
+   * IR-339 (ADR-0028 §4): the agent says Irori launched the engine on the
+   * port for THIS row, so it is the row's own whatever the model ids say. The
+   * model gate below only applies to `unknown` provenance (older agents).
+   */
+  const provenOwn = (snap: PortSnap | null, rowId: string): boolean =>
+    snap !== null && snap.detected && snap.origin === "irori" && snap.originSetupId === rowId;
+
+  /** IR-339: what a proven-own engine says when it serves a model id the row
+   *  does not declare (a mistyped or copied setup model); null otherwise. */
+  const modelMismatchNote = (snap: PortSnap | null, setupModel: string): string | null =>
+    snap !== null && modelKnown(snap.model) && !modelIdMatches(snap.model, setupModel)
+      ? `serving ${snap.model}; this setup declares ${setupModel}`
+      : null;
+
+  /** IR-339 (review F1): a stored note that only described a live engine. It
+   *  must give way to the real reason once that engine is gone. */
+  const MISMATCH_NOTE_RE = /^serving .+; this setup declares /;
+  const isMismatchNote = (note: string | null): boolean => note !== null && MISMATCH_NOTE_RE.test(note);
+
+  /**
    * IRI-188 (ADR-0027): head → port → id of the stopped setup lending its
    * bearer token to that port's probe. An engine started by hand behind a
    * token answers 401, so its model cannot be read and no setup can adopt
@@ -923,9 +943,12 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
     // so a just-settled stop cannot make it stale: checked even in the grace.
     if (snapFresh && snapNow.detected && (snapNow.origin === "external" || !(await portStopSettling(row.headNodeId, row.port)))) {
       const owner = await portOwner(row.headNodeId, row.port, snapNow.model, null, snapNow);
-      if (owner?.id === row.id && modelIdMatches(snapNow.model, row.model)) {
-        await updateRow(row.id, { status: "running", health: "healthy", lastError: null, lastStartedAt: new Date() });
-        announce(row.id, "running", "healthy", null);
+      // IR-339: this row's own Irori-launched engine is adopted whatever the
+      // model ids say (the mismatch rides the note), never refused.
+      if (owner?.id === row.id && (modelIdMatches(snapNow.model, row.model) || provenOwn(snapNow, row.id))) {
+        const note = provenOwn(snapNow, row.id) ? modelMismatchNote(snapNow, row.model) : null;
+        await updateRow(row.id, { status: "running", health: "healthy", lastError: note, lastStartedAt: new Date() });
+        announce(row.id, "running", "healthy", note);
         const [adopted] = await deps.db.select().from(setups).where(eq(setups.id, row.id)).limit(1);
         return toInfoWithRun(adopted!);
       }
@@ -1067,10 +1090,11 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
     let health = row.health;
     let status: SetupStatus = row.status;
     let lastError = row.lastError;
-    if (snap?.detected === true && owner?.id === row.id && modelIdMatches(snap.model, row.model)) {
+    if (snap?.detected === true && owner?.id === row.id && (modelIdMatches(snap.model, row.model) || provenOwn(snap, row.id))) {
       health = "healthy";
       status = "running";
-      lastError = null;
+      // IR-339: a proven-own engine serving another id stays this row's, flagged.
+      lastError = provenOwn(snap, row.id) ? modelMismatchNote(snap, row.model) : null;
     } else if (snap?.detected === true && owner !== null && owner.id !== row.id) {
       // The engine answering this port is a sibling's, never this row's. Only
       // driver truth may stop a row whose own process can still be live (a
@@ -1093,10 +1117,10 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
       // The engine stopped answering (crash, manual kill): demote until it
       // answers again — the probe is the source of truth for health.
       health = "timeout";
-      if (lastError === null) lastError = `engine stopped answering on port ${row.port}`;
+      if (lastError === null || isMismatchNote(lastError)) lastError = `engine stopped answering on port ${row.port}`;
     } else if (row.lastStartedAt !== null && Date.now() - row.lastStartedAt.getTime() > row.startupTimeoutMs) {
       health = "timeout";
-      if (lastError === null) {
+      if (lastError === null || isMismatchNote(lastError)) {
         lastError = `startup timeout: nothing healthy on port ${row.port} after ${Math.round(row.startupTimeoutMs / 60_000)} min`;
       }
     }
@@ -1358,6 +1382,8 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
       let health = row.health;
       let probePromoted = false;
       let foreignNote: string | null = null;
+      /** IR-339: the note for a proven-own engine (undefined = no say). */
+      let ownNote: string | null | undefined;
       let adoptedAt: Date | null = null;
       switch (msg.state) {
         case "starting":
@@ -1375,9 +1401,17 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
             const snap = latestPortSnap(row.headNodeId, row.port);
             // Review N2: an engine the agent says was started outside Irori is
             // not this start's, whatever model it serves.
-            if (snap !== null && snap.detected && snap.origin !== "external" && modelIdMatches(snap.model, row.model)) {
+            if (
+              snap !== null &&
+              snap.detected &&
+              snap.origin !== "external" &&
+              (modelIdMatches(snap.model, row.model) || provenOwn(snap, row.id))
+            ) {
               status = "running";
               health = "healthy";
+              // IR-339: a daemonizing start's own engine with a mismatched id
+              // is flagged, never silently stopped.
+              if (provenOwn(snap, row.id)) ownNote = modelMismatchNote(snap, row.model);
             } else {
               status = "stopped";
               health = null;
@@ -1407,9 +1441,10 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
             // behind a token it does not hold reads as detected, model unread).
             const owner = snap?.detected === true ? await portOwner(row.headNodeId, row.port, snap.model, row.id, snap) : null;
             const mine = !inStopGrace && snap !== null && snap.detected && owner?.id === row.id;
-            if (mine && modelIdMatches(snap.model, row.model)) {
+            if (mine && (modelIdMatches(snap.model, row.model) || provenOwn(snap, row.id))) {
               status = "running";
               health = "healthy";
+              if (provenOwn(snap, row.id)) ownNote = modelMismatchNote(snap, row.model);
               // An adopted engine counts as this row's start (owner ties).
               if (row.status !== "running") adoptedAt = new Date();
               // Mirror evaluateHealth: the engine answering clears the stale
@@ -1435,7 +1470,18 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
           break;
       }
       const lastError =
-        msg.error ?? foreignNote ?? (status === "failed" ? "driver reported failure" : probePromoted ? null : row.lastError);
+        msg.error ??
+        foreignNote ??
+        (status === "failed"
+          ? "driver reported failure"
+          : ownNote !== undefined
+            ? ownNote
+            : probePromoted
+              ? null
+              : // IR-339 (review F1): a demoted row drops a note about an engine it no longer has.
+                status === "stopped" && isMismatchNote(row.lastError)
+                ? null
+                : row.lastError);
       // Driver-truth polls repeat every 15 s; re-announcing an unchanged state
       // floods the feed with identical lines (and rewrites the row for nothing).
       if (status === row.status && health === row.health && lastError === row.lastError) return;

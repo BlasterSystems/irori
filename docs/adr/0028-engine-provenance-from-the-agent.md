@@ -91,6 +91,7 @@ It misses daemonized and Docker engines (IR-151). Rejected.
 - `apps/agent/test/setups.test.ts`: `servePort` and the recorded listener survive a restart; adoption.
 - `apps/server/test/setups.test.ts` ("engine provenance"): launcher before model, no silent adoption, Adopt and its refusals, `servePort` on start.
 - `apps/web/test/serve.test.ts`: the external tag, Adopt into the declaring setup, legacy fallback.
+- IR-339 (2026-12-02): §4 now governs setup *status* too, not only ownership. An engine the agent names as launched for a setup keeps it running and healthy at every gate (start-script exit, driver-truth poll, health tick, Start's adopt) whatever the model ids say; a mismatched id becomes the note `serving <id>; this setup declares <id>`. The Overview hero covers such a port under its setup. Tests: `apps/server/test/setups.test.ts` ("…whatever the model ids say (IR-339)"), `apps/web/test/overview-setup-coverage-ir339.test.ts`.
 
 ## Revisit triggers
 

@@ -52,6 +52,7 @@ import {
   rangeWindowLabel,
   relativeTime,
   ringLentFromMeta,
+  setupHeroRows,
   snapshotNodeWatts,
   TEMP_CRIT_C,
   TEMP_WARN_C,
@@ -189,12 +190,14 @@ const EMPTY_HERO: HeroData = {
 const heroProcesses = computed<HeroProcess[]>(() => {
   const processes: HeroProcess[] = [];
   const covered = new Set<string>();
-  for (const s of setups.value) {
-    // IR-220 round-3 MAJOR: "starting" setups are heroes too — weights load
-    // for tens of seconds and the surface must show that (state chip below).
-    if (s.status !== "running" && s.status !== "starting") continue;
+  // IR-220 round-3 MAJOR: "starting" setups are heroes too — weights load
+  // for tens of seconds and the surface must show that (state chip below).
+  // IR-339: an engine the agent says a setup launched is that setup's,
+  // whatever the row's status reads — never an "unmanaged" card; one card
+  // per port (live rows first).
+  const probeFor = (s: SetupInfo) => live.getLlm(s.headNodeId)?.ports?.find((p) => p.port === s.port) ?? null;
+  for (const { setup: s, snap } of setupHeroRows(setups.value, probeFor)) {
     covered.add(`${s.headNodeId}:${s.port}`);
-    const snap = live.getLlm(s.headNodeId)?.ports?.find((p) => p.port === s.port) ?? null;
     const raw = snap === null ? { ...EMPTY_HERO, port: s.port, model: s.model } : heroDataForPort(snap);
     processes.push({
       key: s.id,

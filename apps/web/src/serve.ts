@@ -576,6 +576,9 @@ export function setupNodeLines(
   return lines;
 }
 
+/** IR-339: the hub's note for an Irori-launched engine serving another model id. */
+const MISMATCH_NOTE_RE = /^serving .+; this setup declares /;
+
 /** Pure: setup summary line under a stopped card (mockup: "stopped 3d ago · …"). */
 export function setupSubline(setup: SetupInfo): string {
   if (setup.status === "stopped") {
@@ -587,6 +590,13 @@ export function setupSubline(setup: SetupInfo): string {
     return `port ${setup.port} answers a different engine — another process took the port. Nothing was stopped.`;
   }
   if (setup.health === "timeout") return setup.lastError ?? "startup timeout";
+  // IR-339: a healthy engine Irori launched for this setup that serves a
+  // different model id carries the hub's note ("serving X; this setup
+  // declares Y"). Only that note is shown: a healthy row can briefly hold an
+  // older error until the next health tick (review F3).
+  if (setup.status === "running" && setup.health === "healthy" && setup.lastError !== null && MISMATCH_NOTE_RE.test(setup.lastError)) {
+    return setup.lastError;
+  }
   return "";
 }
 
