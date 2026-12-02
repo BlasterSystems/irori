@@ -6,6 +6,62 @@ All notable changes to Irori are recorded here. Format follows
 
 ## [Unreleased]
 
+## [0.15.0] — 2026-12-02
+
+### Added
+
+- **Nodes report their RJ45 port's Wake-on-LAN state** (IR-353). The agent
+  reads the wired port with ethtool every five minutes and sends the port,
+  MAC, supported and current modes, and whether the setting survives a
+  reboot (NetworkManager `wake-on-lan` includes `magic`, or Irori's udev
+  rule is installed). A node without ethtool or a wired port reports
+  unknown, never disabled. The hub keeps the reported MAC across restarts,
+  and **Wake** uses it when the node has no typed MAC, which now acts only
+  as an override.
+- **Restart a node** (IR-355): `POST /api/v1/nodes/:id/reboot`, armed in two
+  steps like the shutdown, with its own tokens. The agent acks, then runs
+  `systemctl reboot` after a 10 s grace. It is a new `node-reboot` frame: an
+  agent that does not report the `reboot` capability is refused with
+  `409 too-old` and is never sent a shutdown in its place.
+- **Enable Wake-on-LAN from the hub** (IR-354): `POST /api/v1/nodes/:id/wol`
+  has the agent run `ethtool -s <port> wol g` and keep it across reboots,
+  through NetworkManager when it manages the port, otherwise with an Irori
+  udev rule. The response carries the port's state read back afterwards.
+  Agents without the `wolSet` capability get `409 too-old`.
+- **Shut down or restart every Spark at once** (IR-356):
+  `POST /api/v1/fleet/power/shutdown|reboot`, armed in two steps. Arming
+  returns the exact node list and the token covers only those nodes. The
+  node the hub runs on is left out. Each node gets its own result
+  (`scheduled`, `offline`, `too-old`, `failed`) and its own audit row.
+- **Hub timezone setting** (IR-359): Hub settings gains a Timezone field
+  (IANA name, `UTC` by default; `GET`/`PUT /api/v1/settings/timezone`). The
+  daily power schedule reads its times in this zone.
+- **Power in the top bar** (IR-357), left of Transfers. The panel lists
+  every Spark's RJ45 Wake-on-LAN state (ready, off, lost on reboot, not
+  supported, unknown) with **Enable** per node and **Enable on all**, and
+  offers **Shut down all** and **Restart all**. Each fleet action shows the
+  exact nodes first, warns about nodes that are serving or running a job,
+  offline or too old, then reports a result per node. A badge counts online
+  Sparks that are not wake-ready. `GET /api/v1/fleet/power` backs the panel.
+- **Daily power schedule** (IR-360, ADR-0030). The Power panel sets a daily
+  shutdown and power-on time (hub timezone) and the Sparks it covers; it is
+  off by default. A node that served an inference request in the last 10
+  minutes is left up and retried every 5 minutes for two hours. The node
+  the hub runs on is never included. Power-on uses the Spark's ACPI wake
+  timer, armed by the agent just before the shutdown: Wake-on-LAN does not
+  wake a DGX Spark from poweroff (IR-352). A cluster worker counts as busy
+  while its head serves; set `IRORI_HUB_NODES` when the hub runs in a
+  container on a Spark so the schedule and fleet actions never power off
+  the hub's own machine. The agent powers off only once
+  the timer is armed. Each decision appears in the event feed; the panel
+  shows the next run and the last run's result per node.
+- **Models come back after a power cycle** (IR-361). The setups that were
+  serving before a scheduled shutdown or a **Restart all** are started again
+  once every node they span is back online (cluster setups wait for their
+  workers). A manual **Shut down all** restores nothing, and a record older
+  than 24 h is dropped so a node switched on days later does not start
+  serving by itself. Each restart, or its failure, appears in the event feed.
+
 ## [0.14.1] — 2026-12-02
 
 ### Fixed

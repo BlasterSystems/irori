@@ -15,7 +15,7 @@ export interface NodeFormState {
   ports: string;
   nasRoot: string;
   cacheUser: string;
-  /** IRI-068: Wake-on-LAN MAC (aa:bb:cc:dd:ee:ff); empty = cannot wake. */
+  /** IRI-068: Wake-on-LAN MAC override (aa:bb:cc:dd:ee:ff); empty = the RJ45 MAC the agent reports (IR-353). */
   wolMac: string;
 }
 

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
-import { fetchCadenceMs, fetchEnergyCost, fetchHealthRules, fetchHfTokenStatus, fetchTokenCost, putCadenceMs, putEnergyCost, putHealthRule, putHfToken, putTokenCost } from "../api";
+import { fetchCadenceMs, fetchEnergyCost, fetchHubTimezone, putHubTimezone, fetchHealthRules, fetchHfTokenStatus, fetchTokenCost, putCadenceMs, putEnergyCost, putHealthRule, putHfToken, putTokenCost } from "../api";
 import { serverCadenceMs } from "../version";
 import { auditDomainHash } from "../audit-data";
 import { energyCost, tokenCost } from "../cost-settings";
@@ -60,6 +60,34 @@ async function saveCadence(): Promise<void> {
     cadenceError.value = err instanceof Error ? err.message : String(err);
   } finally {
     cadenceBusy.value = false;
+  }
+}
+
+// ─── Hub timezone (IR-359) ──────────────────────────────────────────────────
+
+/** IANA zones this browser knows, UTC first; free text is still allowed. */
+const timezoneOptions: string[] = (() => {
+  const supported = typeof Intl.supportedValuesOf === "function" ? Intl.supportedValuesOf("timeZone") : [];
+  return ["UTC", ...supported.filter((z) => z !== "UTC")];
+})();
+const timezone = ref<string>("");
+const timezoneBusy = ref(false);
+const timezoneError = ref<string | null>(null);
+const timezoneOk = ref(false);
+
+async function saveTimezone(): Promise<void> {
+  const tz = timezone.value.trim();
+  if (timezoneBusy.value || tz.length === 0) return;
+  timezoneBusy.value = true;
+  timezoneError.value = null;
+  timezoneOk.value = false;
+  try {
+    await putHubTimezone(tz);
+    timezoneOk.value = true;
+  } catch (err) {
+    timezoneError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    timezoneBusy.value = false;
   }
 }
 
@@ -189,6 +217,11 @@ onMounted(async () => {
     // Older hub without the route — leave the field empty and the save disabled.
   }
   try {
+    timezone.value = await fetchHubTimezone();
+  } catch {
+    // Older hub without the route — the field stays empty and Save disabled.
+  }
+  try {
     const energy = await fetchEnergyCost();
     if (energy !== null) {
       energyPrice.value = String(energy.pricePerKwh);
@@ -272,6 +305,24 @@ onMounted(async () => {
               :disabled="cadenceBusy || cadenceSec === null || cadenceSec < 1 || cadenceSec > 60"
               @click="saveCadence"
             >{{ cadenceBusy ? "working…" : "Save cadence" }}</button>
+          </div>
+        </section>
+
+        <section class="setsec">
+          <h4>Timezone</h4>
+          <p v-if="timezoneError" class="banner banner--warn" style="margin-bottom: 8px">{{ timezoneError }}</p>
+          <div class="bs-field">
+            <label class="bs-field__label" for="hubTimezone">IANA timezone</label>
+            <div class="bs-field__box">
+              <input id="hubTimezone" v-model="timezone" list="hubTimezoneOptions" class="bs-field__input" placeholder="UTC" autocomplete="off" />
+              <datalist id="hubTimezoneOptions"><option v-for="z in timezoneOptions" :key="z" :value="z" /></datalist>
+            </div>
+          </div>
+          <p class="stat__sub">
+            The zone the daily power schedule's times are read in (default UTC)<template v-if="timezoneOk"> — saved</template>.
+          </p>
+          <div class="row" style="margin-top: 10px">
+            <button class="btn btn--secondary btn--sm" :disabled="timezoneBusy || timezone.trim().length === 0" @click="saveTimezone">{{ timezoneBusy ? "working…" : "Save timezone" }}</button>
           </div>
         </section>
 

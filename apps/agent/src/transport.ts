@@ -94,7 +94,13 @@ export interface AgentTransportOptions {
   onSetupValidate?: (validateId: string, scripts: string[]) => void;
   onClocksGet?: (id: string) => void;
   onClocksSet?: (id: string, caps: ClocksSetCaps, persist: boolean) => void;
-  onNodeShutdown?: (id: string, graceS: number, origin: string) => void;
+  onNodeShutdown?: (id: string, graceS: number, origin: string, wakeInS?: number) => void;
+  /** IR-360: the node can arm an ACPI wake timer (reported in the hello). */
+  timedWake?: boolean;
+  /** IR-355: armed node reboot. */
+  onNodeReboot?: (id: string, graceS: number, origin: string) => void;
+  /** IR-354: enable Wake-on-LAN on the RJ45 port. */
+  onWolSet?: (id: string) => void;
   /** Server acked a durable usage-batch insert (ids safe to delete locally). */
   onUsageAck?: (ids: string[]) => void;
   /** IRI-078: server acked a durable log-batch insert (ids safe to delete). */
@@ -155,7 +161,10 @@ export class AgentTransport {
   private readonly onSetupValidate?: (validateId: string, scripts: string[]) => void;
   private readonly onClocksGet?: (id: string) => void;
   private readonly onClocksSet?: (id: string, caps: ClocksSetCaps, persist: boolean) => void;
-  private readonly onNodeShutdown?: (id: string, graceS: number, origin: string) => void;
+  private readonly onNodeShutdown?: (id: string, graceS: number, origin: string, wakeInS?: number) => void;
+  private readonly timedWake: boolean;
+  private readonly onNodeReboot?: (id: string, graceS: number, origin: string) => void;
+  private readonly onWolSet?: (id: string) => void;
   private readonly onUsageAck?: (ids: string[]) => void;
   private readonly onLogAck?: (ids: string[]) => void;
   private readonly onReconnect?: () => void;
@@ -228,6 +237,9 @@ export class AgentTransport {
     this.onClocksGet = options.onClocksGet;
     this.onClocksSet = options.onClocksSet;
     this.onNodeShutdown = options.onNodeShutdown;
+    this.timedWake = options.timedWake ?? false;
+    this.onNodeReboot = options.onNodeReboot;
+    this.onWolSet = options.onWolSet;
     this.onUsageAck = options.onUsageAck;
     this.onLogAck = options.onLogAck;
     this.onReconnect = options.onReconnect;
@@ -451,6 +463,12 @@ export class AgentTransport {
         scriptArgs: true,
         // IRI-189/191: snapshots carry provenance; setup-adopt is handled.
         provenance: true,
+        // IR-355: node-reboot is handled.
+        reboot: true,
+        // IR-354: wol-set is handled.
+        wolSet: true,
+        // IR-360: only when the ACPI wake timer exists on this node.
+        ...(this.timedWake ? { timedWake: true } : {}),
         // IR-260: the running bundle's hash — absent on dev runs from
         // sources and on unreadable files; the hub then renders "unknown".
         ...(this.bundleSha256 !== null ? { bundleSha256: this.bundleSha256 } : {}),
@@ -592,7 +610,13 @@ export class AgentTransport {
         );
         break;
       case "node-shutdown":
-        this.onNodeShutdown?.(parsed.data.id, parsed.data.graceS, parsed.data.origin);
+        this.onNodeShutdown?.(parsed.data.id, parsed.data.graceS, parsed.data.origin, parsed.data.wakeInS);
+        break;
+      case "node-reboot":
+        this.onNodeReboot?.(parsed.data.id, parsed.data.graceS, parsed.data.origin);
+        break;
+      case "wol-set":
+        this.onWolSet?.(parsed.data.id);
         break;
       case "usage-batch-ack":
         this.onUsageAck?.(parsed.data.ids);

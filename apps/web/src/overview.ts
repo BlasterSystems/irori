@@ -930,6 +930,10 @@ export function feedLines(
         // IRI-166: the hub's summary already names both nodes.
         lines.push({ t: event.serverTimeMs, text: event.summary });
         break;
+      case "power":
+        // IR-360/361: the hub's summary already names the node.
+        lines.push({ t: event.serverTimeMs, text: `power · ${event.summary}` });
+        break;
       default:
         break; // snapshot/llm/heartbeat never render
     }

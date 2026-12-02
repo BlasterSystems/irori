@@ -66,3 +66,11 @@ export function sendWol(cleanMac: string, broadcastAddr = "255.255.255.255", por
     });
   });
 }
+
+/**
+ * IR-353: which MAC a wake targets — an explicit body MAC, then the typed
+ * node wolMac, then the RJ45 MAC the node's agent reported. Null when none.
+ */
+export function resolveWakeMac(bodyMac: unknown, typedMac: unknown, reportedMac: unknown): string | null {
+  return normalizeMac(bodyMac) ?? normalizeMac(typedMac) ?? normalizeMac(reportedMac);
+}
