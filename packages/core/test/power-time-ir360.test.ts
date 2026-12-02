@@ -20,6 +20,11 @@ describe("nextOccurrenceMs", () => {
     expect(iso(nextOccurrenceMs("01:30", at("2026-11-01T04:00:00Z"), "America/New_York"))).toBe("2026-11-01T05:30:00.000Z");
   });
 
+  it("counts an ambiguous fall-back time once (review R4)", () => {
+    // Between the two 01:30s of 2026-11-01 in New York, the next 01:30 is the next day's.
+    expect(iso(nextOccurrenceMs("01:30", at("2026-11-01T05:45:00Z"), "America/New_York"))).toBe("2026-11-02T06:30:00.000Z");
+  });
+
   it("puts a time skipped by spring-forward just after the gap, in every zone (review NIT 9)", () => {
     // New York 02:30 does not exist on 2026-03-08 → 03:30 EDT (07:30Z).
     const ny = nextOccurrenceMs("02:30", at("2026-03-08T05:00:00Z"), "America/New_York");

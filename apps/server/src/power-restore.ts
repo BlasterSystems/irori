@@ -46,14 +46,24 @@ const members = (s: Pick<SetupInfo, "headNodeId" | "nodes">): string[] => [s.hea
 export function createPowerRestore(deps: PowerRestoreDeps): PowerRestoreService {
   const now = deps.now ?? Date.now;
   const onlineSince = new Map<string, number>();
+  /** When the operator last stopped each setup (a stop during a restore pass wins). */
+  const stoppedAt = new Map<string, number>();
   let busy = false;
+  /** Every read-modify-write of the setting runs through this chain (no lost updates). */
+  let chain: Promise<unknown> = Promise.resolve();
+  function serial<T>(fn: () => Promise<T>): Promise<T> {
+    const run = chain.then(fn, fn);
+    chain = run.catch(() => {});
+    return run;
+  }
 
   function event(kind: PowerEvent["kind"], nodeId: string | null, summary: string): void {
     deps.emit({ type: "power", serverTimeMs: now(), nodeId, kind, summary });
   }
 
   return {
-    async record(nodeIds) {
+    record(nodeIds) {
+      return serial(async () => {
       const affected = new Set(nodeIds);
       const serving = (await deps.listSetups()).filter((s) => (s.status === "running" || s.status === "starting") && members(s).some((n) => affected.has(n)));
       if (serving.length === 0) return;
@@ -65,9 +75,11 @@ export function createPowerRestore(deps: PowerRestoreDeps): PowerRestoreService 
         current[s.id] = { name: s.name, nodeIds: members(s), cycled };
       }
       await deps.setting.set(current);
+      });
     },
 
-    async forget(nodeIds) {
+    forget(nodeIds) {
+      return serial(async () => {
       const gone = new Set(nodeIds);
       const current = await deps.setting.get();
       let changed = false;
@@ -79,13 +91,17 @@ export function createPowerRestore(deps: PowerRestoreDeps): PowerRestoreService 
         else current[id] = { ...r, cycled: kept };
       }
       if (changed) await deps.setting.set(current);
+      });
     },
 
-    async forgetSetup(setupId) {
-      const current = await deps.setting.get();
-      if (current[setupId] === undefined) return;
-      delete current[setupId];
-      await deps.setting.set(current);
+    forgetSetup(setupId) {
+      stoppedAt.set(setupId, now());
+      return serial(async () => {
+        const current = await deps.setting.get();
+        if (current[setupId] === undefined) return;
+        delete current[setupId];
+        await deps.setting.set(current);
+      });
     },
 
     noteOnline(nodeId) {
@@ -102,20 +118,21 @@ export function createPowerRestore(deps: PowerRestoreDeps): PowerRestoreService 
         const t = now();
         const online = deps.online();
         const setups = new Map((await deps.listSetups()).map((s) => [s.id, s]));
-        let changed = false;
+        /** Records this pass settles, with the exact record it read (applied only if unchanged). */
+        const settled = new Map<string, string>();
+        const toStart: Array<{ id: string; name: string; nodeId: string | null }> = [];
         for (const id of ids) {
           const r = records[id]!;
+          const key = JSON.stringify(r);
           const setup = setups.get(id);
           if (setup === undefined) {
-            delete records[id];
-            changed = true;
+            settled.set(id, key);
             continue;
           }
           const cycled = Object.entries(r.cycled);
           const firstAt = Math.min(...cycled.map(([, at]) => at));
           if (cycled.length === 0 || t - firstAt > RESTORE_TTL_MS) {
-            delete records[id];
-            changed = true;
+            settled.set(id, key);
             event("restore-failed", r.nodeIds[0] ?? null, `${r.name} · not restored: its nodes did not come back within 24 h`);
             continue;
           }
@@ -124,23 +141,40 @@ export function createPowerRestore(deps: PowerRestoreDeps): PowerRestoreService 
           if (!back) continue;
           if (setup.status === "running" || setup.status === "starting" || setup.status === "stopping") {
             const lastBack = Math.max(...cycled.map(([n]) => onlineSince.get(n) ?? 0));
-            if (t - lastBack >= RUNNING_GRACE_MS) {
-              // Genuinely serving (not a stale pre-shutdown status): nothing to do.
-              delete records[id];
-              changed = true;
-            }
+            // Genuinely serving (not a stale pre-shutdown status): nothing to do.
+            if (t - lastBack >= RUNNING_GRACE_MS) settled.set(id, key);
             continue;
           }
-          delete records[id];
-          changed = true;
+          settled.set(id, key);
+          toStart.push({ id, name: r.name, nodeId: r.nodeIds[0] ?? null });
+        }
+        // Settle first, so a slow start (up to the 15 s ack) can never be
+        // repeated by the next pass, and apply only this pass's deletions:
+        // a stop, forget or newer record that lands meanwhile is kept.
+        const deleted = new Set<string>();
+        if (settled.size > 0) {
+          await serial(async () => {
+            const current = await deps.setting.get();
+            for (const [id, key] of settled) {
+              if (current[id] !== undefined && JSON.stringify(current[id]) === key) {
+                delete current[id];
+                deleted.add(id);
+              }
+            }
+            if (deleted.size > 0) await deps.setting.set(current);
+          });
+        }
+        for (const s of toStart) {
+          // Start only records this pass removed (an operator stop that got
+          // there first already removed it), and never one stopped since.
+          if (!deleted.has(s.id) || (stoppedAt.get(s.id) ?? Number.NEGATIVE_INFINITY) >= t) continue;
           try {
-            await deps.startSetup(id);
-            event("restore-started", r.nodeIds[0] ?? null, `${r.name} · restarted after the power cycle`);
+            await deps.startSetup(s.id);
+            event("restore-started", s.nodeId, `${s.name} · restarted after the power cycle`);
           } catch (err: unknown) {
-            event("restore-failed", r.nodeIds[0] ?? null, `${r.name} · restart after the power cycle failed: ${err instanceof Error ? err.message : String(err)}`.slice(0, 500));
+            event("restore-failed", s.nodeId, `${s.name} · restart after the power cycle failed: ${err instanceof Error ? err.message : String(err)}`.slice(0, 500));
           }
         }
-        if (changed) await deps.setting.set(records);
       } finally {
         busy = false;
       }

@@ -194,6 +194,46 @@ describe("review fixes", () => {
   });
 });
 
+describe("restore races (review R1)", () => {
+  it("an operator stop during a slow restore pass is never undone", async () => {
+    let t = 1_000_000;
+    let stored: PowerRestore = {};
+    const setting: JsonSetting<PowerRestore> = { get: async () => structuredClone(stored), set: async (v) => void (stored = structuredClone(v)) };
+    const setups = new Map([
+      [S1, setup(S1, "glm", "running", HEAD)],
+      [S2, setup(S2, "qwen", "running", HEAD)],
+    ]);
+    const online = new Set([HEAD]);
+    const started: string[] = [];
+    let releaseStart: () => void = () => {};
+    const svc = createPowerRestore({
+      setting,
+      listSetups: async () => [...setups.values()],
+      startSetup: async (id) => {
+        started.push(id);
+        await new Promise<void>((r) => (releaseStart = r)); // a 15 s ack, held open
+      },
+      online: () => online,
+      emit: () => {},
+      now: () => t,
+    });
+    await svc.record([HEAD]);
+    t += 60_000;
+    svc.noteOnline(HEAD);
+    setups.set(S2, { ...setups.get(S2)!, status: "stopped" }); // S1 still a stale "running"
+    const pass = svc.tryRestore();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(started).toEqual([S2]);
+    await svc.forgetSetup(S1); // operator stops S1 while S2's start is pending
+    releaseStart();
+    await pass;
+    expect(stored[S1]).toBeUndefined(); // not written back
+    setups.set(S1, { ...setups.get(S1)!, status: "stopped" });
+    await svc.tryRestore();
+    expect(started).toEqual([S2]);
+  });
+});
+
 describe("fleet routes and restore", () => {
   function app(recorded: string[][]) {
     const fake = makeFakeStore();

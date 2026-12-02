@@ -19,6 +19,7 @@ function memory<T>(initial: T): JsonSetting<T> & { value: () => T } {
 interface Opts {
   schedule?: Partial<PowerSchedule>;
   setups?: Array<{ headNodeId: string; nodes: Array<{ nodeId: string }>; status: string }>;
+  setupsFail?: boolean;
   tz?: string;
   startMs: number;
   offline?: string[];
@@ -64,7 +65,10 @@ function harness(opts: Opts) {
       }),
       activity,
       restore: { record: async (ids) => void before.push(...ids), forget: async (ids) => void forgotten.push(...ids) },
-      listSetups: async () => opts.setups ?? [],
+      listSetups: async () => {
+        if (opts.setupsFail) throw new Error("db hiccup");
+        return opts.setups ?? [];
+      },
       audit: ({ nodeId, ok }) => void audits.push({ nodeId, ok }),
       emit: (e) => events.push(e),
       now,
@@ -234,6 +238,24 @@ describe("power schedule", () => {
     const tooLate = harness({ startMs: at("2026-12-03T01:30:00Z") });
     await tooLate.tick();
     expect(tooLate.shutdowns).toHaveLength(0);
+  });
+
+  it("dispatches nothing while the setup list cannot be read (review R2)", async () => {
+    const h = harness({ startMs: at("2026-12-02T23:00:00Z"), setupsFail: true });
+    await h.tick();
+    expect(h.shutdowns).toEqual([]);
+    expect(h.state.value().runDate).toBe("2026-12-02");
+  });
+
+  it("measures the 2 h cut-off from the shutdown time, not from a late start (review R3)", async () => {
+    const h = harness({ startMs: at("2026-12-03T00:30:00Z") });
+    h.busy(A);
+    await h.tick();
+    expect(h.state.value().startedAtMs).toBe(at("2026-12-02T23:00:00Z"));
+    h.advance(31 * 60_000); // 01:01 — past 23:00 + 2 h
+    h.busy(A);
+    await h.tick();
+    expect(h.state.value().nodes[A]!.status).toBe("skipped-busy");
   });
 
   it("does nothing while disabled", async () => {

@@ -113,7 +113,9 @@ export function nextOccurrenceMs(hhmm: string, nowMs: number, tz: string): numbe
     const candidates = [...new Set(offsets.map((o) => naive - o))].sort((a, b) => a - b);
     const exact = candidates.filter((c) => zonedClock(c, tz).minutes === target);
     // Skipped wall time: neither candidate reads `hhmm`; the later one lands just after the gap.
-    const pick = exact.length > 0 ? exact.find((c) => c > nowMs) : candidates.at(-1)! > nowMs ? candidates.at(-1) : undefined;
+    // An ambiguous (fall-back) time counts once: its first instant only.
+    const first = exact.length > 0 ? exact[0]! : candidates.at(-1)!;
+    const pick = first > nowMs ? first : undefined;
     if (pick !== undefined) return pick;
   }
   return nowMs + 86_400_000; // unreachable for valid zones

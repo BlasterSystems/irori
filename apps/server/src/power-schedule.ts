@@ -85,11 +85,12 @@ export function createPowerScheduler(deps: PowerSchedulerDeps): PowerScheduler {
     return targets;
   }
 
-  async function startRun(schedule: PowerSchedule, date: string, t: number): Promise<PowerScheduleState> {
+  async function startRun(schedule: PowerSchedule, date: string, t: number, windowStartMs: number): Promise<PowerScheduleState> {
     const targets = await targetsFor(schedule);
     const nodes: PowerScheduleState["nodes"] = {};
     for (const n of targets) nodes[n.id] = { name: n.name, status: "pending", atMs: t, nextTryAtMs: null, wakeAtMs: null, error: null };
-    return { runDate: date, startedAtMs: t, nodes };
+    // The 2 h cut-off runs from the shutdown time, not from a late start.
+    return { runDate: date, startedAtMs: windowStartMs, nodes };
   }
 
   async function step(): Promise<void> {
@@ -102,7 +103,7 @@ export function createPowerScheduler(deps: PowerSchedulerDeps): PowerScheduler {
     if (schedule.enabled) {
       const window = currentWindow(schedule.shutdownAt, t, tz);
       if (window !== null && state.runDate !== window.date) {
-        state = await startRun(schedule, window.date, t);
+        state = await startRun(schedule, window.date, t, window.startMs);
         dirty = true;
       }
     }
@@ -114,7 +115,17 @@ export function createPowerScheduler(deps: PowerSchedulerDeps): PowerScheduler {
       // Re-read every tick: an operator may drop a node from the schedule, or
       // disable it, while it is being retried.
       const stillTargets = new Set((await targetsFor(schedule)).map((x) => x.id));
-      const setups = (await deps.listSetups?.().catch(() => [])) ?? [];
+      // Without the setup list a cluster worker's busy head is invisible:
+      // dispatch nothing this tick (a missing signal means "do nothing").
+      let setups: Awaited<ReturnType<NonNullable<PowerSchedulerDeps["listSetups"]>>> = [];
+      if (deps.listSetups !== undefined) {
+        try {
+          setups = await deps.listSetups();
+        } catch {
+          if (dirty) await deps.state.set(state);
+          return;
+        }
+      }
       const busy = (nodeId: string): boolean => {
         if (deps.activity.isBusy(nodeId)) return true;
         return setups.some((s) => {
