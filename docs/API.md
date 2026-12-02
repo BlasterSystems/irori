@@ -505,6 +505,19 @@ guarantees callers rely on, kept current when behavior changes. Last updated
   Sparks as `{nodes: [{id, name, online, canReboot, canSetWol, wol,
   excluded}]}`; `wol` is the latest snapshot's RJ45 reading (null =
   unknown), `excluded` is `"hub-host"` for the node the hub runs on.
+- `GET /api/v1/power/schedule` / `PUT …/power/schedule` (IR-360, ADR-0030) —
+  the daily power schedule `{enabled, shutdownAt, wakeAt, nodeIds}` (times
+  `HH:MM` in the hub timezone, `wakeAt` null = stay off; off by default).
+  `GET` returns `{schedule, state, timezone, next}`: `state` is the last
+  run (`runDate`, per node `status` among `pending`, `busy`, `shutdown`,
+  `shutdown-no-wake`, `offline`, `skipped-busy`, `failed`), `next` the next
+  shutdown and power-on instants (null while off). `PUT` answers `400` for
+  malformed times, an enabled schedule with no Spark, or equal times;
+  audited as `power.schedule.put`. A node is skipped while it served an
+  inference request in the last 10 min (retried every 5 min for 2 h).
+  The power-on arms the node's ACPI wake timer before the shutdown
+  (`node-shutdown.wakeInS`, agents reporting `timedWake` only); the agent
+  stays up if the timer does not arm. Decisions emit `power` SSE events.
 - `POST /api/v1/fleet/power/:action` (IR-356; `shutdown` | `reboot`) — the
   same two-step armed confirm, for the fleet. Step 1 (`{nodeIds?}`) returns
   `{armed, confirmToken, expiresAt, nodes: [{id, name, online, canReboot}],

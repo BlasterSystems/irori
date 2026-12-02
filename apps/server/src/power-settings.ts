@@ -1,7 +1,19 @@
 import { eq } from "drizzle-orm";
 import { settings } from "@irori/db";
 import type { Db } from "@irori/db";
-import { DEFAULT_HUB_TIMEZONE, hubTimezoneSchema, reportedWolSchema, type HubTimezone, type ReportedWol } from "@irori/core";
+import {
+  DEFAULT_HUB_TIMEZONE,
+  DEFAULT_POWER_SCHEDULE,
+  EMPTY_SCHEDULE_STATE,
+  hubTimezoneSchema,
+  powerScheduleSchema,
+  powerScheduleStateSchema,
+  reportedWolSchema,
+  type HubTimezone,
+  type PowerSchedule,
+  type PowerScheduleState,
+  type ReportedWol,
+} from "@irori/core";
 
 /**
  * IR-351: power-lifecycle state kept in the settings table (key/jsonb rows,
@@ -11,8 +23,20 @@ import { DEFAULT_HUB_TIMEZONE, hubTimezoneSchema, reportedWolSchema, type HubTim
 
 export const REPORTED_WOL_KEY = "power.reported_wol";
 export const HUB_TIMEZONE_KEY = "hub.timezone";
+export const POWER_SCHEDULE_KEY = "power.schedule";
+export const POWER_SCHEDULE_STATE_KEY = "power.schedule_state";
 
 export { reportedWolSchema };
+
+/** IR-360: the operator's daily schedule (off by default). */
+export function powerScheduleSetting(db: Db): JsonSetting<PowerSchedule> {
+  return jsonSetting(db, POWER_SCHEDULE_KEY, powerScheduleSchema, () => ({ ...DEFAULT_POWER_SCHEDULE, nodeIds: [] }));
+}
+
+/** IR-360: the scheduler's persisted run state. */
+export function powerScheduleStateSetting(db: Db): JsonSetting<PowerScheduleState> {
+  return jsonSetting(db, POWER_SCHEDULE_STATE_KEY, powerScheduleStateSchema, () => ({ ...EMPTY_SCHEDULE_STATE, nodes: {} }));
+}
 
 /** IR-359: the hub timezone setting (UTC when unset). */
 export function hubTimezoneSetting(db: Db): JsonSetting<HubTimezone> {

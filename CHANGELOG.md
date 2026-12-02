@@ -41,6 +41,15 @@ All notable changes to Irori are recorded here. Format follows
   exact nodes first, warns about nodes that are serving or running a job,
   offline or too old, then reports a result per node. A badge counts online
   Sparks that are not wake-ready. `GET /api/v1/fleet/power` backs the panel.
+- **Daily power schedule** (IR-360, ADR-0030). The Power panel sets a daily
+  shutdown and power-on time (hub timezone) and the Sparks it covers; it is
+  off by default. A node that served an inference request in the last 10
+  minutes is left up and retried every 5 minutes for two hours. The node
+  the hub runs on is never included. Power-on uses the Spark's ACPI wake
+  timer, armed by the agent just before the shutdown: Wake-on-LAN does not
+  wake a DGX Spark from poweroff (IR-352). The agent powers off only once
+  the timer is armed. Each decision appears in the event feed; the panel
+  shows the next run and the last run's result per node.
 
 ## [0.14.1] — 2026-12-02
 

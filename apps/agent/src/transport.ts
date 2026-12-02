@@ -94,7 +94,9 @@ export interface AgentTransportOptions {
   onSetupValidate?: (validateId: string, scripts: string[]) => void;
   onClocksGet?: (id: string) => void;
   onClocksSet?: (id: string, caps: ClocksSetCaps, persist: boolean) => void;
-  onNodeShutdown?: (id: string, graceS: number, origin: string) => void;
+  onNodeShutdown?: (id: string, graceS: number, origin: string, wakeInS?: number) => void;
+  /** IR-360: the node can arm an ACPI wake timer (reported in the hello). */
+  timedWake?: boolean;
   /** IR-355: armed node reboot. */
   onNodeReboot?: (id: string, graceS: number, origin: string) => void;
   /** IR-354: enable Wake-on-LAN on the RJ45 port. */
@@ -159,7 +161,8 @@ export class AgentTransport {
   private readonly onSetupValidate?: (validateId: string, scripts: string[]) => void;
   private readonly onClocksGet?: (id: string) => void;
   private readonly onClocksSet?: (id: string, caps: ClocksSetCaps, persist: boolean) => void;
-  private readonly onNodeShutdown?: (id: string, graceS: number, origin: string) => void;
+  private readonly onNodeShutdown?: (id: string, graceS: number, origin: string, wakeInS?: number) => void;
+  private readonly timedWake: boolean;
   private readonly onNodeReboot?: (id: string, graceS: number, origin: string) => void;
   private readonly onWolSet?: (id: string) => void;
   private readonly onUsageAck?: (ids: string[]) => void;
@@ -234,6 +237,7 @@ export class AgentTransport {
     this.onClocksGet = options.onClocksGet;
     this.onClocksSet = options.onClocksSet;
     this.onNodeShutdown = options.onNodeShutdown;
+    this.timedWake = options.timedWake ?? false;
     this.onNodeReboot = options.onNodeReboot;
     this.onWolSet = options.onWolSet;
     this.onUsageAck = options.onUsageAck;
@@ -463,6 +467,8 @@ export class AgentTransport {
         reboot: true,
         // IR-354: wol-set is handled.
         wolSet: true,
+        // IR-360: only when the ACPI wake timer exists on this node.
+        ...(this.timedWake ? { timedWake: true } : {}),
         // IR-260: the running bundle's hash — absent on dev runs from
         // sources and on unreadable files; the hub then renders "unknown".
         ...(this.bundleSha256 !== null ? { bundleSha256: this.bundleSha256 } : {}),
@@ -604,7 +610,7 @@ export class AgentTransport {
         );
         break;
       case "node-shutdown":
-        this.onNodeShutdown?.(parsed.data.id, parsed.data.graceS, parsed.data.origin);
+        this.onNodeShutdown?.(parsed.data.id, parsed.data.graceS, parsed.data.origin, parsed.data.wakeInS);
         break;
       case "node-reboot":
         this.onNodeReboot?.(parsed.data.id, parsed.data.graceS, parsed.data.origin);

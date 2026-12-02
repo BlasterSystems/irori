@@ -1,4 +1,4 @@
-import { isWolReady, type HardwareSnapshot, type NodeInfo, type WolState } from "@irori/core";
+import { isWolReady, type HardwareSnapshot, type NodeInfo, type PowerSchedule, type PowerScheduleState, type ScheduleNodeStatus, type WolState } from "@irori/core";
 import type { JobLive } from "./jobs";
 import type { LlmLiveEntry } from "./live";
 
@@ -16,6 +16,8 @@ export interface FleetPowerNode {
   online: boolean;
   canReboot: boolean;
   canSetWol: boolean;
+  /** IR-360: the agent can arm an ACPI wake timer (scheduled power-on). */
+  canTimedWake: boolean;
   wol: WolState | null;
   /** Set when the node is left out of fleet actions (the hub runs on it). */
   excluded: "hub-host" | null;
@@ -122,4 +124,36 @@ export function outcomeLabel(s: PowerOutcome, action: FleetAction): string {
     case "failed":
       return "failed";
   }
+}
+
+// ─── IR-360: daily schedule ──────────────────────────────────────────────────
+
+export interface ScheduleView {
+  schedule: PowerSchedule;
+  state: PowerScheduleState;
+  timezone: string;
+  next: { shutdownAt: string; wakeAt: string | null } | null;
+}
+
+export async function fetchPowerSchedule(signal?: AbortSignal): Promise<ScheduleView> {
+  return jsonOrThrow<ScheduleView>(await fetch("/api/v1/power/schedule", { headers: { accept: "application/json" }, signal }));
+}
+
+export async function putPowerSchedule(schedule: PowerSchedule): Promise<ScheduleView> {
+  return jsonOrThrow<ScheduleView>(await fetch("/api/v1/power/schedule", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(schedule) }));
+}
+
+export const SCHEDULE_STATUS_TEXT: Record<ScheduleNodeStatus, string> = {
+  pending: "waiting",
+  busy: "serving — retrying every 5 min",
+  shutdown: "shut down, power-on armed",
+  "shutdown-no-wake": "shut down, no power-on",
+  offline: "already offline",
+  "skipped-busy": "skipped — busy for 2 h",
+  failed: "failed",
+};
+
+/** A wall-clock instant in the hub timezone, e.g. "Thu 07:00". */
+export function hubTime(iso: string, tz: string): string {
+  return new Intl.DateTimeFormat("en-GB", { timeZone: tz, weekday: "short", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(new Date(iso));
 }

@@ -599,3 +599,25 @@ it("reports the wolSet capability and routes wol-set to its handler (IR-354)", a
   server.broadcast({ type: "wol-set", id });
   await vi.waitFor(() => expect(sets).toEqual([id]));
 });
+
+it("reports timedWake only when the node has the timer, and passes wakeInS to the shutdown handler (IR-360)", async () => {
+  const server = await startFakeServer(30);
+  teardown.push(server.close);
+  const shutdowns: Array<[string, number | undefined]> = [];
+  const transport = makeTransport({ timedWake: true, onNodeShutdown: (id, _g, _o, wakeInS) => shutdowns.push([id, wakeInS]) });
+  transport.connect(server.url);
+  teardown.push(() => transport.stop());
+  await vi.waitFor(() => expect(server.hellos).toHaveLength(1));
+  expect(server.hellos[0]!.timedWake).toBe(true);
+  const id = randomUUID();
+  server.broadcast({ type: "node-shutdown", id, graceS: 10, origin: "schedule", wakeInS: 28_800 });
+  await vi.waitFor(() => expect(shutdowns).toEqual([[id, 28_800]]));
+
+  const server2 = await startFakeServer(30);
+  teardown.push(server2.close);
+  const plain = makeTransport();
+  plain.connect(server2.url);
+  teardown.push(() => plain.stop());
+  await vi.waitFor(() => expect(server2.hellos).toHaveLength(1));
+  expect(server2.hellos[0]!.timedWake).toBeUndefined();
+});

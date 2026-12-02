@@ -8,6 +8,11 @@ import {
   confirmFleetPower,
   enableWol,
   fetchFleetPower,
+  fetchPowerSchedule,
+  hubTime,
+  putPowerSchedule,
+  SCHEDULE_STATUS_TEXT,
+  type ScheduleView,
   outcomeLabel,
   wolReadiness,
   type FleetAction,
@@ -33,7 +38,59 @@ async function load(): Promise<void> {
     loadError.value = err instanceof Error ? err.message : String(err);
   }
 }
-onMounted(() => void load());
+onMounted(() => {
+  void load();
+  void loadSchedule();
+});
+
+// ─── Daily schedule (IR-360, ADR-0030) ──────────────────────────────────────
+
+const view = ref<ScheduleView | null>(null);
+const draft = ref<{ enabled: boolean; shutdownAt: string; wakeAt: string; nodeIds: string[] } | null>(null);
+const scheduleBusy = ref(false);
+const scheduleError = ref<string | null>(null);
+const scheduleSaved = ref(false);
+
+function seedDraft(v: ScheduleView): void {
+  draft.value = { enabled: v.schedule.enabled, shutdownAt: v.schedule.shutdownAt, wakeAt: v.schedule.wakeAt ?? "", nodeIds: [...v.schedule.nodeIds] };
+}
+async function loadSchedule(): Promise<void> {
+  try {
+    view.value = await fetchPowerSchedule();
+    seedDraft(view.value);
+  } catch (err) {
+    scheduleError.value = err instanceof Error ? err.message : String(err);
+  }
+}
+function toggleNode(id: string, on: boolean): void {
+  if (draft.value === null) return;
+  const set = new Set(draft.value.nodeIds);
+  if (on) set.add(id);
+  else set.delete(id);
+  draft.value.nodeIds = [...set];
+}
+async function saveSchedule(): Promise<void> {
+  const d = draft.value;
+  if (d === null || scheduleBusy.value) return;
+  scheduleBusy.value = true;
+  scheduleError.value = null;
+  scheduleSaved.value = false;
+  try {
+    view.value = await putPowerSchedule({ enabled: d.enabled, shutdownAt: d.shutdownAt, wakeAt: d.wakeAt === "" ? null : d.wakeAt, nodeIds: d.nodeIds });
+    seedDraft(view.value);
+    scheduleSaved.value = true;
+  } catch (err) {
+    scheduleError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    scheduleBusy.value = false;
+  }
+}
+const lastRun = computed(() => {
+  const st = view.value?.state;
+  if (st === undefined || st.runDate === null) return [];
+  return Object.entries(st.nodes).map(([id, n]) => ({ id, ...n }));
+});
+const schedulable = computed(() => nodes.value.filter((n) => n.excluded === null));
 
 /** The live snapshot's reading wins over the panel's last fetch. */
 function wolOf(n: FleetPowerNode): FleetPowerNode["wol"] {
@@ -208,10 +265,54 @@ function warningFor(n: FleetArm["nodes"][number], action: FleetAction): string |
           </li>
         </ul>
       </div>
+
+      <div class="xsub"><span class="label">Daily schedule · Sparks</span></div>
+      <div v-if="draft !== null && view !== null" class="dockrow">
+        <label class="row" style="gap: 8px">
+          <input v-model="draft.enabled" type="checkbox" />
+          <span>Shut down every day, unless a node served a request in the last 10 min</span>
+        </label>
+        <div class="row sched-times">
+          <label class="bs-field__label" for="schedShutdown">Shut down at</label>
+          <input id="schedShutdown" v-model="draft.shutdownAt" type="time" class="bs-field__input sched-time" />
+          <label class="bs-field__label" for="schedWake">Power on at</label>
+          <input id="schedWake" v-model="draft.wakeAt" type="time" class="bs-field__input sched-time" />
+        </div>
+        <p class="stat__sub faint" style="margin: 2px 0 6px">
+          Times in {{ view.timezone }} (Hub settings). Leave power-on empty to stay off. A busy node is retried every 5 min for 2 h.
+        </p>
+        <ul class="armlist" aria-label="Scheduled Sparks">
+          <li v-for="n in schedulable" :key="n.id">
+            <label class="row" style="gap: 6px">
+              <input type="checkbox" :checked="draft.nodeIds.includes(n.id)" @change="toggleNode(n.id, ($event.target as HTMLInputElement).checked)" />
+              <span class="mono">{{ n.name }}</span>
+              <span v-if="draft.wakeAt !== '' && !n.canTimedWake" class="warn"> — no power-on: {{ n.online ? "no wake timer on this node or agent too old" : "offline" }}</span>
+            </label>
+          </li>
+        </ul>
+        <p v-if="scheduleError !== null" class="stat__sub" style="margin: 4px 0; color: var(--thread-ink)">{{ scheduleError }}</p>
+        <div class="row" style="justify-content: space-between; gap: 8px">
+          <span class="stat__sub faint">
+            <template v-if="view.next !== null">next: off {{ hubTime(view.next.shutdownAt, view.timezone) }}<template v-if="view.next.wakeAt !== null"> · on {{ hubTime(view.next.wakeAt, view.timezone) }}</template></template>
+            <template v-else>schedule off</template>
+            <template v-if="scheduleSaved"> · saved</template>
+          </span>
+          <button class="btn btn--secondary btn--sm" :disabled="scheduleBusy" @click="saveSchedule">{{ scheduleBusy ? "working…" : "Save schedule" }}</button>
+        </div>
+        <template v-if="lastRun.length > 0">
+          <div class="stat__sub" style="margin-top: 8px">Last run · {{ view.state.runDate }}</div>
+          <ul class="armlist" aria-label="Last scheduled run">
+            <li v-for="r in lastRun" :key="r.id">
+              <span class="mono">{{ r.name }}</span> — {{ SCHEDULE_STATUS_TEXT[r.status] }}<template v-if="r.error !== null">: {{ r.error }}</template>
+            </li>
+          </ul>
+        </template>
+      </div>
+      <p v-else-if="scheduleError !== null" class="banner banner--warn" style="margin: 10px 14px">{{ scheduleError }}</p>
     </div>
     <div class="dock-foot">
       <span class="stat__sub faint">actions are audited · 10 s grace</span>
-      <button class="bs-link" @click="load">Refresh</button>
+      <button class="bs-link" @click="load(); loadSchedule()">Refresh</button>
     </div>
   </aside>
 </template>
@@ -302,6 +403,16 @@ function warningFor(n: FleetArm["nodes"][number], action: FleetAction): string |
   margin: 6px 0 8px;
   padding: 0;
   font-size: 12px;
+}
+.sched-times {
+  gap: 8px;
+  align-items: center;
+  margin-top: 8px;
+  flex-wrap: wrap;
+}
+.sched-time {
+  width: auto;
+  font-family: var(--font-mono);
 }
 .armlist .mono {
   font-family: var(--font-mono);

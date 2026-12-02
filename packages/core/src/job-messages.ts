@@ -240,6 +240,10 @@ export const nodeShutdownMsgSchema = z.object({
   id: z.string().uuid(),
   graceS: z.number().int().positive().max(300),
   origin: z.string().min(1).max(200),
+  /** IR-360 (ADR-0030): arm the node's ACPI wake timer for this many seconds
+   *  before powering off; the agent powers off only if the timer armed. Sent
+   *  only to agents whose hello reports `timedWake`. */
+  wakeInS: z.number().int().min(60).max(7 * 86_400).optional(),
 });
 
 /** Agent → server: shutdown frame accepted (the poweroff follows the grace). */

@@ -29,6 +29,7 @@ import { AgentTransport, type LlmRuntimeConfig } from "./transport.js";
 import { selfBundleSha256Sync } from "./bundle.js";
 import { AGENT_VERSION } from "./version.js";
 import { createWolReader } from "./wol.js";
+import { armWakeTimer, hasTimedWake } from "./acpi-wake.js";
 import { log, logger } from "./logger.js";
 
 function fail(message: string): never {
@@ -530,9 +531,26 @@ async function run(): Promise<void> {
         transport.sendAgentServer({ type: "clocks-set-result", id, ok: false, error: err instanceof Error ? err.message : String(err) }),
       );
     },
-    onNodeShutdown: (id, graceS, origin) => {
-      scheduleNodeShutdown(graceS, origin, (line) => log(line));
-      transport.sendAgentServer({ type: "node-shutdown-ack", id, ok: true, error: null });
+    timedWake: hasTimedWake(),
+    onNodeShutdown: (id, graceS, origin, wakeInS) => {
+      if (wakeInS === undefined) {
+        scheduleNodeShutdown(graceS, origin, (line) => log(line));
+        transport.sendAgentServer({ type: "node-shutdown-ack", id, ok: true, error: null });
+        return;
+      }
+      // IR-360 (ADR-0030): a shutdown that promises a power-on happens only
+      // once the wake timer is armed — otherwise the node stays up.
+      void armWakeTimer(wakeInS)
+        .then((armed) => {
+          log(`wake timer armed: power-on in ${armed}s`);
+          scheduleNodeShutdown(graceS, origin, (line) => log(line));
+          transport.sendAgentServer({ type: "node-shutdown-ack", id, ok: true, error: null });
+        })
+        .catch((err: unknown) => {
+          const msg = `wake timer not armed, staying up: ${err instanceof Error ? err.message : String(err)}`;
+          log(msg);
+          transport.sendAgentServer({ type: "node-shutdown-ack", id, ok: false, error: msg.slice(0, 500) });
+        });
     },
     onWolSet: (id) => {
       void wolReader

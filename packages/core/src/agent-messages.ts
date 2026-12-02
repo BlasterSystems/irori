@@ -44,6 +44,9 @@ export const helloMsgSchema = z.object({
   /** IR-354: the agent handles `wol-set`. Absent = not capable (the UI
    *  disables Enable with an "update agent" hint). */
   wolSet: z.boolean().optional(),
+  /** IR-360 (ADR-0030): the node has an ACPI wake timer the agent can arm
+   *  before a shutdown (`node-shutdown.wakeInS`). Absent = no timed power-on. */
+  timedWake: z.boolean().optional(),
   /** IR-260: sha256 hex of the agent's own bundle file (argv[1]). Absent on
    *  pre-IR-260 agents and when the bundle cannot be located — the hub then
    *  reports the node's bundle state as unknown. */

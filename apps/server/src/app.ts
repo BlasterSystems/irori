@@ -21,7 +21,7 @@ import { type AnalyticsService } from "./analytics.js";
 import { type CleanupService } from "./cleanup-service.js";
 import { inventoryStale, type InventoryService } from "./inventory-service.js";
 import { analyticsLensSchema, analyticsRangeSchema, usageCostGroupBySchema, usageLiveQuerySchema, usageRangeSchema, type UsageRange } from "@irori/core";
-import { energyCostPutSchema, tokenCostPutSchema, modelPricePutSchema, modelctlPinPutSchema, hubTimezoneSchema, type HubTimezone, type EnergyCost, type TokenCost, type ModelctlPinResponse, type ModelPricesResponse } from "@irori/core";
+import { energyCostPutSchema, tokenCostPutSchema, modelPricePutSchema, modelctlPinPutSchema, hubTimezoneSchema, powerScheduleSchema, nextOccurrenceMs, DEFAULT_HUB_TIMEZONE, type HubTimezone, type PowerSchedule, type PowerScheduleState, type EnergyCost, type TokenCost, type ModelctlPinResponse, type ModelPricesResponse } from "@irori/core";
 import type { CostService } from "./cost.js";
 import type { HealthService } from "./health.js";
 import { renderPrometheus } from "./metrics.js";
@@ -283,7 +283,7 @@ export interface AppDeps {
   rings: Rings;
   /** SSE hub; when wrapped in the IRI-013 recording feed it also serves /events/recent history. */
   sse: SseHub & { recent?(limit?: number): SseEvent[] };
-  getHub: () => Pick<AgentHub, "online" | "sendToNode" | "refreshConfig" | "clocks" | "setClocks" | "shutdownNode" | "rebootNode" | "supportsReboot" | "setWol" | "supportsWolSet" | "isScopeCapable"> | null;
+  getHub: () => Pick<AgentHub, "online" | "sendToNode" | "refreshConfig" | "clocks" | "setClocks" | "shutdownNode" | "rebootNode" | "supportsReboot" | "setWol" | "supportsWolSet" | "supportsTimedWake" | "isScopeCapable"> | null;
   getHealth?: () => HealthService | null;
   getNodesSnapshot?: () => Promise<Array<{ id: string; name: string; online: boolean; snapshot: HardwareSnapshot | null }>>;
   /** IRI-081: cached/release-notes baseline (created in index.ts with the db). */
@@ -296,6 +296,8 @@ export interface AppDeps {
   getReportedWol?: () => ReportedWolService | null;
   /** IR-359: hub-wide timezone setting (UTC by default). */
   getHubTimezone?: () => JsonSetting<HubTimezone> | null;
+  /** IR-360: daily power schedule and its persisted run state. */
+  getPowerSchedule?: () => { schedule: JsonSetting<PowerSchedule>; state: JsonSetting<PowerScheduleState> } | null;
   version: string;
   /** Git tag the image was built from (IRORI_GIT_TAG); null for local builds. */
   tag: string | null;
@@ -1637,11 +1639,54 @@ export function createApp(deps: AppDeps): Express {
       online: online.has(t.id),
       canReboot: hub?.supportsReboot(t.id) ?? false,
       canSetWol: hub?.supportsWolSet(t.id) ?? false,
+      canTimedWake: hub?.supportsTimedWake(t.id) ?? false,
       wol: deps.rings.latest(t.id)?.wol ?? null,
       excluded: excludedReason,
     });
     res.json({ nodes: [...targets.map((t) => row(t, null)), ...excluded.map((e) => row(e, e.reason))] });
   });
+
+  // IR-360 (ADR-0030): the daily power schedule, its last run and next times.
+  async function scheduleView(power: NonNullable<ReturnType<NonNullable<AppDeps["getPowerSchedule"]>>>) {
+    const [schedule, state] = await Promise.all([power.schedule.get(), power.state.get()]);
+    const timezone = (await deps.getHubTimezone?.()?.get())?.timezone ?? DEFAULT_HUB_TIMEZONE;
+    const now = Date.now();
+    return {
+      schedule,
+      state,
+      timezone,
+      next: schedule.enabled
+        ? {
+            shutdownAt: new Date(nextOccurrenceMs(schedule.shutdownAt, now, timezone)).toISOString(),
+            wakeAt: schedule.wakeAt === null ? null : new Date(nextOccurrenceMs(schedule.wakeAt, nextOccurrenceMs(schedule.shutdownAt, now, timezone), timezone)).toISOString(),
+          }
+        : null,
+    };
+  }
+
+  app.get("/api/v1/power/schedule", async (_req, res) => {
+    const power = deps.getPowerSchedule?.() ?? null;
+    if (power === null) return res.status(503).json({ error: "database unavailable" });
+    res.json(await scheduleView(power));
+  });
+
+  app.put(
+    "/api/v1/power/schedule",
+    audit({ action: "power.schedule.put", targetType: "settings", targetId: () => "power-schedule", summary: (req) => {
+      const b = req.body as { enabled?: unknown; shutdownAt?: unknown; wakeAt?: unknown } | undefined;
+      return `power schedule ${b?.enabled === true ? "on" : "off"} (shutdown ${String(b?.shutdownAt)}, power-on ${String(b?.wakeAt)})`;
+    } }, getAudit),
+    async (req, res) => {
+      const power = deps.getPowerSchedule?.() ?? null;
+      if (power === null) return res.status(503).json({ error: "database unavailable" });
+      const body = powerScheduleSchema.safeParse(req.body);
+      if (!body.success) return sendZodError(res, body.error);
+      if (body.data.enabled && body.data.nodeIds.length === 0) return res.status(400).json({ error: "pick at least one Spark before turning the schedule on" });
+      if (body.data.wakeAt !== null && body.data.wakeAt === body.data.shutdownAt) return res.status(400).json({ error: "the power-on time must differ from the shutdown time" });
+      await power.schedule.set(body.data);
+      res.json(await scheduleView(power));
+    },
+  );
 
   // IR-356: fleet-wide shutdown/reboot. The arm step returns the exact node
   // list; the token is bound to that list, so a node added between arm and
