@@ -477,6 +477,9 @@ guarantees callers rely on, kept current when behavior changes. Last updated
   `usage_buckets` stamps.
 - `GET /api/v1/settings/token-cost` / `PUT …/token-cost` (`{input, cached,
   output, currency}` — €/Mtok per class) — the global default price.
+- `GET /api/v1/settings/timezone` / `PUT …/timezone` (`{timezone}`) — IR-359
+  hub-wide IANA timezone, `UTC` when unset; `400` for a name `Intl` does not
+  know. The daily power schedule reads its times in this zone.
 - `GET /api/v1/settings/model-prices` / `PUT …/model-prices` (`{pattern,
   input, cached, output, currency}`) / `DELETE …/model-prices/:pattern` —
   per-model overrides; exact match beats the longest glob prefix beats the

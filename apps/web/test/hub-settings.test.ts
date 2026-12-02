@@ -25,3 +25,9 @@ it("HubSettingsModal keeps the token write-only and tri-state", () => {
   expect(modalSource).toContain('v-model="token"');
   expect(modalSource).not.toMatch(/:value="(token|configured)/);
 });
+
+it("HubSettingsModal edits the hub timezone, defaulting to UTC (IR-359)", () => {
+  for (const token of ["<h4>Timezone</h4>", 'list="hubTimezoneOptions"', "putHubTimezone", "fetchHubTimezone", "Save timezone", '["UTC",']) {
+    expect(modalSource).toContain(token);
+  }
+});

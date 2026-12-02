@@ -1,7 +1,7 @@
 import { eq } from "drizzle-orm";
 import { settings } from "@irori/db";
 import type { Db } from "@irori/db";
-import { reportedWolSchema, type ReportedWol } from "@irori/core";
+import { DEFAULT_HUB_TIMEZONE, hubTimezoneSchema, reportedWolSchema, type HubTimezone, type ReportedWol } from "@irori/core";
 
 /**
  * IR-351: power-lifecycle state kept in the settings table (key/jsonb rows,
@@ -10,8 +10,14 @@ import { reportedWolSchema, type ReportedWol } from "@irori/core";
  */
 
 export const REPORTED_WOL_KEY = "power.reported_wol";
+export const HUB_TIMEZONE_KEY = "hub.timezone";
 
 export { reportedWolSchema };
+
+/** IR-359: the hub timezone setting (UTC when unset). */
+export function hubTimezoneSetting(db: Db): JsonSetting<HubTimezone> {
+  return jsonSetting(db, HUB_TIMEZONE_KEY, hubTimezoneSchema, () => ({ timezone: DEFAULT_HUB_TIMEZONE }));
+}
 
 /** The parse surface jsonSetting needs (any zod schema satisfies it). */
 export interface Parser<T> {

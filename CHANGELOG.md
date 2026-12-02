@@ -31,6 +31,9 @@ All notable changes to Irori are recorded here. Format follows
   returns the exact node list and the token covers only those nodes. The
   node the hub runs on is left out. Each node gets its own result
   (`scheduled`, `offline`, `too-old`, `failed`) and its own audit row.
+- **Hub timezone setting** (IR-359): Hub settings gains a Timezone field
+  (IANA name, `UTC` by default; `GET`/`PUT /api/v1/settings/timezone`). The
+  daily power schedule reads its times in this zone.
 
 ## [0.14.1] — 2026-12-02
 

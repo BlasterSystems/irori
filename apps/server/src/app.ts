@@ -10,7 +10,7 @@ import { createHash, randomUUID } from "node:crypto";
 import express, { type Express, type NextFunction, type Request, type Response } from "express";
 import { otelRequestMiddleware } from "./otel.js";
 import { broadcastForLanIp, normalizeMac, resolveWakeMac, sendWol } from "./wol.js";
-import type { ReportedWolService } from "./power-settings.js";
+import type { JsonSetting, ReportedWolService } from "./power-settings.js";
 import { dispatchPower, POWER_GRACE_S, type PowerAction } from "./power.js";
 import { dispatchFleet, fleetTargets, type FleetExcluded, type FleetTarget } from "./fleet-power.js";
 import { benchTypeSchema, bundleState, cadencePutSchema, nodeCreateSchema, nodeInfoSchema, nodePatchSchema, setupCreateSchema, setupPatchSchema, compareVersions, AGENT_UPDATE_MIN_VERSION, hfTokenPutSchema, auditQuerySchema, logQuerySchema, type HardwareSnapshot, type NodeInfo, type SetupInfo, type SseEvent } from "@irori/core";
@@ -21,7 +21,7 @@ import { type AnalyticsService } from "./analytics.js";
 import { type CleanupService } from "./cleanup-service.js";
 import { inventoryStale, type InventoryService } from "./inventory-service.js";
 import { analyticsLensSchema, analyticsRangeSchema, usageCostGroupBySchema, usageLiveQuerySchema, usageRangeSchema, type UsageRange } from "@irori/core";
-import { energyCostPutSchema, tokenCostPutSchema, modelPricePutSchema, modelctlPinPutSchema, type EnergyCost, type TokenCost, type ModelctlPinResponse, type ModelPricesResponse } from "@irori/core";
+import { energyCostPutSchema, tokenCostPutSchema, modelPricePutSchema, modelctlPinPutSchema, hubTimezoneSchema, type HubTimezone, type EnergyCost, type TokenCost, type ModelctlPinResponse, type ModelPricesResponse } from "@irori/core";
 import type { CostService } from "./cost.js";
 import type { HealthService } from "./health.js";
 import { renderPrometheus } from "./metrics.js";
@@ -294,6 +294,8 @@ export interface AppDeps {
   getCommunity?: () => CommunityService | null;
   /** IR-353: RJ45 MACs the agents reported, kept across hub restarts. */
   getReportedWol?: () => ReportedWolService | null;
+  /** IR-359: hub-wide timezone setting (UTC by default). */
+  getHubTimezone?: () => JsonSetting<HubTimezone> | null;
   version: string;
   /** Git tag the image was built from (IRORI_GIT_TAG); null for local builds. */
   tag: string | null;
@@ -483,6 +485,26 @@ export function createApp(deps: AppDeps): Express {
   // IR-105: hub-pinned modelctl version. Null = not configured — agents keep
   // their env pin and no auto-provisioning is dispatched. A PUT pushes the
   // new pin to every connected agent via config-update (cadence pattern).
+  // IR-359: hub-wide timezone; the power schedule reads its times in it.
+  app.get("/api/v1/settings/timezone", async (_req, res) => {
+    const tz = deps.getHubTimezone?.() ?? null;
+    if (tz === null) return res.status(503).json({ error: "database unavailable" });
+    res.json(await tz.get());
+  });
+
+  app.put(
+    "/api/v1/settings/timezone",
+    audit({ action: "settings.timezone.put", targetType: "settings", targetId: () => "timezone" }, getAudit),
+    async (req, res) => {
+      const tz = deps.getHubTimezone?.() ?? null;
+      if (tz === null) return res.status(503).json({ error: "database unavailable" });
+      const body = hubTimezoneSchema.safeParse(req.body);
+      if (!body.success) return sendZodError(res, body.error);
+      await tz.set(body.data);
+      res.json(body.data);
+    },
+  );
+
   app.get("/api/v1/settings/modelctl-pin", async (_req, res) => {
     const pin = deps.getModelctlPin?.() ?? null;
     if (pin === null) return res.status(503).json({ error: "database unavailable" });

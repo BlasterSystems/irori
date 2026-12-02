@@ -20,7 +20,8 @@ import { createHfTokenService, type HfTokenService } from "./hf-token.js";
 import { createCadenceService, type CadenceService } from "./cadence.js";
 import { createCostService, type CostService } from "./cost.js";
 import { createModelctlPinService, type ModelctlPinService } from "./modelctl-pin.js";
-import { createReportedWolService, jsonSetting, REPORTED_WOL_KEY, reportedWolSchema, type ReportedWolService } from "./power-settings.js";
+import { createReportedWolService, hubTimezoneSetting, jsonSetting, REPORTED_WOL_KEY, reportedWolSchema, type JsonSetting, type ReportedWolService } from "./power-settings.js";
+import type { HubTimezone } from "@irori/core";
 import { createHealthService, HEALTH_SWEEP_MS, type HealthService } from "./health.js";
 import { createClockCapService, type ClockCapService } from "./clock-caps.js";
 import { getUpdateBaseline, BASELINE_TTL_MS, type UpdateBaseline } from "./updates-baseline.js";
@@ -125,6 +126,8 @@ const state: {
   modelctlPin: ModelctlPinService | null;
   /** IR-353: reported RJ45 MACs (settings row). */
   reportedWol: ReportedWolService | null;
+  /** IR-359: hub timezone setting. */
+  hubTimezone: JsonSetting<HubTimezone> | null;
   health: HealthService | null;
   baseline: (() => Promise<UpdateBaseline | null>) | null;
   recipes: RecipeService | null;
@@ -155,6 +158,7 @@ const state: {
   cost: null,
   modelctlPin: null,
   reportedWol: null,
+  hubTimezone: null,
   health: null,
   baseline: null,
   recipes: null,
@@ -227,6 +231,7 @@ const app = createApp({
   getRecipes: () => state.recipes,
   getCommunity: () => state.community,
   getReportedWol: () => state.reportedWol,
+  getHubTimezone: () => state.hubTimezone,
   getNodesSnapshot: async () => {
     const rows = await state.store?.list() ?? [];
     const online = state.hub?.online() ?? new Set<string>();
@@ -339,6 +344,7 @@ async function boot(): Promise<void> {
 
   // IR-105: hub-pinned modelctl version (config-update + auto-provisioning).
   state.modelctlPin = createModelctlPinService(dbHandle.db);
+  state.hubTimezone = hubTimezoneSetting(dbHandle.db);
   state.reportedWol = createReportedWolService(jsonSetting(dbHandle.db, REPORTED_WOL_KEY, reportedWolSchema, () => ({})));
 
   // IR-189: SPEC §10 — re-apply stored clock caps on node online and report
