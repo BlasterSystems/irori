@@ -34,6 +34,13 @@ All notable changes to Irori are recorded here. Format follows
 - **Hub timezone setting** (IR-359): Hub settings gains a Timezone field
   (IANA name, `UTC` by default; `GET`/`PUT /api/v1/settings/timezone`). The
   daily power schedule reads its times in this zone.
+- **Power in the top bar** (IR-357), left of Transfers. The panel lists
+  every Spark's RJ45 Wake-on-LAN state (ready, off, lost on reboot, not
+  supported, unknown) with **Enable** per node and **Enable on all**, and
+  offers **Shut down all** and **Restart all**. Each fleet action shows the
+  exact nodes first, warns about nodes that are serving or running a job,
+  offline or too old, then reports a result per node. A badge counts online
+  Sparks that are not wake-ready. `GET /api/v1/fleet/power` backs the panel.
 
 ## [0.14.1] — 2026-12-02
 

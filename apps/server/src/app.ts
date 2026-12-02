@@ -1623,6 +1623,26 @@ export function createApp(deps: AppDeps): Express {
     },
   );
 
+  // IR-357: the Power panel's per-Spark view — online, agent capabilities and
+  // the RJ45 Wake-on-LAN state from the latest snapshot (null = unknown).
+  app.get("/api/v1/fleet/power", async (_req, res) => {
+    const store = requireStore(res);
+    if (!store) return;
+    const hub = deps.getHub();
+    const online = hub?.online() ?? new Set<string>();
+    const { targets, excluded } = await fleetTargets(await store.list());
+    const row = (t: FleetTarget, excludedReason: FleetExcluded["reason"] | null) => ({
+      id: t.id,
+      name: t.name,
+      online: online.has(t.id),
+      canReboot: hub?.supportsReboot(t.id) ?? false,
+      canSetWol: hub?.supportsWolSet(t.id) ?? false,
+      wol: deps.rings.latest(t.id)?.wol ?? null,
+      excluded: excludedReason,
+    });
+    res.json({ nodes: [...targets.map((t) => row(t, null)), ...excluded.map((e) => row(e, e.reason))] });
+  });
+
   // IR-356: fleet-wide shutdown/reboot. The arm step returns the exact node
   // list; the token is bound to that list, so a node added between arm and
   // confirm is never powered off.

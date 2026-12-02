@@ -24,6 +24,7 @@ function makeApp(opts: { offline?: string[]; noReboot?: string[] } = {}) {
     getHub: () => ({
       online: () => online,
       supportsReboot: (id: string) => !(opts.noReboot ?? []).some((n) => ids[n] === id),
+      supportsWolSet: (id: string) => !(opts.noReboot ?? []).some((n) => ids[n] === id),
       shutdownNode: async (id: string) => {
         if (!online.has(id)) return null;
         sent.push(["shutdown", id]);
@@ -46,7 +47,7 @@ function makeApp(opts: { offline?: string[]; noReboot?: string[] } = {}) {
     if (!(opts.offline ?? []).includes(name)) online.add(id);
     return id;
   }
-  return { app, add, sent, ids };
+  return { app, add, sent, ids, rings: (deps as unknown as { rings: ReturnType<typeof createRings> }).rings };
 }
 
 describe("fleet power routes", () => {
@@ -139,5 +140,22 @@ describe("fleet targets", () => {
     const { targets, excluded } = await fleetTargets(nodes, { local, resolve });
     expect(targets).toEqual([{ id: "a", name: "dgx1" }]);
     expect(excluded).toEqual([{ id: "d", name: "hubspark", reason: "hub-host" }]);
+  });
+});
+
+describe("GET /fleet/power (IR-357)", () => {
+  it("lists enabled Sparks with capabilities and the latest Wake-on-LAN reading", async () => {
+    const t = makeApp({ offline: ["dgx2"], noReboot: ["dgx2"] });
+    const a = await t.add("dgx1", "spark", "10.99.0.4");
+    const b = await t.add("dgx2", "spark", "10.99.0.5");
+    await t.add("nas", "nas", "10.99.0.26");
+    const wol = { iface: "enP7s7", mac: "74:67:5f:78:8c:21", supports: "pumbg", wakeOn: "g", persistent: true, sampledAtMs: 1 };
+    t.rings.push(a, { wol } as never);
+    const res = await request(t.app).get("/api/v1/fleet/power");
+    expect(res.status).toBe(200);
+    const byId = Object.fromEntries(res.body.nodes.map((n: { id: string }) => [n.id, n]));
+    expect(Object.keys(byId).sort()).toEqual([a, b].sort());
+    expect(byId[a]).toMatchObject({ name: "dgx1", online: true, canReboot: true, canSetWol: true, wol, excluded: null });
+    expect(byId[b]).toMatchObject({ name: "dgx2", online: false, canReboot: false, canSetWol: false, wol: null });
   });
 });

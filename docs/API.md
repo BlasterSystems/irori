@@ -501,6 +501,10 @@ guarantees callers rely on, kept current when behavior changes. Last updated
   `409 too-old` when the node's agent does not report the `reboot`
   capability (it is never sent a shutdown instead), `504 offline`,
   `502 failed`.
+- `GET /api/v1/fleet/power` (IR-357) — the Power panel's view: enabled
+  Sparks as `{nodes: [{id, name, online, canReboot, canSetWol, wol,
+  excluded}]}`; `wol` is the latest snapshot's RJ45 reading (null =
+  unknown), `excluded` is `"hub-host"` for the node the hub runs on.
 - `POST /api/v1/fleet/power/:action` (IR-356; `shutdown` | `reboot`) — the
   same two-step armed confirm, for the fleet. Step 1 (`{nodeIds?}`) returns
   `{armed, confirmToken, expiresAt, nodes: [{id, name, online, canReboot}],
