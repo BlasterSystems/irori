@@ -18,6 +18,7 @@ import {
   type ClocksGetResultMsg,
   type ClocksSetResultMsg,
   type NodeShutdownAckMsg,
+  type NodeRebootAckMsg,
   type ScannedModel,
   type TransferProgress,
   type UsageRequest,
@@ -177,6 +178,10 @@ export interface AgentHub {
   setClocks(nodeId: string, caps: ClockCaps, persist?: boolean): Promise<ClocksSetResultMsg | null>;
   /** IRI-068: armed node shutdown; the agent acks, then powers off after graceS. */
   shutdownNode(nodeId: string, graceS: number, origin: string): Promise<NodeShutdownAckMsg | null>;
+  /** IR-355: armed node reboot; only for agents whose hello set `reboot`. */
+  rebootNode(nodeId: string, graceS: number, origin: string): Promise<NodeRebootAckMsg | null>;
+  /** IR-355: the node's live agent handles `node-reboot`. */
+  supportsReboot(nodeId: string): boolean;
   stop(): void;
 }
 
@@ -208,6 +213,7 @@ export function createAgentHub(deps: AgentHubDeps): AgentHub {
   const scopeCapableNodes = new Set<string>();
   const scriptArgsNodes = new Set<string>();
   const provenanceNodes = new Set<string>();
+  const rebootNodes = new Set<string>();
   const nodeSockets = new Map<string, WebSocket>();
   const lastMarkedAt = new Map<string, number>();
   const pending: Array<{ nodeId: string; kind: "snapshot" | "llm" | "job-done" | "bench-done"; payload: unknown }> = [];
@@ -306,7 +312,7 @@ export function createAgentHub(deps: AgentHubDeps): AgentHub {
 
   // IRI-067/068: clocks + shutdown request/response — keyed `${nodeId}:${requestId}` (uuids
   // cannot collide, so a hub-wide map is safe across reconnects).
-  const clocksPending = new Map<string, { resolve: (frame: ClocksGetResultMsg | ClocksSetResultMsg | NodeShutdownAckMsg) => void; timer: NodeJS.Timeout }>();
+  const clocksPending = new Map<string, { resolve: (frame: ClocksGetResultMsg | ClocksSetResultMsg | NodeShutdownAckMsg | NodeRebootAckMsg) => void; timer: NodeJS.Timeout }>();
 
   wss.on("connection", (ws: WebSocket, req: IncomingMessage) => {
     let nodeId: string | null = null;
@@ -383,6 +389,8 @@ export function createAgentHub(deps: AgentHubDeps): AgentHub {
         else scriptArgsNodes.delete(id);
         if (msg.provenance === true) provenanceNodes.add(id);
         else provenanceNodes.delete(id);
+        if (msg.reboot === true) rebootNodes.add(id);
+        else rebootNodes.delete(id);
         // IRI-012: settle any in-flight agent-update from the fresh version.
         // markSeen is throttled, so this hook is the only unthrottled spot.
         if (deps.jobEvents?.onHello) void deps.jobEvents.onHello(id, msg.agentVersion).catch(() => {});
@@ -496,7 +504,7 @@ export function createAgentHub(deps: AgentHubDeps): AgentHub {
       log.debug(`agentServerFrame ${parsed.data.type} from ${nodeId}`);
       const currentId: string = nodeId;
       const frame = parsed.data;
-      if (frame.type === "clocks-get-result" || frame.type === "clocks-set-result" || frame.type === "node-shutdown-ack") {
+      if (frame.type === "clocks-get-result" || frame.type === "clocks-set-result" || frame.type === "node-shutdown-ack" || frame.type === "node-reboot-ack") {
         // IRI-067: resolve the matching pending request; a reply after the
         // caller timed out is dropped (the map entry is already gone).
         const key = `${currentId}:${frame.id}`;
@@ -638,6 +646,7 @@ export function createAgentHub(deps: AgentHubDeps): AgentHub {
     isScopeCapable: (nodeId) => scopeCapableNodes.has(nodeId),
     supportsScriptArgs: (nodeId) => scriptArgsNodes.has(nodeId),
     supportsProvenance: (nodeId) => provenanceNodes.has(nodeId),
+    supportsReboot: (nodeId) => rebootNodes.has(nodeId),
     sendToNode(nodeId, msg) {
       const ws = nodeSockets.get(nodeId);
       if (ws === undefined || ws.readyState !== WebSocket.OPEN) return false;
@@ -702,6 +711,23 @@ export function createAgentHub(deps: AgentHubDeps): AgentHub {
         ws.send(JSON.stringify({ type: "node-shutdown", id, graceS, origin }));
       });
       return reply;
+    },
+    async rebootNode(nodeId, graceS, origin) {
+      // IR-355: same fire-and-ack as the shutdown. Never sent to an agent
+      // without the capability: it would drop the frame (no harm), but the
+      // caller must say "too old" instead of waiting for a timeout.
+      if (!rebootNodes.has(nodeId)) return null;
+      const id = randomUUID();
+      const ws = nodeSockets.get(nodeId);
+      if (ws === undefined || ws.readyState !== WebSocket.OPEN) return null;
+      return new Promise<NodeRebootAckMsg | null>((resolve) => {
+        const timer = setTimeout(() => {
+          clocksPending.delete(`${nodeId}:${id}`);
+          resolve(null);
+        }, 8000);
+        clocksPending.set(`${nodeId}:${id}`, { resolve: (f) => resolve(f as NodeRebootAckMsg), timer });
+        ws.send(JSON.stringify({ type: "node-reboot", id, graceS, origin }));
+      });
     },
     stop() {
       clearInterval(flushTimer);

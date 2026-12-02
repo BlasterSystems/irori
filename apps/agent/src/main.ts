@@ -5,7 +5,7 @@ import { collect, linkFactsCacheFor, readLinkDetail } from "./collector.js";
 import { fabricAddrsOf, runNetTestClient, runNetTestServer, type NetTestDeps } from "./net-tests.js";
 import { LinkProber } from "./link-prober.js";
 import { NetLive } from "./net-live.js";
-import { readClocks, setSmCap, persistClockCap, scheduleNodeShutdown, shouldPersist } from "./clocks.js";
+import { readClocks, setSmCap, persistClockCap, scheduleNodeReboot, scheduleNodeShutdown, shouldPersist } from "./clocks.js";
 import { mergeClocksReply, persistCpuCap, readCpuClocks, setCpuCap } from "./cpu-clocks.js";
 import { readStore } from "./catalog-read.js";
 import { applyDockerLogRotation, auditHygiene, cleanHygiene } from "./hygiene.js";
@@ -533,6 +533,10 @@ async function run(): Promise<void> {
     onNodeShutdown: (id, graceS, origin) => {
       scheduleNodeShutdown(graceS, origin, (line) => log(line));
       transport.sendAgentServer({ type: "node-shutdown-ack", id, ok: true, error: null });
+    },
+    onNodeReboot: (id, graceS, origin) => {
+      scheduleNodeReboot(graceS, origin, (line) => log(line));
+      transport.sendAgentServer({ type: "node-reboot-ack", id, ok: true, error: null });
     },
     onCatalogRequest: () => {
       const root = transport.getNasRoot();

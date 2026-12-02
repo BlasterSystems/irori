@@ -566,3 +566,22 @@ it("applies the global HF token from config-update: set, clear, keep (IRI-019)",
   await vi.waitFor(() => expect(transport.getCadenceMs()).toBe(27_000), { timeout: 10_000 });
   expect(transport.getHfToken()).toBeNull();
 });
+
+it("reports the reboot capability and routes node-reboot to its own handler, never the shutdown one (IR-355)", async () => {
+  const server = await startFakeServer(30);
+  teardown.push(server.close);
+  const reboots: Array<[string, number, string]> = [];
+  const shutdowns: string[] = [];
+  const transport = makeTransport({
+    onNodeReboot: (id, graceS, origin) => reboots.push([id, graceS, origin]),
+    onNodeShutdown: (id) => shutdowns.push(id),
+  });
+  transport.connect(server.url);
+  teardown.push(() => transport.stop());
+  await vi.waitFor(() => expect(server.hellos).toHaveLength(1));
+  expect(server.hellos[0]!.reboot).toBe(true);
+  const id = randomUUID();
+  server.broadcast({ type: "node-reboot", id, graceS: 10, origin: "fleet" });
+  await vi.waitFor(() => expect(reboots).toEqual([[id, 10, "fleet"]]));
+  expect(shutdowns).toEqual([]);
+});

@@ -249,6 +249,25 @@ export const nodeShutdownAckMsgSchema = z.object({
   error: z.string().nullable().default(null),
 });
 
+/** IR-355: server → agent: reboot the node (armed confirm checked hub-side).
+ *  A separate frame type on purpose: an agent older than IR-355 drops it as
+ *  unrecognized, while a `reboot` flag added to node-shutdown would be
+ *  stripped by its schema and the node would power off instead. */
+export const nodeRebootMsgSchema = z.object({
+  type: z.literal("node-reboot"),
+  id: z.string().uuid(),
+  graceS: z.number().int().positive().max(300),
+  origin: z.string().min(1).max(200),
+});
+
+/** IR-355: agent → server: reboot frame accepted (the reboot follows the grace). */
+export const nodeRebootAckMsgSchema = z.object({
+  type: z.literal("node-reboot-ack"),
+  id: z.string().uuid(),
+  ok: z.boolean(),
+  error: z.string().nullable().default(null),
+});
+
 /** Agent → server: cap application outcome. */
 export const clocksSetResultMsgSchema = z.object({
   type: z.literal("clocks-set-result"),
@@ -273,6 +292,7 @@ export const agentServerMsgSchema = z.discriminatedUnion("type", [
   clocksGetResultMsgSchema,
   clocksSetResultMsgSchema,
   nodeShutdownAckMsgSchema,
+  nodeRebootAckMsgSchema,
 ]);
 
 export type ClocksGetMsg = z.infer<typeof clocksGetMsgSchema>;
@@ -284,6 +304,8 @@ export type ClocksSetMsg = z.infer<typeof clocksSetMsgSchema>;
 export type ClocksSetResultMsg = z.infer<typeof clocksSetResultMsgSchema>;
 export type NodeShutdownMsg = z.infer<typeof nodeShutdownMsgSchema>;
 export type NodeShutdownAckMsg = z.infer<typeof nodeShutdownAckMsgSchema>;
+export type NodeRebootMsg = z.infer<typeof nodeRebootMsgSchema>;
+export type NodeRebootAckMsg = z.infer<typeof nodeRebootAckMsgSchema>;
 export type AgentServerMsg = z.infer<typeof agentServerMsgSchema>;
 export type JobRequestMsg = z.infer<typeof jobRequestMsgSchema>;
 export type JobCancelMsg = z.infer<typeof jobCancelMsgSchema>;

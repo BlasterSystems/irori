@@ -482,7 +482,7 @@ guarantees callers rely on, kept current when behavior changes. Last updated
   per-model overrides; exact match beats the longest glob prefix beats the
   default. Writes re-price stamped buckets via the resumable backfill.
 
-## Power actions (IRI-068)
+## Power actions (IRI-068, IR-351)
 
 - `POST /api/v1/nodes/:id/shutdown` — two-step armed confirm (node-delete
   idiom). Step 1 (empty body) arms: `{armed, confirmToken, expiresAt}` (60 s).
@@ -491,10 +491,19 @@ guarantees callers rely on, kept current when behavior changes. Last updated
   `node-shutdown` to the agent: it logs the origin, acks, and powers off after
   a 10 s grace (`systemctl poweroff`). The audit row is written before
   dispatch; the dispatch never rides an SSE-reconnect path.
+- `POST /api/v1/nodes/:id/reboot` (IR-355) — same two-step armed confirm as
+  the shutdown, with its own tokens (a shutdown token cannot confirm a
+  reboot). Dispatches `node-reboot`; the agent acks, then runs
+  `systemctl reboot` after the 10 s grace. Errors carry a `code`:
+  `409 too-old` when the node's agent does not report the `reboot`
+  capability (it is never sent a shutdown instead), `504 offline`,
+  `502 failed`.
 - `POST /api/v1/nodes/:id/wake` — Wake-on-LAN: magic packet to the node's
-  `/24` directed broadcast (derived from `host`) plus the global broadcast,
-  using the stored `wolMac` (or `{mac}` in the body). `400` when neither
-  exists.
+  `/24` directed broadcast (derived from `host`) plus the global broadcast.
+  The target MAC is `{mac}` in the body, else the typed `wolMac` (an
+  override), else the RJ45 MAC the node's agent reported (IR-353, kept
+  across hub restarts). `400` when none exists. On DGX Spark (GB10) a magic
+  packet does not wake a node from poweroff (IR-352).
 - `PUT /api/v1/nodes/:id/clock-cap`
   (`{capMHz?: number|null, cpuCapMHz?: number|null, persistent?}`) — applies
   GPU and CPU clock caps through the agent (IRI-067/IRI-124 clocks verb).

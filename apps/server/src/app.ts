@@ -11,6 +11,7 @@ import express, { type Express, type NextFunction, type Request, type Response }
 import { otelRequestMiddleware } from "./otel.js";
 import { broadcastForLanIp, normalizeMac, resolveWakeMac, sendWol } from "./wol.js";
 import type { ReportedWolService } from "./power-settings.js";
+import { dispatchPower, POWER_GRACE_S } from "./power.js";
 import { benchTypeSchema, bundleState, cadencePutSchema, nodeCreateSchema, nodeInfoSchema, nodePatchSchema, setupCreateSchema, setupPatchSchema, compareVersions, AGENT_UPDATE_MIN_VERSION, hfTokenPutSchema, auditQuerySchema, logQuerySchema, type HardwareSnapshot, type NodeInfo, type SetupInfo, type SseEvent } from "@irori/core";
 import type { NodeRecord, NodeStore } from "@irori/db";
 import type { CadenceService } from "./cadence.js";
@@ -281,7 +282,7 @@ export interface AppDeps {
   rings: Rings;
   /** SSE hub; when wrapped in the IRI-013 recording feed it also serves /events/recent history. */
   sse: SseHub & { recent?(limit?: number): SseEvent[] };
-  getHub: () => Pick<AgentHub, "online" | "sendToNode" | "refreshConfig" | "clocks" | "setClocks" | "shutdownNode" | "isScopeCapable"> | null;
+  getHub: () => Pick<AgentHub, "online" | "sendToNode" | "refreshConfig" | "clocks" | "setClocks" | "shutdownNode" | "rebootNode" | "supportsReboot" | "isScopeCapable"> | null;
   getHealth?: () => HealthService | null;
   getNodesSnapshot?: () => Promise<Array<{ id: string; name: string; online: boolean; snapshot: HardwareSnapshot | null }>>;
   /** IRI-081: cached/release-notes baseline (created in index.ts with the db). */
@@ -1516,12 +1517,17 @@ export function createApp(deps: AppDeps): Express {
 
   // ---- IRI-068: power actions — armed shutdown, WoL wake, clock-cap registry ----
 
-  const shutdownArmed = new Map<string, { token: string; expiresAt: number }>();
+  // IRI-068 / IR-355: armed two-step power actions. Step 1 (no token) arms
+  // and returns a 60 s token; step 2 confirms with it. Each action keeps its
+  // own armed map, so a shutdown token can never confirm a reboot.
+  type PowerAction = "shutdown" | "reboot";
+  const armedByAction: Record<PowerAction, Map<string, { token: string; expiresAt: number }>> = {
+    shutdown: new Map(),
+    reboot: new Map(),
+  };
 
-  app.post(
-    "/api/v1/nodes/:id/shutdown",
-    audit({ action: "node.shutdown.post", targetType: "node", summary: (req) => `shutdown armed for node ${req.params.id ?? "?"}` }, getAudit),
-    async (req, res) => {
+  function armedPowerRoute(action: PowerAction) {
+    return async (req: Request, res: Response) => {
       const id = parseUuidParam(req);
       if (id === null) return res.status(400).json({ error: "invalid node id" });
       const store = requireStore(res);
@@ -1529,12 +1535,13 @@ export function createApp(deps: AppDeps): Express {
       const node = await store.get(id);
       if (node === null) return res.status(404).json({ error: "node not found" });
       const body = (req.body ?? {}) as { confirmToken?: unknown; origin?: unknown };
-      const armed = shutdownArmed.get(id);
+      const armedMap = armedByAction[action];
+      const armed = armedMap.get(id);
       if (typeof body.confirmToken !== "string" || body.confirmToken.length === 0) {
         // Step 1: arm. A second call without the token re-arms (fresh token).
         const token = randomUUID();
         const expiresAt = Date.now() + 60_000;
-        shutdownArmed.set(id, { token, expiresAt });
+        armedMap.set(id, { token, expiresAt });
         return res.json({ armed: true, confirmToken: token, expiresAt: new Date(expiresAt).toISOString() });
       }
       // Step 2: confirm. A stale/unknown token is rejected and audited.
@@ -1542,20 +1549,29 @@ export function createApp(deps: AppDeps): Express {
         return res.status(409).json({ error: "stale confirm token — arm again" });
       }
       if (Date.now() > armed.expiresAt) {
-        shutdownArmed.delete(id);
+        armedMap.delete(id);
         return res.status(409).json({ error: "stale confirm token — arm again" });
       }
-      shutdownArmed.delete(id);
+      armedMap.delete(id);
       const hub = deps.getHub();
       if (hub === null) return res.status(503).json({ error: "agent hub unavailable" });
       const origin = typeof body.origin === "string" && body.origin.length > 0 ? body.origin.slice(0, 200) : "web";
-      // Audited by the route middleware above (records on finish, before the
-      // agent's poweroff lands — the ack only confirms scheduling).
-      const result = await hub.shutdownNode(id, 10, origin);
-      if (result === null) return res.status(504).json({ error: "node agent offline or no reply" });
-      if (!result.ok) return res.status(502).json({ error: result.error ?? "shutdown dispatch failed" });
-      res.json({ scheduled: true, graceS: 10 });
-    },
+      const result = await dispatchPower(hub, action, id, origin);
+      if (result.status !== "scheduled") return res.status(result.httpStatus).json({ error: result.error, code: result.status });
+      res.json({ scheduled: true, graceS: POWER_GRACE_S });
+    };
+  }
+
+  app.post(
+    "/api/v1/nodes/:id/shutdown",
+    audit({ action: "node.shutdown.post", targetType: "node", summary: (req) => `shutdown armed for node ${req.params.id ?? "?"}` }, getAudit),
+    armedPowerRoute("shutdown"),
+  );
+
+  app.post(
+    "/api/v1/nodes/:id/reboot",
+    audit({ action: "node.reboot.post", targetType: "node", summary: (req) => `reboot armed for node ${req.params.id ?? "?"}` }, getAudit),
+    armedPowerRoute("reboot"),
   );
 
   app.post(

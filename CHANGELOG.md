@@ -16,6 +16,11 @@ All notable changes to Irori are recorded here. Format follows
   unknown, never disabled. The hub keeps the reported MAC across restarts,
   and **Wake** uses it when the node has no typed MAC, which now acts only
   as an override.
+- **Restart a node** (IR-355): `POST /api/v1/nodes/:id/reboot`, armed in two
+  steps like the shutdown, with its own tokens. The agent acks, then runs
+  `systemctl reboot` after a 10 s grace. It is a new `node-reboot` frame: an
+  agent that does not report the `reboot` capability is refused with
+  `409 too-old` and is never sent a shutdown in its place.
 
 ## [0.14.1] — 2026-12-02
 
