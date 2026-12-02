@@ -78,6 +78,7 @@ interface PromSeries {
 }
 
 const Q27_METRICS_RE = /(?:^|\n)q27_(?:decode_tokens_(?:processed_)?total|requests_total)(?:\{|\s)/;
+const ATLAS_METRICS_RE = /(?:^|\n)atlas_(?:decoded_tokens_total|requests_active)(?:\{|\s)/;
 
 // ─── Prometheus text helpers ──────────────────────────────────────────────
 
@@ -298,6 +299,8 @@ function ownedByToBackend(ownedBy: string): LlmBackend | null {
   const m = ownedBy.match(/ds4|dsgb10|sglang|exl3|q27|tensorfold/i);
   if (m) return m[0].toLowerCase() as LlmBackend;
   if (/^ollama$/i.test(ownedBy)) return "ollama";
+  // IR-338: the Atlas engine names itself "atlas-<variant>" (e.g. atlas-spark).
+  if (/^atlas\b/i.test(ownedBy)) return "atlas";
   return null;
 }
 
@@ -524,6 +527,11 @@ export class LlmPortProbe {
     ) {
       return { backend: "dsgb10", detected: true, at: this.now() };
     }
+    // IR-338: Atlas behind a token-protected /v1/models (401) is still
+    // identified by its own metrics family.
+    if (metricsText !== null && ATLAS_METRICS_RE.test(metricsText.text)) {
+      return { backend: "atlas", detected: true, at: this.now() };
+    }
     if (openaiCompat) return { backend: "vllm", detected: true, at: this.now() };
     return { backend: "unknown", detected: false, at: this.now() };
   }
@@ -548,6 +556,8 @@ export class LlmPortProbe {
         return this.applyDs4Metrics();
       case "dsgb10":
         return this.applyDsgb10Metrics();
+      case "atlas":
+        return this.applyAtlasMetrics();
       case "lmstudio":
       case "ollama":
       case "unknown":
@@ -1183,6 +1193,90 @@ export class LlmPortProbe {
     }
 
     if (this.contextLength !== null) engineMeta.contextLength = this.contextLength;
+    if (Object.keys(engineMeta).length > 0) out.engineMeta = engineMeta;
+    return out;
+  }
+
+  /**
+   * IR-338: the Atlas engine (owned_by "atlas-*") publishes an `atlas_*`
+   * Prometheus family on its API port, plus vLLM-named spec-decode counters.
+   * Decode is `atlas_decoded_tokens_total` (counted as tokens are produced);
+   * `atlas_generation_tokens_total` counts differently and is the only ledger
+   * source (never mixed with decoded, which would corrupt the ledger's deltas).
+   * TTFT is a real histogram (p95 and mean). KV-pool usage, a waiting queue,
+   * E2E and ITL are not published and stay null.
+   */
+  private async applyAtlasMetrics(): Promise<LlmMetrics> {
+    const res = await this.getText("/metrics");
+    if (res === null) return {};
+    const series = parsePromText(res.text);
+    const out: LlmMetrics = {};
+
+    // Every value below lands in a schema that rejects negatives, and the hub
+    // drops the WHOLE llm frame (all of the node's ports) on one bad field:
+    // a negative from the engine is treated as unpublished (null).
+    const nonNeg = (v: number | null): number | null => (v !== null && v >= 0 ? v : null);
+    const decoded = nonNeg(promSum(series, "atlas_decoded_tokens_total"));
+    const generated = nonNeg(promSum(series, "atlas_generation_tokens_total"));
+    // One window key per source: a counter switch must not diff two series.
+    const decodeS =
+      decoded !== null ? this.sample("atlas:decoded", decoded) : this.sample("atlas:generated", generated);
+    if (decodeS !== null) out.decodeTps = decodeS.rate;
+
+    const prompt = nonNeg(promSum(series, "atlas_prompt_tokens_total"));
+    const cached = nonNeg(promSum(series, "atlas_prefix_cache_hit_tokens_total"));
+    const promptS = this.sample("atlas:prompt", prompt);
+    const cachedS = this.sample("atlas:cached", cached);
+    if (promptS !== null) {
+      if (promptS.seeded) {
+        out.prefillTps = 0;
+      } else if (promptS.rate !== null && promptS.dtSec > 0) {
+        // Prefill EXCLUDES prefix-cache reuse (the TensorFold rule). No
+        // prefill-seconds series exists, so the rate is over the poll window.
+        // A cached counter seen for the first time this pass has no window
+        // yet: subtracting 0 would count cache reuse as prefill — say nothing.
+        if (cachedS !== null && (cachedS.seeded || cachedS.rate === null)) {
+          out.prefillTps = null;
+        } else {
+          const computed = Math.max(0, promptS.delta - (cachedS !== null ? cachedS.delta : 0));
+          out.prefillTps = round2(computed / promptS.dtSec);
+        }
+      } else {
+        out.prefillTps = null; // reset or stale window — never guess
+      }
+    }
+
+    const active = nonNeg(promSum(series, "atlas_requests_active"));
+    if (active !== null) out.queueRunning = Math.round(active);
+
+    const ttftBase = "atlas_time_to_first_token_seconds";
+    const hist = parsePromHistogram(series, ttftBase);
+    const p95 = promHistogramQuantile(hist.buckets, hist.total, 0.95);
+    if (p95 !== null && p95 >= 0) out.ttftP95Ms = round2(p95 * 1000);
+    const ttftSum = nonNeg(promSum(series, `${ttftBase}_sum`));
+    const ttftCount = promSum(series, `${ttftBase}_count`);
+    if (ttftSum !== null && ttftCount !== null && ttftCount > 0) {
+      out.ttftMeanMs = round2((ttftSum / ttftCount) * 1000);
+    }
+
+    // The ledger diffs each counter across passes (a decrease re-baselines):
+    // switching between two counters that count differently would write
+    // tokens that never existed. `generated` is the generation counter only.
+    if (generated !== null || prompt !== null) {
+      out.tokens = { generated, prompt, cached };
+    }
+
+    const engineMeta: Record<string, unknown> = {};
+    if (this.contextLength !== null) engineMeta.contextLength = this.contextLength;
+    const hitRate = promMax(series, "atlas_prefix_cache_hit_rate");
+    if (hitRate !== null && hitRate >= 0 && hitRate <= 1) engineMeta.prefixCacheHitRate = hitRate;
+    const accepted = nonNeg(promSum(series, "vllm:spec_decode_num_accepted_tokens_total"));
+    const drafted = nonNeg(promSum(series, "vllm:spec_decode_num_draft_tokens_total"));
+    if (accepted !== null && drafted !== null && drafted > 0) {
+      engineMeta.specAcceptRatio = round2(Math.min(1, accepted / drafted));
+    }
+    const requests = nonNeg(promSum(series, "atlas_requests_total"));
+    if (requests !== null) engineMeta.requestsTotal = requests;
     if (Object.keys(engineMeta).length > 0) out.engineMeta = engineMeta;
     return out;
   }

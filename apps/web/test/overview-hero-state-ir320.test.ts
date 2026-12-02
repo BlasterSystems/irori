@@ -65,6 +65,7 @@ describe("hero backend label (IR-320)", () => {
 
   it("keeps other backends and omits an unknown one", () => {
     expect(heroBackendLabel("ds4", true, false)).toBe("ds4");
+    expect(heroBackendLabel("atlas", true, true)).toBe("atlas"); // IR-338: named, not "openai-compatible"
     expect(heroBackendLabel("unknown", false, false)).toBe("");
   });
 

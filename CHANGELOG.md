@@ -6,6 +6,23 @@ All notable changes to Irori are recorded here. Format follows
 
 ## [Unreleased]
 
+## [0.13.0] — 2026-12-02
+
+### Added
+
+- **Atlas engine metrics** (IR-338). An engine whose `/v1/models` reports
+  `owned_by` `atlas-*` (or, behind a token, whose `/metrics` carries the
+  `atlas_*` family) is probed as the new `atlas` backend instead of the
+  generic OpenAI-compatible fallback. The Overview hero reads engine decode
+  (`atlas_decoded_tokens_total`), prefill excluding prefix-cache reuse,
+  running requests, TTFT p95 from the engine histogram and TTFT mean, plus
+  the token ledger and `engineMeta` extras (context length, prefix-cache hit
+  rate, spec-decode acceptance). KV-pool usage, the waiting queue, E2E and
+  ITL are not published and stay `—`. **Breaking (hub–agent wire, 0.x
+  MINOR):** an older hub rejects an `llm` frame naming the new backend, so
+  deploy the hub before the agents, and roll agents back together with the
+  hub (an older web fails to read stored snapshots that name `atlas`).
+
 ## [0.12.1] — 2026-11-30
 
 ### Changed
