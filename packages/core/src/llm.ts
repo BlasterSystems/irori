@@ -12,6 +12,8 @@ export const LLM_BACKENDS = [
   "ds4",
   // IR-328: the pico-dgx-ds4 front-end (dsfront) — owned_by "dsgb10".
   "dsgb10",
+  // IR-338: the Atlas engine — owned_by "atlas-*", `atlas_*` Prometheus family.
+  "atlas",
   "unknown",
 ] as const;
 

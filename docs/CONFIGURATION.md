@@ -83,6 +83,11 @@ probe minute buckets, 24h/week/month from probe hour buckets, and the
 captured fallback for a metrics-less engine at every range. Tiles stay 2 s
 live values. KV-pool usage, slots and p95 are not published and stay `—`.
 A lent ring shows a "ring lent" chip (IR-328, IR-330, ADR-0029).
+The Atlas engine (`owned_by` `atlas-*`) is probed as the `atlas` backend
+(IR-338): its `atlas_*` `/metrics` gives decode, prefill (prefix-cache reuse
+excluded), running requests, TTFT p95 (engine histogram, cumulative since
+the engine started) and mean, and token counters; the waiting queue, KV
+cache, E2E and ITL are not published and stay `—`.
 Token stats shows captured totals only while the token ledger has no tokens
 in range; the usage API's ranges are coarser, so 30m reads the last 1h and
 4h the last 24h, and the card's chip names the window used. Captured totals
