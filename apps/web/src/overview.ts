@@ -30,6 +30,12 @@ export interface HeroData {
   queueWaitMs?: number | null;
   /** cached / prompt for the current probe pass; null when counters absent. */
   cacheHitPct: number | null;
+  /** Published concurrency ceiling (SGLang max_running_requests, Q27 slots);
+   *  null when the engine does not publish one — never inferred. */
+  queueCapacity?: number | null;
+  /** Engine TPOT mean (dsgb10 request_time_per_output_token_seconds); null
+   *  when the engine publishes no per-token latency summary. */
+  tpotMeanMs?: number | null;
 }
 
 /** Live per-node draw (IR-224 S6): GPU + CPU package + base overhead, clamped
@@ -76,6 +82,13 @@ export function heroDataForPort(p: LlmPortSnapshot): HeroData {
     itlP95Ms: p.itlP95Ms,
     queueSource: meta !== null && meta.queueSource === "gate" ? "gate" : null,
     queueWaitMs: meta !== null && typeof meta.queueWaitMs === "number" ? meta.queueWaitMs : null,
+    queueCapacity:
+      meta !== null && typeof meta.maxRunningRequests === "number" && meta.maxRunningRequests > 0
+        ? meta.maxRunningRequests
+        : meta !== null && typeof meta.slotsTotal === "number" && meta.slotsTotal > 0
+          ? meta.slotsTotal
+          : null,
+    tpotMeanMs: meta !== null && typeof meta.tpotMs === "number" ? meta.tpotMs : null,
     cacheHitPct,
   };
 }
@@ -299,6 +312,9 @@ export interface HeroTiles {
   decodeSub: string | null;
   prefill: number | null;
   prefillSub: string | null;
+  /** True when the source reports in-flight work but publishes no prefill
+   *  rate — the tile renders "working" instead of an empty value. */
+  prefillBusy: boolean;
   /** null → the tile renders "—" (no data), never a guessed zero. */
   queue: string | null;
   queueSub: string;
@@ -309,6 +325,9 @@ export interface HeroTiles {
   ttftSub: string | null;
   showTtft: boolean;
   itl: number | null;
+  /** "ITL p95" when a histogram exists, "TPOT mean" for summary-only engines
+   *  — the per-token latency tile never mixes the two statistics. */
+  latencyLabel: string;
   showItl: boolean;
 }
 
@@ -352,6 +371,7 @@ export function heroTiles(input: HeroTilesInput): HeroTiles {
   let decodeSub: string | null = null;
   let prefill: number | null = null;
   let prefillSub: string | null = null;
+  let prefillBusy = false;
   let queue: string | null = null;
   let queueSub = "queue";
   let kvPct: number | null = null;
@@ -359,14 +379,16 @@ export function heroTiles(input: HeroTilesInput): HeroTiles {
   let ttftLabel = "TTFT p95";
   let ttftSub: string | null = null;
   let itl: number | null = null;
+  let latencyLabel = "ITL";
 
   if (source === "engine") {
     decode = hero.decodeTps;
     decodeSub = peak !== null ? peakSubLabel(peak.granularity, peak.peak) : null;
     prefill = hero.prefillTps;
+    prefillBusy = (hero.queueRunning ?? 0) > 0;
     prefillSub = hero.cacheHitPct !== null ? `cache hit ${Math.round(hero.cacheHitPct)}%` : null;
-    if (hasQueueData(hero)) {
-      queue = formatQueue(hero.queueRunning, hero.queueWaiting);
+    if (hero.queueRunning !== null || hero.queueWaiting !== null) {
+      queue = queueValue(hero);
       queueSub = queueSubLabel(hero);
     }
     kvPct = hero.kvCachePct;
@@ -380,7 +402,10 @@ export function heroTiles(input: HeroTilesInput): HeroTiles {
         : ttftP95 === null && ttftMean !== null
           ? "mean · engine"
           : null;
-    itl = hero.itlP95Ms;
+    const itlP95 = hero.itlP95Ms;
+    const tpotMean = hero.tpotMeanMs ?? null;
+    itl = itlP95 ?? tpotMean;
+    latencyLabel = itlP95 !== null ? "ITL p95" : tpotMean !== null ? "TPOT mean" : "ITL";
   } else if (source === "live") {
     // Aggregate endpoint rate primary (the probe's own semantics); the
     // per-stream mean and the observed lane count ride the sub-label.
@@ -390,6 +415,7 @@ export function heroTiles(input: HeroTilesInput): HeroTiles {
     decodeSub = parts.join(" · ");
     prefill = live!.prefillTps;
     prefillSub = live!.prefillTps !== null ? `est · ${live!.prefillRequests} req` : null;
+    prefillBusy = live!.inFlight > 0;
     queue = String(live!.inFlight);
     queueSub = "in flight";
     ttft = live!.ttftP95Ms;
@@ -405,6 +431,7 @@ export function heroTiles(input: HeroTilesInput): HeroTiles {
     decodeSub = captured !== null ? capturedSubLabel(captured, nowMs) : null;
     ttft = hero.ttftP95Ms;
     ttftSub = captured !== null ? capturedTtftSub(captured) : null;
+    prefillBusy = (captured?.requests ?? 0) > 0;
   }
   return {
     source,
@@ -412,6 +439,7 @@ export function heroTiles(input: HeroTilesInput): HeroTiles {
     decodeSub,
     prefill,
     prefillSub,
+    prefillBusy,
     queue,
     queueSub,
     kvPct,
@@ -420,25 +448,36 @@ export function heroTiles(input: HeroTilesInput): HeroTiles {
     ttftSub,
     showTtft: ttft !== null || (source === "engine" && hero.e2eP95Ms !== null),
     itl,
-    showItl: source === "engine" && hero.itlP95Ms !== null,
+    latencyLabel,
+    showItl: source === "engine" && itl !== null,
   };
 }
 
-function hasQueueData(h: HeroData): boolean {
-  return h.queueRunning !== null || h.queueWaiting !== null;
+/** IR-344/350: the queue value is a single running count; the capacity
+ *  suffix (`3 / 8`) only appears when the engine publishes a ceiling.
+ *  Waiting never joins the value — it rides the sub-label. */
+function queueValue(h: HeroData): string {
+  const running = h.queueRunning !== null ? Math.round(h.queueRunning) : null;
+  const capacity = h.queueCapacity ?? null;
+  if (running !== null && capacity !== null) return `${running} / ${capacity}`;
+  if (running !== null) return String(running);
+  return String(Math.round(h.queueWaiting ?? 0));
 }
 
-function formatQueue(running: number | null, waiting: number | null): string {
-  const parts: string[] = [];
-  if (running !== null) parts.push(String(Math.round(running)));
-  if (waiting !== null) parts.push(String(Math.round(waiting)));
-  return parts.join(" · ");
-}
-
+/** IR-344: the sub-label names the value. Waiting is only called out when
+ *  there is one (`0 waiting` is noise); gate and wait ride along. */
 function queueSubLabel(h: HeroData): string {
   const parts: string[] = [];
-  if (h.queueRunning !== null) parts.push("running");
-  if (h.queueWaiting !== null) parts.push("waiting");
+  const waiting = h.queueWaiting !== null ? Math.round(h.queueWaiting) : null;
+  const capacity = h.queueCapacity ?? null;
+  if (waiting !== null && waiting > 0) {
+    parts.push(`${waiting} waiting`);
+    if (capacity !== null) parts.push(`${Math.max(0, capacity - Math.round(h.queueRunning ?? 0))} slots free`);
+  } else if (h.queueRunning !== null) {
+    parts.push("running");
+  } else {
+    parts.push("waiting");
+  }
   if (h.queueSource === "gate") parts.push("gate");
   if (h.queueWaitMs !== null && h.queueWaitMs !== undefined) {
     parts.push(`wait ${Math.round(h.queueWaitMs)} ms`);
@@ -455,11 +494,12 @@ export function peakDecode(points: LlmHistoryPoint[]): number | null {
 /** IR-235: the hero peak sub-label names the bucket granularity the peak was
  *  computed over — an hour-bucket "peak" is a bucket average, never the
  *  instant hero value, so a bare "peak N" reads as a contradiction. IR-335:
- *  the 30 m ring tier names its window too. */
+ *  the 30 m ring tier names its window too. IR-343: the value carries its
+ *  unit and the window is one compact token (`30m`, `1h`), never `30 m`. */
 export function peakSubLabel(granularity: string, peak: number): string {
   const word =
-    granularity === "30m" ? "30 m" : granularity === "minute" ? "minute" : granularity === "day" ? "day" : "hour";
-  return `peak ${word} ${Math.round(peak)}`;
+    granularity === "30m" ? "30m" : granularity === "minute" ? "1m" : granularity === "day" ? "1d" : "1h";
+  return `peak ${Math.round(peak)} tok/s · ${word}`;
 }
 
 /** AnalyticsPoint with every lens key nulled except the given patch — the
@@ -563,18 +603,19 @@ export const OVERVIEW_RANGES = [
 export type OverviewRange = (typeof OVERVIEW_RANGES)[number]["value"];
 
 /** IR-335: the chart window in words, for the hero chart's aria-label and
- *  source line ("last 30 m", "last 24 h", "last week" — the menu's week and
- *  month are the 7d/30d history ranges). */
+ *  source line ("last 30m", "last 24h", "last week" — the menu's week and
+ *  month are the 7d/30d history ranges). IR-343: one compact window token
+ *  in hero chrome, never a spaced `30 m` fragment. */
 export function rangeWindowLabel(r: OverviewRange): string {
   switch (r) {
     case "30m":
-      return "last 30 m";
+      return "last 30m";
     case "1h":
-      return "last 1 h";
+      return "last 1h";
     case "4h":
-      return "last 4 h";
+      return "last 4h";
     case "24h":
-      return "last 24 h";
+      return "last 24h";
     case "7d":
       return "last week";
     case "30d":
@@ -592,10 +633,10 @@ export function heroChartSourceLine(
   range: OverviewRange,
   granularity: string,
 ): string {
-  if (kind === "live") return "tok/s · last 30 m · engine · 2 s samples";
+  if (kind === "live") return "tok/s · last 30m · engine · 2 s samples";
   const windowLabel = rangeWindowLabel(range);
   if (source === "captured") return `tok/s · ${windowLabel} · captured`;
-  const samples = granularity === "minute" ? "1 m samples" : granularity === "day" ? "1 d samples" : "1 h samples";
+  const samples = granularity === "minute" ? "1m samples" : granularity === "day" ? "1d samples" : "1h samples";
   return `tok/s · ${windowLabel} · engine · ${samples}`;
 }
 

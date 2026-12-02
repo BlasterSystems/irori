@@ -245,7 +245,13 @@ never drawn or measured.
   the config stops showing on the agent's next probe pass, and hot-added
   ports surface only when they answered — idle ghosts never linger (IRI-034).
 - Head card (primary surface): serving model, decode + prefill rates, queue
-  run/total. Worker card (compact): memory, CPU/GPU usage + temp, package power.
+  running (with a published capacity suffix, IR-350; waiting/gate/wait on the
+  sub-line, IR-344), KV-cache usage (hidden when the engine publishes none,
+  IR-345), TTFT p95/mean, a per-token latency tile (`ITL p95` or `TPOT mean`,
+  IR-349), an in-flight `working` prefill state (IR-346), and per-metric
+  tooltips (IR-347). The fleet-temperatures strip is removed; the page head's
+  hottest summary and the node cards carry temperatures (IR-348). Worker card
+  (compact): memory, CPU/GPU usage + temp, package power.
 
 ## 6. Model supply chain (NAS + modelctl)
 

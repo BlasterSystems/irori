@@ -53,7 +53,6 @@ import {
   ringLentFromMeta,
   setupHeroRows,
   snapshotNodeWatts,
-  TEMP_CRIT_C,
   TEMP_WARN_C,
   tokenTotals,
   type FleetPowerPoint,
@@ -284,7 +283,7 @@ const liveCharts = computed<Map<string, HeroChartEntry>>(() => {
     }
     if (points.length < 2) continue;
     out.set(p.key, {
-      chart: heroSpark(points, "last 30 m"),
+      chart: heroSpark(points, "last 30m"),
       peak: peakDecode(points),
       granularity: "30m",
       source: "engine",
@@ -375,7 +374,7 @@ async function refreshCharts(): Promise<void> {
         continue;
       }
       if (points === undefined) continue;
-      next.set(process.key, { chart: heroSpark(points, rangeLabel.value), peak: peakDecode(points), granularity, source: "engine" });
+      next.set(process.key, { chart: heroSpark(points, rangeWindowLabel(range.value)), peak: peakDecode(points), granularity, source: "engine" });
     }
   }
   if (seq === chartSeq) charts.value = next;
@@ -791,8 +790,14 @@ const refreshNoteText = computed(() => {
   return parts.join(" · ");
 });
 
+/** IR-343/344/345: the grid follows the visible tiles — a null queue or KV
+ *  tile is not rendered, so the class is derived from the count. 5-tile
+ *  heroes get a dedicated 5-col track; 6-tile heroes the existing --6. */
 function heroGridClass(t: HeroTiles): string {
-  return t.showTtft || t.showItl ? "statgrid statgrid--6" : "statgrid";
+  const count = 2 + (t.queue !== null ? 1 : 0) + (t.kvPct !== null ? 1 : 0) + (t.showTtft ? 1 : 0) + (t.showItl ? 1 : 0);
+  if (count >= 6) return "statgrid statgrid--6";
+  if (count === 5) return "statgrid statgrid--5";
+  return "statgrid";
 }
 /** IRI-159: the compact 4-tile hero splits internally (stats | sparkline);
  *  heroes with TTFT/ITL tiles keep the stacked body — six stat tiles need
@@ -807,6 +812,7 @@ const EMPTY_TILES: HeroTiles = {
   decodeSub: null,
   prefill: null,
   prefillSub: null,
+  prefillBusy: false,
   queue: null,
   queueSub: "queue",
   kvPct: null,
@@ -815,6 +821,7 @@ const EMPTY_TILES: HeroTiles = {
   ttftSub: null,
   showTtft: false,
   itl: null,
+  latencyLabel: "ITL",
   showItl: false,
 };
 const heroTilesMap = computed(() => {
@@ -931,29 +938,9 @@ function heroNote(p: HeroProcess): string | null {
        clean-up-disk CTA, above everything else. -->
   <HealthBanner :findings="live.findings.value" :nodes="sortedNodes" />
 
-  <!-- ── Fleet temperatures (IR-129): small tier only, ordered above the
-       heroes — on phones the node cards are below the fold. Spark nodes only;
-       the NAS is excluded (no power or thermal telemetry). ── -->
-  <section class="card tempscard section-gap" aria-label="Fleet temperatures">
-    <div class="card__head">
-      <div class="row"><h3>Fleet temperatures</h3><Tip text="latest snapshot per node · GPU / CPU package · warn ≥70 °C · critical ≥90 °C · the NAS is excluded (no power or thermal telemetry)" /></div>
-      <span class="mono faint">hottest first</span>
-    </div>
-    <div class="card__body tempsbody">
-      <div class="temps" role="list" aria-label="Fleet temperatures">
-        <span v-for="item in fleetTempData.items" :key="item.id" class="tempitem" :class="{ 'tempitem--down': !item.online }" role="listitem">
-          <span class="tempitem__name">{{ item.name }}</span>
-          <template v-if="item.online">
-            <span v-if="item.gpu === null" class="tempitem__v">— <em>gpu</em></span>
-            <span v-else class="tempitem__v" :class="{ hot: item.gpu >= TEMP_WARN_C, crit: item.gpu >= TEMP_CRIT_C }">{{ item.gpu }}°C <em>gpu</em></span>
-            <span v-if="item.cpu === null" class="tempitem__v">— <em>cpu</em></span>
-            <span v-else class="tempitem__v" :class="{ hot: item.cpu >= TEMP_WARN_C, crit: item.cpu >= TEMP_CRIT_C }">{{ item.cpu }}°C <em>cpu</em></span>
-          </template>
-          <span v-else class="tempitem__v hot">— OFFLINE</span>
-        </span>
-      </div>
-    </div>
-  </section>
+  <!-- IR-348: the fleet-temperatures card is gone on every tier — the page
+       head's hottest summary names the hottest node, and the node cards keep
+       their own GPU/CPU readings. IR-129's always-on strip duplicated both. -->
 
   <!-- Main + Rail shell (IRI-159, scope fixed by IR-285): the main column
        holds the serving hero → Nodes (2-col grid) → Power; the rail holds
@@ -976,12 +963,12 @@ function heroNote(p: HeroProcess): string | null {
           </div>
           <div :class="heroSplitClass(tilesFor(p))">
             <div :class="heroGridClass(tilesFor(p))">
-              <div class="stat"><span class="stat__label">Decode</span><span class="stat__value">{{ fmtTps(tilesFor(p).decode) }}</span><span v-if="tilesFor(p).decodeSub !== null" class="stat__sub">{{ tilesFor(p).decodeSub }}</span></div>
-              <div class="stat"><span class="stat__label">Prefill</span><span class="stat__value">{{ fmtTps(tilesFor(p).prefill) }}</span><span v-if="tilesFor(p).prefillSub !== null" class="stat__sub">{{ tilesFor(p).prefillSub }}</span></div>
-              <div class="stat"><span class="stat__label">Queue</span><span class="stat__value">{{ tilesFor(p).queue ?? "—" }}</span><span class="stat__sub">{{ tilesFor(p).queueSub }}</span></div>
-              <div class="stat"><span class="stat__label">KV cache</span><span class="stat__value">{{ fmtPct(tilesFor(p).kvPct) }}</span><div v-if="tilesFor(p).kvPct !== null" class="bar" style="margin-top: 6px;"><div class="bar__fill" :style="{ width: (tilesFor(p).kvPct ?? 0) + '%' }"></div></div></div>
-              <div v-if="tilesFor(p).showTtft" class="stat"><span class="stat__label">{{ tilesFor(p).ttftLabel }}</span><span class="stat__value">{{ ms(tilesFor(p).ttft) }}</span><span v-if="tilesFor(p).ttftSub !== null" class="stat__sub">{{ tilesFor(p).ttftSub }}</span></div>
-              <div v-if="tilesFor(p).showItl" class="stat"><span class="stat__label">ITL p95</span><span class="stat__value">{{ ms(tilesFor(p).itl) }}</span></div>
+              <div class="stat"><span class="stat__label">Decode<Tip text="Tokens generated per second while the model answers. The sub-line names the peak bucket average and its window." /></span><span class="stat__value">{{ fmtTps(tilesFor(p).decode) }}</span><span v-if="tilesFor(p).decodeSub !== null" class="stat__sub">{{ tilesFor(p).decodeSub }}</span></div>
+              <div class="stat"><span class="stat__label">Prefill<Tip text="Prompt tokens processed per second. Cache hit is the share of prompt tokens served from the prefix cache." /></span><span class="stat__value" :class="{ 'stat__value--working': tilesFor(p).prefill === null && tilesFor(p).prefillBusy }">{{ tilesFor(p).prefill !== null ? fmtTps(tilesFor(p).prefill) : tilesFor(p).prefillBusy ? "working" : "—" }}</span><span v-if="tilesFor(p).prefillSub !== null" class="stat__sub">{{ tilesFor(p).prefillSub }}</span></div>
+              <div v-if="tilesFor(p).queue !== null" class="stat"><span class="stat__label">Queue<Tip align="end" text="Running requests are being served; waiting requests are queued before the gate. Wait is the average time spent queued." /></span><span class="stat__value">{{ tilesFor(p).queue }}</span><span class="stat__sub">{{ tilesFor(p).queueSub }}</span></div>
+              <div v-if="tilesFor(p).kvPct !== null" class="stat"><span class="stat__label">KV cache<Tip align="end" text="Percentage of the engine's KV-cache memory in use. Hidden when the engine does not publish it." /></span><span class="stat__value">{{ fmtPct(tilesFor(p).kvPct) }}</span><div class="bar" style="margin-top: 6px;"><div class="bar__fill" :style="{ width: (tilesFor(p).kvPct ?? 0) + '%' }"></div></div></div>
+              <div v-if="tilesFor(p).showTtft" class="stat"><span class="stat__label">{{ tilesFor(p).ttftLabel }}<Tip align="end" text="Time to first token. p95 is the 95th percentile; mean is the engine average. E2E is the full request latency when published." /></span><span class="stat__value">{{ ms(tilesFor(p).ttft) }}</span><span v-if="tilesFor(p).ttftSub !== null" class="stat__sub">{{ tilesFor(p).ttftSub }}</span></div>
+              <div v-if="tilesFor(p).showItl" class="stat"><span class="stat__label">{{ tilesFor(p).latencyLabel }}<Tip align="end" text="Time per output token. Mean when the engine publishes a summary; p95 when it publishes a histogram. Never a mix of the two." /></span><span class="stat__value">{{ ms(tilesFor(p).itl) }}</span></div>
             </div>
             <!-- IR-128: sparklines hidden ONLY on small — shown on medium and
                  full (owner final call). IR-220: v1.1 legend swatches. -->
@@ -1275,24 +1262,35 @@ function heroNote(p: HeroProcess): string | null {
 .card--stale .barrow .val {
   opacity: 0.75;
 }
-/* ── Fleet temperatures (IR-129): small tier only ──────────────────────
-   Medium and full drop the strip: every node card already shows GPU/CPU
-   temperature with its bar, so the strip is duplicate information there. */
+/* ── Fleet temperatures (IR-129→IR-348): the strip is gone; the page head
+   carries the hottest summary and node cards keep their own readings. */
 .hot { color: var(--thread-ink); }
-.tempsbody { padding-top: 10px; padding-bottom: 10px; }
-.temps { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px var(--space-4); }
-.tempitem { display: flex; align-items: baseline; gap: 10px; min-width: 0; font-family: var(--font-mono); font-size: 12.5px; }
-.tempitem__name { color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.tempitem__v { color: var(--muted); white-space: nowrap; }
-.tempitem__v em { font-style: normal; font-size: 10px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--faint); margin-left: 3px; }
-.tempitem__v.crit { color: var(--thread-ink); font-weight: 600; }
-.tempitem__v.crit::before { content: "▫ "; font-size: 8px; }
-.tempitem--down .tempitem__name { color: var(--thread-ink); }
-html[data-tier="medium"] .tempscard,
-html[data-tier="full"] .tempscard { display: none; }
-html[data-tier="small"] .temps { grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 6px 10px; }
-html[data-tier="small"] .tempitem { gap: 6px; }
-html[data-tier="small"] .tempitem__name { flex: none; }
+/* IR-346: the prefill tile's live "working" state — thread-ink text with a
+   pulsing thread dot (the DS's only live/warn colour). */
+.stat__value--working { color: var(--thread-ink); }
+.stat__value--working::before {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 6px;
+  border-radius: 50%;
+  background: var(--thread);
+  vertical-align: 2px;
+  animation: pulse 2.2s ease-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .stat__value--working::before { animation: none; }
+}
+/* IR-345: five visible tiles need a 5-col track — no global statgrid--5. */
+.statgrid--5 { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+@media (max-width: 1100px) {
+  .statgrid--5 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@media (max-width: 720px) {
+  .statgrid--5 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+html[data-tier="small"] .statgrid--5 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 /* Page rhythm classes (IR-128): CSS-reachable so the small tier can tighten
    them — inline margins could not be overridden. */
 .section-gap { margin: 20px 0 12px; }

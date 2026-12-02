@@ -89,9 +89,9 @@ describe("hero spark + peak", () => {
   });
 
   it("IR-235: the peak sub-label names its bucket granularity", () => {
-    expect(peakSubLabel("hour", 86.4)).toBe("peak hour 86");
-    expect(peakSubLabel("minute", 105.6)).toBe("peak minute 106");
-    expect(peakSubLabel("day", 45)).toBe("peak day 45");
+    expect(peakSubLabel("hour", 86.4)).toBe("peak 86 tok/s · 1h");
+    expect(peakSubLabel("minute", 105.6)).toBe("peak 106 tok/s · 1m");
+    expect(peakSubLabel("day", 45)).toBe("peak 45 tok/s · 1d");
   });
 
   it("charts decode and prefill as two series with independent zero-floored scales", () => {
@@ -120,7 +120,7 @@ describe("hero spark + peak", () => {
       { t: 2, decodeTps: 40, prefillTps: 65600, queueRunning: null, queueWaiting: null, kvCachePct: null, ttftP95Ms: null, samples: 1 },
       { t: 3, decodeTps: 12, prefillTps: 30000, queueRunning: null, queueWaiting: null, kvCachePct: null, ttftP95Ms: null, samples: 1 },
     ];
-    const chart = heroSpark(FAST, "last 30 m");
+    const chart = heroSpark(FAST, "last 30m");
     // Per-series 0-floored domains (IR-110): decode spans the full plot height
     // instead of the 40/65600 ≈ 0.06 % it filled on IR-331's shared scale.
     expect(chart.series[0]?.scale).toEqual({ min: 0, max: 40 });
@@ -366,7 +366,7 @@ describe("OverviewView source pins", () => {
   it("scales decode and prefill independently on every tier — no ring-tier override (IR-340)", () => {
     expect(OVERVIEW_SRC).not.toContain("heroLiveSpark");
     expect(OVERVIEW_SRC).not.toContain("perSeriesScale");
-    expect(OVERVIEW_SRC).toContain('chart: heroSpark(points, "last 30 m")');
+    expect(OVERVIEW_SRC).toContain('chart: heroSpark(points, "last 30m")');
   });
 
   it("hero head is title + one mono meta line, chips only when degraded (IR-127)", () => {
@@ -401,13 +401,11 @@ describe("OverviewView source pins", () => {
     expect(OVERVIEW_SRC).not.toContain("@media (max-width: 900px)"); // superseded by the tier store
   });
 
-  it("fleet temps strip renders above the heroes on small only; hottest joins the page head (IR-129)", () => {
-    const tempsIdx = OVERVIEW_SRC.indexOf('class="card tempscard');
-    const heroesIdx = OVERVIEW_SRC.indexOf('class="hero-grid section-gap"');
-    expect(tempsIdx).toBeGreaterThan(-1);
-    expect(tempsIdx).toBeLessThan(heroesIdx); // ordered above the serving cards
-    expect(OVERVIEW_SRC).toContain('html[data-tier="medium"] .tempscard'); // small-tier only
-    expect(OVERVIEW_SRC).toContain("— OFFLINE");
+  it("has no fleet-temps card on any tier; the page head keeps the hottest summary (IR-348)", () => {
+    expect(OVERVIEW_SRC).not.toContain('class="card tempscard');
+    expect(OVERVIEW_SRC).not.toContain("tempsbody");
+    expect(OVERVIEW_SRC).not.toContain("tempitem");
+    expect(OVERVIEW_SRC).not.toContain("— OFFLINE");
     expect(OVERVIEW_SRC).toContain("hottest <span"); // page-head token on every tier
     expect(OVERVIEW_SRC).toContain("fleetTemps(");
   });

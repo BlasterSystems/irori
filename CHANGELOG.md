@@ -6,6 +6,46 @@ All notable changes to Irori are recorded here. Format follows
 
 ## [Unreleased]
 
+## [0.15.0] — 2026-12-02
+
+### Added
+
+- **Overview hero: one per-token latency tile** (IR-349). The card already
+  rendered ITL p95 for engines that publish a histogram (vLLM, q27); dsgb10's
+  summary-only TPOT mean sat unused in `engineMeta`. The tile now prefers the
+  p95 and falls back to `TPOT mean` — the label always names the statistic,
+  and the tile hides when the engine publishes neither.
+- **Queue capacity suffix** (IR-350): when the engine publishes a concurrency
+  ceiling (SGLang `max_running_requests`, Q27 slots), the queue value reads
+  `3 / 8` and the sub-label names the free slots. No capacity is never
+  invented — the value stays the bare running count.
+- **Operator tooltips on every hero metric** (IR-347): decode, prefill,
+  queue, KV cache, TTFT and TPOT/ITL each carry an info affordance whose copy
+  explains the semantics (p95 vs mean, the gate, the wait). The trigger is
+  keyboard-focusable with an accessible name, and right-column boxes open
+  leftwards so they never cross a phone viewport.
+
+### Changed
+
+- **Hero numbers carry their units; windows are one compact token** (IR-343).
+  The peak sub-label reads `peak 260 tok/s · 30m` instead of the unitless
+  `peak 30 m 260`; chart legends and the source line use the same `30m`/`1h`
+  tokens.
+- **The queue tile is self-describing** (IR-344). The value is a single
+  running count; waiting, the gate and the wait mean ride the sub-label and
+  only appear when they are non-zero — `3 · 0` and the `running · waiting`
+  word salad are gone. A null queue hides the tile.
+- **Null KV-cache tiles are gone** (IR-345): the tile renders only when the
+  engine publishes `kv_cache_usage_perc`, and the stat grid reflows to the
+  visible tile count (a 5-tile hero gets its own 5-col track).
+- **A busy prefill without a rate says `working`** (IR-346): when the source
+  reports in-flight work and no prefill rate is published, the tile shows
+  `working` in the design system's live/warn colour instead of `—`. `0 tok/s`
+  stays a value, and a stale source still shows OFFLINE.
+- **The phone-only Fleet temperatures strip is removed** (IR-348). The page
+  head's hottest summary and the node cards' own GPU/CPU readings already
+  carry the same data; the strip was a duplicate card above the fold.
+
 ## [0.14.0] — 2026-12-02
 
 ### Changed

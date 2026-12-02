@@ -10,10 +10,10 @@ const OVERVIEW_SRC = readFileSync(new URL("../src/components/OverviewView.vue", 
 
 describe("rangeWindowLabel", () => {
   it("names every menu range as a window", () => {
-    expect(rangeWindowLabel("30m")).toBe("last 30 m");
-    expect(rangeWindowLabel("1h")).toBe("last 1 h");
-    expect(rangeWindowLabel("4h")).toBe("last 4 h");
-    expect(rangeWindowLabel("24h")).toBe("last 24 h");
+    expect(rangeWindowLabel("30m")).toBe("last 30m");
+    expect(rangeWindowLabel("1h")).toBe("last 1h");
+    expect(rangeWindowLabel("4h")).toBe("last 4h");
+    expect(rangeWindowLabel("24h")).toBe("last 24h");
     expect(rangeWindowLabel("7d")).toBe("last week");
     expect(rangeWindowLabel("30d")).toBe("last month");
   });
@@ -21,13 +21,13 @@ describe("rangeWindowLabel", () => {
 
 describe("heroChartSourceLine", () => {
   it("pins the ring tier to the 30 m engine window", () => {
-    expect(heroChartSourceLine("live", "engine", "30m", "30m")).toBe("tok/s · last 30 m · engine · 2 s samples");
+    expect(heroChartSourceLine("live", "engine", "30m", "30m")).toBe("tok/s · last 30m · engine · 2 s samples");
   });
 
   it("names probe buckets with their sample resolution", () => {
-    expect(heroChartSourceLine("history", "engine", "1h", "minute")).toBe("tok/s · last 1 h · engine · 1 m samples");
-    expect(heroChartSourceLine("history", "engine", "24h", "hour")).toBe("tok/s · last 24 h · engine · 1 h samples");
-    expect(heroChartSourceLine("history", "engine", "30d", "hour")).toBe("tok/s · last month · engine · 1 h samples");
+    expect(heroChartSourceLine("history", "engine", "1h", "minute")).toBe("tok/s · last 1h · engine · 1m samples");
+    expect(heroChartSourceLine("history", "engine", "24h", "hour")).toBe("tok/s · last 24h · engine · 1h samples");
+    expect(heroChartSourceLine("history", "engine", "30d", "hour")).toBe("tok/s · last month · engine · 1h samples");
   });
 
   it("labels the captured fallback without a samples clause", () => {
@@ -37,7 +37,7 @@ describe("heroChartSourceLine", () => {
 
 describe("peakSubLabel", () => {
   it("speaks the 30 m ring tier", () => {
-    expect(peakSubLabel("30m", 91.4)).toBe("peak 30 m 91");
+    expect(peakSubLabel("30m", 91.4)).toBe("peak 91 tok/s · 30m");
   });
 });
 
