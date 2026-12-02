@@ -492,13 +492,14 @@ function heroPoint(t: number, patch: Partial<AnalyticsPoint>): AnalyticsPoint {
 }
 
 /** Decode+prefill chart for one port's history over `label` (per-series
- *  scales, two lines — a quiet prefill stays legible next to spiky decode). */
+ *  scales, two lines — a quiet prefill stays legible next to spiky decode).
+ *  IR-340: every tier uses this policy — IR-331's shared-scale override on
+ *  the ring tier is deleted, so decode stays visible whatever prefill does. */
 export function heroSpark(
   points: LlmHistoryPoint[],
   label: string,
   width = 600,
   height = 130,
-  perSeriesScale = true,
 ): LensChart {
   return lensChart(
     [
@@ -508,13 +509,8 @@ export function heroSpark(
     "decodeTps",
     width,
     height,
-    { valueKeys: ["decodeTps", "prefillTps"], floorZero: true, perSeriesScale },
+    { valueKeys: ["decodeTps", "prefillTps"], floorZero: true, perSeriesScale: true },
   );
-}
-
-/** IR-331: the ring chart uses one tok/s scale so its y axis is truthful. */
-export function heroLiveSpark(points: LlmHistoryPoint[], label: string, width = 600, height = 130): LensChart {
-  return heroSpark(points, label, width, height, false);
 }
 
 // ─── power card ─────────────────────────────────────────────────────────────

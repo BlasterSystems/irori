@@ -113,6 +113,24 @@ describe("hero spark + peak", () => {
   it("labels follow the selected range", () => {
     expect(heroSpark(HIST, "24h").series.map((s) => s.label)).toEqual(["decode 24h", "prefill 24h"]);
   });
+
+  it("IR-340: both series stay legible when prefill dwarfs decode", () => {
+    const FAST: LlmHistoryPoint[] = [
+      { t: 1, decodeTps: 0, prefillTps: null, queueRunning: null, queueWaiting: null, kvCachePct: null, ttftP95Ms: null, samples: 1 },
+      { t: 2, decodeTps: 40, prefillTps: 65600, queueRunning: null, queueWaiting: null, kvCachePct: null, ttftP95Ms: null, samples: 1 },
+      { t: 3, decodeTps: 12, prefillTps: 30000, queueRunning: null, queueWaiting: null, kvCachePct: null, ttftP95Ms: null, samples: 1 },
+    ];
+    const chart = heroSpark(FAST, "last 30 m");
+    // Per-series 0-floored domains (IR-110): decode spans the full plot height
+    // instead of the 40/65600 ≈ 0.06 % it filled on IR-331's shared scale.
+    expect(chart.series[0]?.scale).toEqual({ min: 0, max: 40 });
+    expect(chart.series[1]?.scale).toEqual({ min: 0, max: 65600 });
+    expect(chart.yMin).toBe(0);
+    expect(chart.yMax).toBe(65600);
+    expect(chart.paths.length).toBe(2);
+    expect(chart.paths[0]?.d).toBe("M0.00,130.00 L300.00,0.00 L600.00,91.00");
+    expect(chart.paths[1]?.d).toBe("M300.00,0.00 L600.00,70.55");
+  });
 });
 
 const SERIES: AnalyticsSeries[] = [
@@ -343,6 +361,12 @@ describe("OverviewView source pins", () => {
     expect(OVERVIEW_SRC).not.toContain('const lens = ref<Lens>');
     expect(OVERVIEW_SRC).not.toContain('aria-label="Lens"');
     expect(OVERVIEW_SRC).not.toContain("60m window");
+  });
+
+  it("scales decode and prefill independently on every tier — no ring-tier override (IR-340)", () => {
+    expect(OVERVIEW_SRC).not.toContain("heroLiveSpark");
+    expect(OVERVIEW_SRC).not.toContain("perSeriesScale");
+    expect(OVERVIEW_SRC).toContain('chart: heroSpark(points, "last 30 m")');
   });
 
   it("hero head is title + one mono meta line, chips only when degraded (IR-127)", () => {
