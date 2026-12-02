@@ -8,6 +8,7 @@ import {
   binFleetPower,
   computeNasData,
   computePower,
+  coverageLabel,
   feedLineText,
   feedLines,
   fleetEnergyKwh,
@@ -17,6 +18,7 @@ import {
   fmtEnergy,
   heroDataForPort,
   heroSpark,
+  heroTiles,
   OVERVIEW_RANGES,
   peakDecode,
   peakSubLabel,
@@ -94,6 +96,22 @@ describe("hero spark + peak", () => {
     expect(peakSubLabel("day", 45)).toBe("peak day 45");
   });
 
+  it("IR-341: the live tier names the ring's actual coverage", () => {
+    expect(peakSubLabel("30m", 38, "last 6 m")).toBe("peak last 6 m 38");
+  });
+
+  it("IR-341: a fully covered ring keeps the granularity peak label", () => {
+    const tiles = heroTiles({
+      hero: heroDataForPort(port({ decodeTps: 34, prefillTps: 124303 })),
+      engineMetrics: true,
+      live: null,
+      captured: null,
+      peak: { granularity: "30m", peak: 38, windowLabel: undefined },
+      nowMs: 0,
+    });
+    expect(tiles.decodeSub).toBe("peak 30 m 38");
+  });
+
   it("charts decode and prefill as two series with independent zero-floored scales", () => {
     const chart = heroSpark(HIST, "30m");
     expect(chart.series.map((s) => s.label)).toEqual(["decode 30m", "prefill 30m"]);
@@ -130,6 +148,22 @@ describe("hero spark + peak", () => {
     expect(chart.paths.length).toBe(2);
     expect(chart.paths[0]?.d).toBe("M0.00,130.00 L300.00,0.00 L600.00,91.00");
     expect(chart.paths[1]?.d).toBe("M300.00,0.00 L600.00,70.55");
+  });
+});
+
+describe("coverageLabel", () => {
+  /** Two samples spanning exactly `coveredMs`. */
+  const pts = (coveredMs: number): Array<{ t: number }> => [{ t: 0 }, { t: coveredMs }];
+
+  it("IR-341: names the ring's actual coverage when it is younger than the window", () => {
+    expect(coverageLabel(pts(330_000), 1_800_000)).toBe("last 6 m"); // 5.5 m → ceil 6
+    expect(coverageLabel(pts(1_740_000), 1_800_000)).toBe("last 29 m");
+    expect(coverageLabel([{ t: 5 }], 1_800_000)).toBe("last 1 m"); // single sample
+  });
+
+  it("keeps the tier label when the window is fully covered", () => {
+    expect(coverageLabel(pts(1_800_000), 1_800_000)).toBe("last 30 m");
+    expect(coverageLabel(pts(1_798_000), 1_800_000)).toBe("last 30 m"); // within one 2 s sample
   });
 });
 
@@ -366,7 +400,13 @@ describe("OverviewView source pins", () => {
   it("scales decode and prefill independently on every tier — no ring-tier override (IR-340)", () => {
     expect(OVERVIEW_SRC).not.toContain("heroLiveSpark");
     expect(OVERVIEW_SRC).not.toContain("perSeriesScale");
-    expect(OVERVIEW_SRC).toContain('chart: heroSpark(points, "last 30 m")');
+  });
+
+  it("IR-341: the live tier names the ring's actual coverage, not the tier", () => {
+    expect(OVERVIEW_SRC).toContain("coverageLabel(points, 1_800_000)");
+    expect(OVERVIEW_SRC).toContain("heroSpark(points, coverage)");
+    expect(OVERVIEW_SRC).toContain('coverage === "last 30 m" ? undefined : coverage');
+    expect(OVERVIEW_SRC).not.toContain('heroSpark(points, "last 30 m")');
   });
 
   it("hero head is title + one mono meta line, chips only when degraded (IR-127)", () => {

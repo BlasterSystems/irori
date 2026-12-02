@@ -319,7 +319,7 @@ export interface HeroTilesInput {
   engineMetrics: boolean;
   live: LlmLivePort | null;
   captured: CapturedHero | null;
-  peak: { granularity: string; peak: number } | null;
+  peak: { granularity: string; peak: number; windowLabel?: string } | null;
   nowMs: number;
 }
 
@@ -362,7 +362,7 @@ export function heroTiles(input: HeroTilesInput): HeroTiles {
 
   if (source === "engine") {
     decode = hero.decodeTps;
-    decodeSub = peak !== null ? peakSubLabel(peak.granularity, peak.peak) : null;
+    decodeSub = peak !== null ? peakSubLabel(peak.granularity, peak.peak, peak.windowLabel) : null;
     prefill = hero.prefillTps;
     prefillSub = hero.cacheHitPct !== null ? `cache hit ${Math.round(hero.cacheHitPct)}%` : null;
     if (hasQueueData(hero)) {
@@ -455,11 +455,23 @@ export function peakDecode(points: LlmHistoryPoint[]): number | null {
 /** IR-235: the hero peak sub-label names the bucket granularity the peak was
  *  computed over — an hour-bucket "peak" is a bucket average, never the
  *  instant hero value, so a bare "peak N" reads as a contradiction. IR-335:
- *  the 30 m ring tier names its window too. */
-export function peakSubLabel(granularity: string, peak: number): string {
-  const word =
-    granularity === "30m" ? "30 m" : granularity === "minute" ? "minute" : granularity === "day" ? "day" : "hour";
-  return `peak ${word} ${Math.round(peak)}`;
+ *  the 30 m ring tier names its window too. IR-341: the live tier passes the
+ *  ring's actual coverage label (`last 6 m`) instead of the tier's. */
+export function peakSubLabel(granularity: string, peak: number, word?: string): string {
+  const w =
+    word ??
+    (granularity === "30m" ? "30 m" : granularity === "minute" ? "minute" : granularity === "day" ? "day" : "hour");
+  return `peak ${w} ${Math.round(peak)}`;
+}
+
+/** IR-341: the live tier's window label — the ring's actual coverage, not the
+ *  selected tier. A hub that just started holds less than 30 m of 2 s ring,
+ *  and the chart must not claim a window it does not show. Full coverage
+ *  (within one 2 s sample of the window) keeps the tier label. */
+export function coverageLabel(points: Array<{ t: number }>, windowMs: number): string {
+  const covered = Math.max(0, (points[points.length - 1]?.t ?? 0) - (points[0]?.t ?? 0));
+  if (covered >= windowMs - 2_000) return `last ${Math.round(windowMs / 60_000)} m`;
+  return `last ${Math.max(1, Math.ceil(covered / 60_000))} m`;
 }
 
 /** AnalyticsPoint with every lens key nulled except the given patch — the
@@ -585,18 +597,21 @@ export function rangeWindowLabel(r: OverviewRange): string {
 /** IR-335: the hero chart's source line — source and window named per
  *  ADR-0029. The 30 m ring tier is fixed engine/2 s samples; bucket tiers
  *  name the probe bucket resolution; the captured aggregate names its
- *  window and source (its bucket size is the usage API's, not the probe's). */
+ *  window and source (its bucket size is the usage API's, not the probe's).
+ *  IR-341: the live tier names the ring's actual coverage when it is younger
+ *  than the window (`last 6 m`); full coverage keeps the tier label. */
 export function heroChartSourceLine(
   kind: "live" | "history",
   source: "engine" | "captured",
   range: OverviewRange,
   granularity: string,
+  windowLabel?: string,
 ): string {
-  if (kind === "live") return "tok/s · last 30 m · engine · 2 s samples";
-  const windowLabel = rangeWindowLabel(range);
-  if (source === "captured") return `tok/s · ${windowLabel} · captured`;
+  if (kind === "live") return `tok/s · ${windowLabel ?? "last 30 m"} · engine · 2 s samples`;
+  const rangeLabel = rangeWindowLabel(range);
+  if (source === "captured") return `tok/s · ${rangeLabel} · captured`;
   const samples = granularity === "minute" ? "1 m samples" : granularity === "day" ? "1 d samples" : "1 h samples";
-  return `tok/s · ${windowLabel} · engine · ${samples}`;
+  return `tok/s · ${rangeLabel} · engine · ${samples}`;
 }
 
 /** Bucket duration for an analytics granularity. */

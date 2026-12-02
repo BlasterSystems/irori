@@ -24,6 +24,7 @@ import {
   capturedSubLabel,
   capturedTtftSub,
   capturedUsageRange,
+  coverageLabel,
   computeNasData,
   HERO_CAPTURED_WINDOW_S,
   heroWithCaptured,
@@ -246,6 +247,9 @@ interface HeroChartEntry {
   chart: LensChart;
   peak: number | null;
   granularity: string;
+  /** IR-341: the live tier's actual covered window ("last 6 m"); unset for
+   *  the history/captured tiers, which follow the selected range. */
+  windowLabel?: string;
   /** IR-335: what built this chart — engine probe data or the captured aggregate. */
   source: "engine" | "captured";
 }
@@ -283,10 +287,18 @@ const liveCharts = computed<Map<string, HeroChartEntry>>(() => {
       });
     }
     if (points.length < 2) continue;
+    // IR-341: name the ring's actual coverage — a fresh hub holds less than
+    // 30 m, and the chart must not claim a window it does not show. The
+    // legend always speaks the coverage; the peak sub-label only overrides
+    // the granularity word when the ring is YOUNGER than the window (a
+    // fully covered ring keeps "peak 30 m N" byte-identical).
+    const coverage = coverageLabel(points, 1_800_000);
+    const windowLabel = coverage === "last 30 m" ? undefined : coverage;
     out.set(p.key, {
-      chart: heroSpark(points, "last 30 m"),
+      chart: heroSpark(points, coverage),
       peak: peakDecode(points),
       granularity: "30m",
+      windowLabel,
       source: "engine",
     });
   }
@@ -310,7 +322,13 @@ function chartLineFor(p: HeroProcess): string {
   const kind = chartSource(p);
   const entry = chartFor(p);
   if (kind === null || entry === undefined) return "";
-  return heroChartSourceLine(kind, entry.source, range.value, entry.granularity);
+  return heroChartSourceLine(kind, entry.source, range.value, entry.granularity, entry.windowLabel);
+}
+
+/** IR-341: the chart's aria label names the actual window (live) or the
+ *  selected range (bucket/captured tiers). */
+function chartWindowLabel(p: HeroProcess): string {
+  return chartFor(p)?.windowLabel ?? rangeWindowLabel(range.value);
 }
 
 /** IR-331/IR-335: seed the 30 m ring from the hub's in-memory ring on load
@@ -829,7 +847,7 @@ const heroTilesMap = computed(() => {
         engineMetrics: p.engineMetrics,
         live: p.live,
         captured: capturedHeroes.value.get(p.key) ?? null,
-        peak: chart?.peak != null ? { granularity: chart.granularity, peak: chart.peak } : null,
+        peak: chart?.peak != null ? { granularity: chart.granularity, peak: chart.peak, windowLabel: chart.windowLabel } : null,
         nowMs: now,
       }),
     );
@@ -992,7 +1010,7 @@ function heroNote(p: HeroProcess): string | null {
                 :format="fmtTps"
                 labeled
                 :time-format="fmtChartTime"
-                :aria-label="`decode and prefill, ${rangeWindowLabel(range)}`"
+                :aria-label="`decode and prefill, ${chartWindowLabel(p)}`"
               />
               <p class="stat__sub" style="margin-top: 4px;">
                 {{ chartLineFor(p) }}

@@ -6,6 +6,19 @@ All notable changes to Irori are recorded here. Format follows
 
 ## [Unreleased]
 
+## [0.14.1] — 2026-12-02
+
+### Fixed
+
+- **The Overview hero's 30 m chart names the ring's actual coverage**
+  (IR-341). A hub that just started holds less than 30 m of 2 s probe ring,
+  but the legend, source line, aria-label and decode peak sub-label still
+  claimed `last 30 m` — the x labels showed `15:49:48 → 15:55:20` under a
+  `tok/s · last 30 m` footer. The labels now read `last N m` (e.g.
+  `last 6 m`) whenever the ring is younger than the window; a fully covered
+  ring keeps the `last 30 m` labels. Chart geometry, data source and x
+  labels are unchanged.
+
 ## [0.14.0] — 2026-12-02
 
 ### Changed
