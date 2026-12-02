@@ -12,6 +12,7 @@ import { otelRequestMiddleware } from "./otel.js";
 import { broadcastForLanIp, normalizeMac, resolveWakeMac, sendWol } from "./wol.js";
 import type { JsonSetting, ReportedWolService } from "./power-settings.js";
 import { dispatchPower, POWER_GRACE_S, type PowerAction } from "./power.js";
+import type { PowerRestoreService } from "./power-restore.js";
 import { dispatchFleet, fleetTargets, type FleetExcluded, type FleetTarget } from "./fleet-power.js";
 import { benchTypeSchema, bundleState, cadencePutSchema, nodeCreateSchema, nodeInfoSchema, nodePatchSchema, setupCreateSchema, setupPatchSchema, compareVersions, AGENT_UPDATE_MIN_VERSION, hfTokenPutSchema, auditQuerySchema, logQuerySchema, type HardwareSnapshot, type NodeInfo, type SetupInfo, type SseEvent } from "@irori/core";
 import type { NodeRecord, NodeStore } from "@irori/db";
@@ -298,6 +299,8 @@ export interface AppDeps {
   getHubTimezone?: () => JsonSetting<HubTimezone> | null;
   /** IR-360: daily power schedule and its persisted run state. */
   getPowerSchedule?: () => { schedule: JsonSetting<PowerSchedule>; state: JsonSetting<PowerScheduleState> } | null;
+  /** IR-361: records serving setups before a fleet restart. */
+  getPowerRestore?: () => Pick<PowerRestoreService, "record"> | null;
   version: string;
   /** Git tag the image was built from (IRORI_GIT_TAG); null for local builds. */
   tag: string | null;
@@ -1733,6 +1736,10 @@ export function createApp(deps: AppDeps): Express {
       const hub = deps.getHub();
       if (hub === null) return res.status(503).json({ error: "agent hub unavailable" });
       const origin = typeof body.origin === "string" && body.origin.length > 0 ? body.origin.slice(0, 200) : "web (fleet)";
+      // IR-361: a fleet restart brings serving back; a manual shutdown does not.
+      if (action === "reboot") {
+        await deps.getPowerRestore?.()?.record(armed.targets.map((t) => t.id)).catch(() => {});
+      }
       const results = await dispatchFleet(hub, action, armed.targets, origin);
       // One audit row per node, besides the route's own fleet row.
       const auditService = getAudit();

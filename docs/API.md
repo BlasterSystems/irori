@@ -518,6 +518,11 @@ guarantees callers rely on, kept current when behavior changes. Last updated
   The power-on arms the node's ACPI wake timer before the shutdown
   (`node-shutdown.wakeInS`, agents reporting `timedWake` only); the agent
   stays up if the timer does not arm. Decisions emit `power` SSE events.
+  Serving restore (IR-361): before a scheduled shutdown or a fleet
+  **restart**, the hub records the Irori setups starting or running on the
+  affected nodes (`power.restore`) and starts them again once every node
+  they span has said hello since and the row no longer claims to be
+  running. Records expire after 24 h; a manual shutdown records nothing.
 - `POST /api/v1/fleet/power/:action` (IR-356; `shutdown` | `reboot`) — the
   same two-step armed confirm, for the fleet. Step 1 (`{nodeIds?}`) returns
   `{armed, confirmToken, expiresAt, nodes: [{id, name, online, canReboot}],

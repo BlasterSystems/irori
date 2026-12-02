@@ -8,10 +8,12 @@ import {
   hubTimezoneSchema,
   powerScheduleSchema,
   powerScheduleStateSchema,
+  powerRestoreSchema,
   reportedWolSchema,
   type HubTimezone,
   type PowerSchedule,
   type PowerScheduleState,
+  type PowerRestore,
   type ReportedWol,
 } from "@irori/core";
 
@@ -25,6 +27,7 @@ export const REPORTED_WOL_KEY = "power.reported_wol";
 export const HUB_TIMEZONE_KEY = "hub.timezone";
 export const POWER_SCHEDULE_KEY = "power.schedule";
 export const POWER_SCHEDULE_STATE_KEY = "power.schedule_state";
+export const POWER_RESTORE_KEY = "power.restore";
 
 export { reportedWolSchema };
 
@@ -99,4 +102,9 @@ export function createReportedWolService(store: JsonSetting<ReportedWol>): Repor
       cache = next;
     },
   };
+}
+
+/** IR-361: setups to restart after a power cycle. */
+export function powerRestoreSetting(db: Db): JsonSetting<PowerRestore> {
+  return jsonSetting(db, POWER_RESTORE_KEY, powerRestoreSchema, () => ({}));
 }

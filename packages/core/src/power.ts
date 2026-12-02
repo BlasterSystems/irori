@@ -113,3 +113,17 @@ export function nextOccurrenceMs(hhmm: string, nowMs: number, tz: string): numbe
   }
   return nowMs + 86_400_000; // unreachable for valid zones
 }
+
+/* ── IR-361: serving restore after a power cycle ──────────────────────────── */
+
+/** Setups to start again once their nodes are back (settings `power.restore`). */
+export const powerRestoreSchema = z.record(
+  z.string().uuid(),
+  z.object({
+    name: z.string(),
+    /** Head first, then workers: every node must have said hello since `recordedAtMs`. */
+    nodeIds: z.array(z.string().uuid()).min(1).max(16),
+    recordedAtMs: z.number(),
+  }),
+);
+export type PowerRestore = z.infer<typeof powerRestoreSchema>;

@@ -50,6 +50,12 @@ All notable changes to Irori are recorded here. Format follows
   wake a DGX Spark from poweroff (IR-352). The agent powers off only once
   the timer is armed. Each decision appears in the event feed; the panel
   shows the next run and the last run's result per node.
+- **Models come back after a power cycle** (IR-361). The setups that were
+  serving before a scheduled shutdown or a **Restart all** are started again
+  once every node they span is back online (cluster setups wait for their
+  workers). A manual **Shut down all** restores nothing, and a record older
+  than 24 h is dropped so a node switched on days later does not start
+  serving by itself. Each restart, or its failure, appears in the event feed.
 
 ## [0.14.1] — 2026-12-02
 
