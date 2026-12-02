@@ -1,6 +1,6 @@
 <!--
 Task: IR-xxx (the Jira key) — a `tasks/IR-NNN-short-title.md` file (template:
-`tasks/task-template.md`)
+`docs/task-template.md`)
 -->
 
 ## What

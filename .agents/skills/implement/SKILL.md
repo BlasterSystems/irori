@@ -14,7 +14,7 @@ Resolve the ticket key and tracker the same way as the `research` skill: explici
 ## Workflow
 
 1. **Fetch the ticket**: description and acceptance criteria. Follow the ticket lifecycle in `docs/DEVELOPMENT_PROCESS.md` (assign, move to in progress) when one is configured.
-2. **Plan before coding.** Create `tasks/<KEY>.md` from `tasks/task-template.md`: requirements, files to change, key changes, test approach. If the ticket came from a research epic, read its `tasks/research-*.md` first; it carries the validated design. Resolve ambiguity with the user in one clarifying pass.
+2. **Plan before coding.** Create `tasks/<KEY>.md` from `docs/task-template.md`: requirements, files to change, key changes, test approach. If the ticket came from a research epic, read its `tasks/research-*.md` first; it carries the validated design. Resolve ambiguity with the user in one clarifying pass.
 3. **Readiness gate.** Apply the `confidence-check` skill. Stop and ask when it reports a red flag.
 4. **Refuse to start** while the task file's summary or acceptance criteria are still placeholders.
 5. **Load context**: `AGENTS.md`, architecture documents, matching ADRs, and project skills for the touched domains.

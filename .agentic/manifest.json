@@ -154,8 +154,8 @@
       "executable": false,
       "mutable": false
     },
-    "tasks/task-template.md": {
-      "sha256": "21354702cba1d186de1ebaf5304af7955ec027cc83dbc84de6e7a76b34678430",
+    "docs/task-template.md": {
+      "sha256": "f0b5c2061c673ee2fbe7eadf3195e78272fed2f68eea1319af6d37072c7d7b27",
       "executable": false,
       "mutable": true
     }

@@ -32,7 +32,7 @@ Deploy skills act only on explicit request and only after the readiness check in
 
 ## 2. Plan
 
-- Create or update a task file from `tasks/task-template.md`.
+- Create or update a task file from `docs/task-template.md`.
 - Break work into independently verifiable steps.
 - For multi-step or ambiguous work, use the planning-and-task-breakdown skill if it is installed; the task list target and tracker mapping are defined in `docs/TASK_BREAKDOWN.md`. If it is not installed, break the work down in the task file. Don't stop to install it without asking.
 - Record expected tests and documentation changes.
@@ -107,7 +107,7 @@ Work is tracked in the project's issue tracker: task identifiers use the `IR-<nu
 
 1. **Fetch** the ticket (description + acceptance criteria) before implementing anything.
 2. **Before coding**: transition the ticket to "In Progress" and assign yourself; record the assignment in the ticket.
-3. **Plan** in `tasks/<TICKET>.md` from `tasks/task-template.md`; keep it updated with decisions, evidence, and residual risks as the work progresses.
+3. **Plan** in `tasks/<TICKET>.md` from `docs/task-template.md`; keep it updated with decisions, evidence, and residual risks as the work progresses.
 4. **Deliver — always via pull request**: push a branch and open a PR whose title references the ticket and whose body links the ticket and the task file. Direct pushes to the default branch are a process violation — including fixes, hotfixes, docs, and process changes themselves.
 5. **On merge — mandatory status update**: transition the ticket to "Done" and post an evidence comment (commands run + observed results). This step is blocking: merging without the status update is a process violation, not optional cleanup.
 6. **Multi-ticket changes**: a PR that covers several tickets (e.g. an epic landing its child stories) reconciles every covered ticket's status in the same pass — including epics and parents whose state the change completes. A ticket whose feature is only partially delivered stays "In Progress" with a comment naming the remainder.

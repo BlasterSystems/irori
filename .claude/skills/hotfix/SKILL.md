@@ -9,7 +9,7 @@ disable-model-invocation: true
 Run only when the user explicitly asks for a hotfix. A hotfix shortens waiting, never checks.
 
 1. **Start from the default branch**: check it out, `git pull --ff-only`, and create `hotfix/<ticket-or-date>-<short-description>`, using the ticket key when one exists or the UTC date otherwise.
-2. **Record the incident** in `tasks/INCIDENT-<ticket-or-date>.md` from `tasks/task-template.md`: symptom, impact, start time, suspected cause.
+2. **Record the incident** in `tasks/INCIDENT-<ticket-or-date>.md` from `docs/task-template.md`: symptom, impact, start time, suspected cause.
 3. **Implement the smallest fix** that resolves the defect. No refactoring, no adjacent changes, no features.
 4. **Add a regression test** that fails without the fix.
 5. **Run the checks**: the `process-check` skill, the configured test and build commands, the `docs-check` skill, and the `security-check` skill. Then get an independent adversarial review of the diff with the `quality-review` skill, run in a fresh read-only context. Keep it short for a small diff, but never skip it, and resolve every `BLOCK` finding.
