@@ -18,6 +18,7 @@ import {
   fmtEnergy,
   heroDataForPort,
   heroSpark,
+  heroTiles,
   OVERVIEW_RANGES,
   peakDecode,
   peakSubLabel,
@@ -97,6 +98,18 @@ describe("hero spark + peak", () => {
 
   it("IR-341: the live tier names the ring's actual coverage", () => {
     expect(peakSubLabel("30m", 38, "last 6 m")).toBe("peak last 6 m 38");
+  });
+
+  it("IR-341: a fully covered ring keeps the granularity peak label", () => {
+    const tiles = heroTiles({
+      hero: heroDataForPort(port({ decodeTps: 34, prefillTps: 124303 })),
+      engineMetrics: true,
+      live: null,
+      captured: null,
+      peak: { granularity: "30m", peak: 38, windowLabel: undefined },
+      nowMs: 0,
+    });
+    expect(tiles.decodeSub).toBe("peak 30 m 38");
   });
 
   it("charts decode and prefill as two series with independent zero-floored scales", () => {
@@ -391,7 +404,8 @@ describe("OverviewView source pins", () => {
 
   it("IR-341: the live tier names the ring's actual coverage, not the tier", () => {
     expect(OVERVIEW_SRC).toContain("coverageLabel(points, 1_800_000)");
-    expect(OVERVIEW_SRC).toContain("heroSpark(points, windowLabel)");
+    expect(OVERVIEW_SRC).toContain("heroSpark(points, coverage)");
+    expect(OVERVIEW_SRC).toContain('coverage === "last 30 m" ? undefined : coverage');
     expect(OVERVIEW_SRC).not.toContain('heroSpark(points, "last 30 m")');
   });
 

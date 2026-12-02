@@ -288,10 +288,14 @@ const liveCharts = computed<Map<string, HeroChartEntry>>(() => {
     }
     if (points.length < 2) continue;
     // IR-341: name the ring's actual coverage — a fresh hub holds less than
-    // 30 m, and the chart must not claim a window it does not show.
-    const windowLabel = coverageLabel(points, 1_800_000);
+    // 30 m, and the chart must not claim a window it does not show. The
+    // legend always speaks the coverage; the peak sub-label only overrides
+    // the granularity word when the ring is YOUNGER than the window (a
+    // fully covered ring keeps "peak 30 m N" byte-identical).
+    const coverage = coverageLabel(points, 1_800_000);
+    const windowLabel = coverage === "last 30 m" ? undefined : coverage;
     out.set(p.key, {
-      chart: heroSpark(points, windowLabel),
+      chart: heroSpark(points, coverage),
       peak: peakDecode(points),
       granularity: "30m",
       windowLabel,
