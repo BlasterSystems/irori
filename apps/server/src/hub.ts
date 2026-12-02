@@ -126,6 +126,8 @@ export interface AgentHubDeps {
   getNetConfig?: (nodeId: string) => Promise<{ netProbeIntervalS: number; netPeers: Array<{ iface: string; ip: string }> }>;
   /** IRI-164 (ADR-0021): a live fabric-rate frame; the lease manager decides whether it is forwarded. */
   onNetRates?: (nodeId: string, msg: NetRatesMsg) => void;
+  /** IR-353: the snapshot carried the node's RJ45 Wake-on-LAN reading. */
+  onWolReport?: (nodeId: string, iface: string, mac: string) => void;
   /**
    * IR-189: fired once per authenticated hello, after the socket is registered
    * and the config-update is sent. The clock-cap service re-applies any stored
@@ -410,6 +412,7 @@ export function createAgentHub(deps: AgentHubDeps): AgentHub {
         const prev = deps.rings.latest(currentId);
         deps.rings.push(currentId, snapshot);
         deps.sse.send({ type: "snapshot", serverTimeMs: Date.now(), nodeId: currentId, snapshot });
+        if (snapshot.wol !== null && snapshot.wol !== undefined) deps.onWolReport?.(currentId, snapshot.wol.iface, snapshot.wol.mac);
         // IRI-013: GPU throttle-reason set changes become feed events
         // (e.g. "HW Slowdown" appearing, then clearing) without any new
         // agent surface — computed from consecutive snapshots.

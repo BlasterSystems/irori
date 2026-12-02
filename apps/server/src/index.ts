@@ -20,6 +20,7 @@ import { createHfTokenService, type HfTokenService } from "./hf-token.js";
 import { createCadenceService, type CadenceService } from "./cadence.js";
 import { createCostService, type CostService } from "./cost.js";
 import { createModelctlPinService, type ModelctlPinService } from "./modelctl-pin.js";
+import { createReportedWolService, jsonSetting, REPORTED_WOL_KEY, reportedWolSchema, type ReportedWolService } from "./power-settings.js";
 import { createHealthService, HEALTH_SWEEP_MS, type HealthService } from "./health.js";
 import { createClockCapService, type ClockCapService } from "./clock-caps.js";
 import { getUpdateBaseline, BASELINE_TTL_MS, type UpdateBaseline } from "./updates-baseline.js";
@@ -122,6 +123,8 @@ const state: {
   history: HistoryBuilder | null;
   llmHistory: LlmHistoryBuilder | null;
   modelctlPin: ModelctlPinService | null;
+  /** IR-353: reported RJ45 MACs (settings row). */
+  reportedWol: ReportedWolService | null;
   health: HealthService | null;
   baseline: (() => Promise<UpdateBaseline | null>) | null;
   recipes: RecipeService | null;
@@ -151,6 +154,7 @@ const state: {
   cadence: null,
   cost: null,
   modelctlPin: null,
+  reportedWol: null,
   health: null,
   baseline: null,
   recipes: null,
@@ -222,6 +226,7 @@ const app = createApp({
   getBaseline: async () => (state.baseline === null ? null : state.baseline().catch(() => null)),
   getRecipes: () => state.recipes,
   getCommunity: () => state.community,
+  getReportedWol: () => state.reportedWol,
   getNodesSnapshot: async () => {
     const rows = await state.store?.list() ?? [];
     const online = state.hub?.online() ?? new Set<string>();
@@ -334,6 +339,7 @@ async function boot(): Promise<void> {
 
   // IR-105: hub-pinned modelctl version (config-update + auto-provisioning).
   state.modelctlPin = createModelctlPinService(dbHandle.db);
+  state.reportedWol = createReportedWolService(jsonSetting(dbHandle.db, REPORTED_WOL_KEY, reportedWolSchema, () => ({})));
 
   // IR-189: SPEC §10 — re-apply stored clock caps on node online and report
   // sustained drift. The hub is created further down, so it is read lazily.
@@ -572,7 +578,7 @@ async function boot(): Promise<void> {
   // every snapshot-driven rule (disk_pct, gpu_temp_c, kernel_xid, …) was dead
   // while sweep-driven rules worked. The wrap passes get/markSeen/verifyToken
   // through and only overrides insertSnapshot.
-  const hub = createAgentHub({ store: wrappedStore, llmStore, rings, sse, getCadenceMs: () => activeCadenceMs, serverVersion: version, getEngineApiKeys: (nodeId) => setupsService.engineApiKeys(nodeId), getHfToken: () => (state.hfToken === null ? Promise.resolve(undefined) : state.hfToken.get()), getModelctlPin: () => (state.modelctlPin === null ? Promise.resolve(null) : state.modelctlPin.get()), getNetConfig: (nodeId) => (state.netPeers === null ? Promise.reject(new Error("network not ready")) : state.netPeers.configFor(nodeId)), onNetRates: (nodeId, msg) => state.netLive?.onRates(nodeId, msg), jobEvents, onNodeOnline: (nodeId) => { state.netLive?.onNodeOnline(nodeId); void clockCaps.reassert(nodeId); void state.provisioner?.onAgentOnline(nodeId).catch(() => {}); }, setupEvents: {
+  const hub = createAgentHub({ store: wrappedStore, llmStore, rings, sse, getCadenceMs: () => activeCadenceMs, serverVersion: version, getEngineApiKeys: (nodeId) => setupsService.engineApiKeys(nodeId), getHfToken: () => (state.hfToken === null ? Promise.resolve(undefined) : state.hfToken.get()), getModelctlPin: () => (state.modelctlPin === null ? Promise.resolve(null) : state.modelctlPin.get()), getNetConfig: (nodeId) => (state.netPeers === null ? Promise.reject(new Error("network not ready")) : state.netPeers.configFor(nodeId)), onNetRates: (nodeId, msg) => state.netLive?.onRates(nodeId, msg), onWolReport: (nodeId, iface, mac) => void state.reportedWol?.note(nodeId, iface, mac).catch(() => {}), jobEvents, onNodeOnline: (nodeId) => { state.netLive?.onNodeOnline(nodeId); void clockCaps.reassert(nodeId); void state.provisioner?.onAgentOnline(nodeId).catch(() => {}); }, setupEvents: {
     onAck: (msg, senderNodeId) => setupsService.onDriverAck(msg, senderNodeId),
     onEvent: (msg, senderNodeId) => setupsService.onDriverEvent(msg, senderNodeId).catch(() => {}),
     onLog: (msg, senderNodeId) => setupsService.onDriverLog(msg, senderNodeId).catch(() => {}),

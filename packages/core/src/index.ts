@@ -1,6 +1,7 @@
 export * from "./version.js";
 export * from "./node.js";
 export * from "./snapshot.js";
+export * from "./power.js";
 export * from "./network-topology.js";
 export * from "./network.js";
 export * from "./agent-messages.js";

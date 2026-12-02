@@ -9,7 +9,8 @@ import { basename, dirname } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import express, { type Express, type NextFunction, type Request, type Response } from "express";
 import { otelRequestMiddleware } from "./otel.js";
-import { broadcastForLanIp, normalizeMac, sendWol } from "./wol.js";
+import { broadcastForLanIp, normalizeMac, resolveWakeMac, sendWol } from "./wol.js";
+import type { ReportedWolService } from "./power-settings.js";
 import { benchTypeSchema, bundleState, cadencePutSchema, nodeCreateSchema, nodeInfoSchema, nodePatchSchema, setupCreateSchema, setupPatchSchema, compareVersions, AGENT_UPDATE_MIN_VERSION, hfTokenPutSchema, auditQuerySchema, logQuerySchema, type HardwareSnapshot, type NodeInfo, type SetupInfo, type SseEvent } from "@irori/core";
 import type { NodeRecord, NodeStore } from "@irori/db";
 import type { CadenceService } from "./cadence.js";
@@ -289,6 +290,8 @@ export interface AppDeps {
   getRecipes?: () => RecipeService | null;
   /** IRI-083: community intelligence service. */
   getCommunity?: () => CommunityService | null;
+  /** IR-353: RJ45 MACs the agents reported, kept across hub restarts. */
+  getReportedWol?: () => ReportedWolService | null;
   version: string;
   /** Git tag the image was built from (IRORI_GIT_TAG); null for local builds. */
   tag: string | null;
@@ -1566,8 +1569,10 @@ export function createApp(deps: AppDeps): Express {
       const node = await store.get(id);
       if (node === null) return res.status(404).json({ error: "node not found" });
       const body = (req.body ?? {}) as { mac?: unknown };
-      const mac = normalizeMac(body.mac) ?? normalizeMac(node.wolMac);
-      if (mac === null) return res.status(400).json({ error: "no wolMac on node and no mac in body" });
+      // IR-353: a typed wolMac overrides the RJ45 MAC the agent reported.
+      const reported = deps.rings.latest(id)?.wol?.mac ?? (await deps.getReportedWol?.()?.macFor(id).catch(() => null));
+      const mac = resolveWakeMac(body.mac, node.wolMac, reported);
+      if (mac === null) return res.status(400).json({ error: "no wolMac on node, none reported by its agent, and no mac in body" });
       const broadcast = broadcastForLanIp(node.host);
       try {
         // Directed /24 first (survives some switched fabrics), then global.

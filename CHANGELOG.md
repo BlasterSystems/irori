@@ -6,6 +6,17 @@ All notable changes to Irori are recorded here. Format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Nodes report their RJ45 port's Wake-on-LAN state** (IR-353). The agent
+  reads the wired port with ethtool every five minutes and sends the port,
+  MAC, supported and current modes, and whether the setting survives a
+  reboot (NetworkManager `wake-on-lan` includes `magic`, or Irori's udev
+  rule is installed). A node without ethtool or a wired port reports
+  unknown, never disabled. The hub keeps the reported MAC across restarts,
+  and **Wake** uses it when the node has no typed MAC, which now acts only
+  as an override.
+
 ## [0.14.1] — 2026-12-02
 
 ### Fixed

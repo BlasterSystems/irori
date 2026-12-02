@@ -189,7 +189,7 @@ async function copyToken(): Promise<void> {
             <div class="bs-field bs-field--mono">
               <label class="bs-field__label">Wake-on-LAN MAC (optional)</label>
               <div class="bs-field__box"><input v-model="form.wolMac" class="bs-field__input" placeholder="aa:bb:cc:dd:ee:ff" /></div>
-              <p class="stat__sub">Enables the Wake action (magic packet to the node's /24 broadcast). Empty = cannot wake.</p>
+              <p class="stat__sub">Overrides the RJ45 MAC the node's agent reports for the Wake action. Empty = use the reported MAC.</p>
             </div>
           </div>
         </template>

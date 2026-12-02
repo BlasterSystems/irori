@@ -28,6 +28,7 @@ import { adoptTarget, ListenerResolver, processStartTime, realProcFs, withProven
 import { AgentTransport, type LlmRuntimeConfig } from "./transport.js";
 import { selfBundleSha256Sync } from "./bundle.js";
 import { AGENT_VERSION } from "./version.js";
+import { createWolReader } from "./wol.js";
 import { log, logger } from "./logger.js";
 
 function fail(message: string): never {
@@ -381,6 +382,9 @@ async function run(): Promise<void> {
     log,
   });
 
+  // IR-353: RJ45 Wake-on-LAN state, refreshed every five minutes.
+  const wolReader = createWolReader();
+
   const transport = new AgentTransport({
     token: config.token,
     hostname: os.hostname(),
@@ -393,7 +397,8 @@ async function run(): Promise<void> {
       const snapshot = await collect();
       noteStoreFree(snapshot, transport?.getNasRoot() ?? null);
       const probes = prober.results();
-      return probes.length > 0 ? { ...snapshot, linkProbes: probes } : snapshot;
+      const withWol = { ...snapshot, wol: wolReader.reading(snapshot.network) };
+      return probes.length > 0 ? { ...withWol, linkProbes: probes } : withWol;
     },
     onNetConfig: (intervalS, peers) => prober.configure(intervalS, peers),
     // IRI-164: leased live rates — stop with the socket, never buffered.
