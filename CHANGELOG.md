@@ -6,6 +6,20 @@ All notable changes to Irori are recorded here. Format follows
 
 ## [Unreleased]
 
+## [0.14.0] — 2026-12-02
+
+### Changed
+
+- **The Overview hero chart scales decode and prefill independently on every
+  tier** (IR-340; reverses IR-331's shared ring-tier scale). With
+  fast-prefill models the 30 m chart's decode line was invisible — a 40
+  tok/s peak against 65.6k prefill spikes fills ~0.06 % of the plot height.
+  Each series now fills its own 0-floored domain (the IR-110 policy the
+  bucket tiers already used), so both stay legible whatever their relative
+  rates. The 30 m tier no longer renders a y tick column (per-series charts
+  have no chart-level axis); exact values remain on the tiles, the peak
+  sub-label and the hover tooltip.
+
 ## [0.13.1] — 2026-12-02
 
 ### Fixed

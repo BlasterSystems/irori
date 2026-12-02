@@ -180,7 +180,7 @@ function shortTime(t: number): string {
       </svg>
     </div>
   </div>
-  <div v-if="labeled === true && xTicks.length > 0" class="lens-chart__xrow" aria-hidden="true">
+  <div v-if="labeled === true && xTicks.length > 0" class="lens-chart__xrow" :class="{ 'lens-chart__xrow--offset': yTicks.length > 0 }" aria-hidden="true">
     <span v-for="(x, i) in xTicks" :key="i" :class="{ 'lens-chart__xmid': x.mid }">{{ x.label }}</span>
   </div>
   <div v-if="labeled === true && chart.series.length > 0" class="bs-legend" aria-hidden="true">
@@ -211,7 +211,9 @@ function shortTime(t: number): string {
   font-family: var(--font-mono); font-size: 11px; line-height: 1; color: var(--ink-3); }
 .lens-chart__xrow { position: relative; height: 14px; margin-top: 4px;
   font-family: var(--font-mono); font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: var(--ink-3); }
-.lens-chart--labeled + .lens-chart__xrow { margin-left: 44px; }
+/* IR-340: offset the x row only when the y column actually rendered —
+   per-series charts have no y column, so the plot starts at x=0. */
+.lens-chart__xrow--offset { margin-left: 44px; }
 .lens-chart__xrow > span { position: absolute; top: 0; }
 .lens-chart__xrow > span:first-child { left: 0; }
 .lens-chart__xrow > span:last-child { right: 0; }

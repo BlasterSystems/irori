@@ -39,7 +39,6 @@ import {
   heroBackendLabel,
   heroChartSourceLine,
   heroDataForPort,
-  heroLiveSpark,
   heroMetricsNote,
   heroSpark,
   heroStateView,
@@ -285,7 +284,7 @@ const liveCharts = computed<Map<string, HeroChartEntry>>(() => {
     }
     if (points.length < 2) continue;
     out.set(p.key, {
-      chart: heroLiveSpark(points, "last 30 m"),
+      chart: heroSpark(points, "last 30 m"),
       peak: peakDecode(points),
       granularity: "30m",
       source: "engine",
