@@ -282,7 +282,7 @@ export interface AppDeps {
   rings: Rings;
   /** SSE hub; when wrapped in the IRI-013 recording feed it also serves /events/recent history. */
   sse: SseHub & { recent?(limit?: number): SseEvent[] };
-  getHub: () => Pick<AgentHub, "online" | "sendToNode" | "refreshConfig" | "clocks" | "setClocks" | "shutdownNode" | "rebootNode" | "supportsReboot" | "isScopeCapable"> | null;
+  getHub: () => Pick<AgentHub, "online" | "sendToNode" | "refreshConfig" | "clocks" | "setClocks" | "shutdownNode" | "rebootNode" | "supportsReboot" | "setWol" | "supportsWolSet" | "isScopeCapable"> | null;
   getHealth?: () => HealthService | null;
   getNodesSnapshot?: () => Promise<Array<{ id: string; name: string; online: boolean; snapshot: HardwareSnapshot | null }>>;
   /** IRI-081: cached/release-notes baseline (created in index.ts with the db). */
@@ -1598,6 +1598,29 @@ export function createApp(deps: AppDeps): Express {
       } catch (err: unknown) {
         res.status(502).json({ error: err instanceof Error ? err.message : String(err) });
       }
+    },
+  );
+
+  app.post(
+    "/api/v1/nodes/:id/wol",
+    audit({ action: "node.wol.post", targetType: "node", summary: (req) => `wake-on-lan enable requested for node ${req.params.id ?? "?"}` }, getAudit),
+    async (req, res) => {
+      // IR-354: turn magic-packet wake on for the node's RJ45 port, persistently.
+      const id = parseUuidParam(req);
+      if (id === null) return res.status(400).json({ error: "invalid node id" });
+      const store = requireStore(res);
+      if (!store) return;
+      const node = await store.get(id);
+      if (node === null) return res.status(404).json({ error: "node not found" });
+      const hub = deps.getHub();
+      if (hub === null) return res.status(503).json({ error: "agent hub unavailable" });
+      if (!hub.online().has(id)) return res.status(504).json({ error: "node agent offline", code: "offline" });
+      if (!hub.supportsWolSet(id)) return res.status(409).json({ error: "the node's agent is too old to enable Wake-on-LAN — update the agent", code: "too-old" });
+      const result = await hub.setWol(id);
+      if (result === null) return res.status(504).json({ error: "node agent did not reply", code: "offline" });
+      if (result.wol !== null) void deps.getReportedWol?.()?.note(id, result.wol.iface, result.wol.mac).catch(() => {});
+      if (!result.ok) return res.status(502).json({ error: result.error ?? "wake-on-lan enable failed", code: "failed", wol: result.wol });
+      res.json({ ok: true, wol: result.wol });
     },
   );
 

@@ -534,6 +534,15 @@ async function run(): Promise<void> {
       scheduleNodeShutdown(graceS, origin, (line) => log(line));
       transport.sendAgentServer({ type: "node-shutdown-ack", id, ok: true, error: null });
     },
+    onWolSet: (id) => {
+      void wolReader
+        .enable()
+        .then((r) => {
+          log(r.ok ? `wake-on-lan enabled on ${r.wol?.iface ?? "?"} (wake-on ${r.wol?.wakeOn ?? "?"}, persistent ${String(r.wol?.persistent)})` : `wake-on-lan enable failed: ${r.error ?? "unknown"}`);
+          transport.sendAgentServer({ type: "wol-set-result", id, ok: r.ok, error: r.error, wol: r.wol });
+        })
+        .catch((err: unknown) => transport.sendAgentServer({ type: "wol-set-result", id, ok: false, error: err instanceof Error ? err.message.slice(0, 500) : String(err), wol: null }));
+    },
     onNodeReboot: (id, graceS, origin) => {
       scheduleNodeReboot(graceS, origin, (line) => log(line));
       transport.sendAgentServer({ type: "node-reboot-ack", id, ok: true, error: null });

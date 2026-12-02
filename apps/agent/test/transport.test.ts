@@ -585,3 +585,17 @@ it("reports the reboot capability and routes node-reboot to its own handler, nev
   await vi.waitFor(() => expect(reboots).toEqual([[id, 10, "fleet"]]));
   expect(shutdowns).toEqual([]);
 });
+
+it("reports the wolSet capability and routes wol-set to its handler (IR-354)", async () => {
+  const server = await startFakeServer(30);
+  teardown.push(server.close);
+  const sets: string[] = [];
+  const transport = makeTransport({ onWolSet: (id) => sets.push(id) });
+  transport.connect(server.url);
+  teardown.push(() => transport.stop());
+  await vi.waitFor(() => expect(server.hellos).toHaveLength(1));
+  expect(server.hellos[0]!.wolSet).toBe(true);
+  const id = randomUUID();
+  server.broadcast({ type: "wol-set", id });
+  await vi.waitFor(() => expect(sets).toEqual([id]));
+});

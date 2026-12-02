@@ -4,6 +4,7 @@ import { benchProgressMsgSchema, benchDoneMsgSchema } from "./bench.js";
 import { usageBatchMsgSchema, bodyRetentionSchema } from "./usage.js";
 import { logBatchMsgSchema } from "./logs.js";
 import { scriptArgsSchema } from "./setups.js";
+import { wolStateSchema } from "./snapshot.js";
 
 /** Server → agent: run one job (one active per node enforced by the server). */
 export const jobRequestMsgSchema = z.object({
@@ -268,6 +269,22 @@ export const nodeRebootAckMsgSchema = z.object({
   error: z.string().nullable().default(null),
 });
 
+/** IR-354: server → agent: turn magic-packet Wake-on-LAN on for the RJ45
+ *  port now and across reboots (NetworkManager, else Irori's udev rule). */
+export const wolSetMsgSchema = z.object({
+  type: z.literal("wol-set"),
+  id: z.string().uuid(),
+});
+
+/** IR-354: agent → server: outcome plus the port's state read back after. */
+export const wolSetResultMsgSchema = z.object({
+  type: z.literal("wol-set-result"),
+  id: z.string().uuid(),
+  ok: z.boolean(),
+  error: z.string().max(500).nullable().default(null),
+  wol: wolStateSchema.nullable().default(null),
+});
+
 /** Agent → server: cap application outcome. */
 export const clocksSetResultMsgSchema = z.object({
   type: z.literal("clocks-set-result"),
@@ -293,6 +310,7 @@ export const agentServerMsgSchema = z.discriminatedUnion("type", [
   clocksSetResultMsgSchema,
   nodeShutdownAckMsgSchema,
   nodeRebootAckMsgSchema,
+  wolSetResultMsgSchema,
 ]);
 
 export type ClocksGetMsg = z.infer<typeof clocksGetMsgSchema>;
@@ -306,6 +324,8 @@ export type NodeShutdownMsg = z.infer<typeof nodeShutdownMsgSchema>;
 export type NodeShutdownAckMsg = z.infer<typeof nodeShutdownAckMsgSchema>;
 export type NodeRebootMsg = z.infer<typeof nodeRebootMsgSchema>;
 export type NodeRebootAckMsg = z.infer<typeof nodeRebootAckMsgSchema>;
+export type WolSetMsg = z.infer<typeof wolSetMsgSchema>;
+export type WolSetResultMsg = z.infer<typeof wolSetResultMsgSchema>;
 export type AgentServerMsg = z.infer<typeof agentServerMsgSchema>;
 export type JobRequestMsg = z.infer<typeof jobRequestMsgSchema>;
 export type JobCancelMsg = z.infer<typeof jobCancelMsgSchema>;

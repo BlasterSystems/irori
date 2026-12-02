@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
-import { access, readFile } from "node:fs/promises";
+import { access, mkdir, readFile, writeFile } from "node:fs/promises";
+import { dirname } from "node:path";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import type { NetworkEntry, WolState } from "@irori/core";
@@ -17,6 +18,8 @@ export const WOL_UDEV_RULE_PATH = "/etc/udev/rules.d/70-irori-wol.rules";
 
 const WOL_REFRESH_MS = 5 * 60_000;
 const MODE_RE = /^[pumbgsfd]*$/;
+const MAC_RE = /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/;
+const IFACE_RE = /^[A-Za-z0-9_.:-]{1,15}$/;
 
 export type Exec = (file: string, args: string[]) => Promise<string>;
 
@@ -120,9 +123,12 @@ export function createWolReader(deps: WolReaderDeps = {}) {
     cache = { iface: port.iface, mac: port.mac, ...parsed, persistent, sampledAtMs: now() };
   }
 
+  let lastEntries: NetworkEntry[] = [];
+
   return {
     /** Last reading; kicks a refresh when it is older than five minutes. */
     reading(entries: NetworkEntry[]): WolState | null {
+      lastEntries = entries;
       if (inFlight === null && now() - lastAttempt >= WOL_REFRESH_MS) {
         lastAttempt = now();
         inFlight = refresh(entries).finally(() => {
@@ -135,9 +141,62 @@ export function createWolReader(deps: WolReaderDeps = {}) {
     invalidate(): void {
       lastAttempt = Number.NEGATIVE_INFINITY;
     },
+    /**
+     * IR-354: turn magic-packet wake on for the RJ45 port now (ethtool) and
+     * across reboots (NetworkManager when it manages the port, else Irori's
+     * udev rule), then read the state back.
+     */
+    async enable(writeText: (path: string, text: string) => Promise<void> = defaultWriteText): Promise<{ ok: boolean; error: string | null; wol: WolState | null }> {
+      await inFlight;
+      if (cache === null) await refresh(lastEntries);
+      const port = cache;
+      if (port === null) return { ok: false, error: "no wired LAN port with a readable Wake-on-LAN state", wol: null };
+      if (!IFACE_RE.test(port.iface) || !MAC_RE.test(port.mac)) return { ok: false, error: "unexpected port name or MAC", wol: port };
+      if (!port.supports.includes("g")) return { ok: false, error: `${port.iface} does not support magic-packet wake (supports "${port.supports}")`, wol: port };
+      try {
+        await exec("ethtool", ["-s", port.iface, "wol", "g"]);
+        await persistMagic(port.iface, port.mac, exec, writeText);
+      } catch (err: unknown) {
+        await refresh(lastEntries);
+        return { ok: false, error: err instanceof Error ? err.message.slice(0, 500) : String(err).slice(0, 500), wol: cache };
+      }
+      lastAttempt = now();
+      await refresh(lastEntries);
+      return { ok: true, error: null, wol: cache };
+    },
     /** Test hook: wait for the current refresh. */
     async settle(): Promise<void> {
       await inFlight;
     },
   };
+}
+
+const defaultWriteText = async (path: string, text: string): Promise<void> => {
+  await mkdir(dirname(path), { recursive: true });
+  await writeFile(path, text, { mode: 0o644 });
+};
+
+/** The udev rule that re-arms magic-packet wake whenever the port appears. */
+export function udevRuleFor(mac: string): string {
+  return `# Irori (IR-354): re-arm magic-packet Wake-on-LAN on the RJ45 port at boot.\nACTION=="add", SUBSYSTEM=="net", ATTR{address}=="${mac}", RUN+="/usr/sbin/ethtool -s $name wol g"\n`;
+}
+
+/**
+ * Make magic-packet wake survive a reboot. NetworkManager re-applies its
+ * connection's wake-on-lan at activation, so when it manages the port that
+ * is the one place to set it (a udev rule would be overridden). Otherwise
+ * Irori's own udev rule re-runs ethtool when the port appears.
+ */
+export async function persistMagic(iface: string, mac: string, exec: Exec, writeText: (path: string, text: string) => Promise<void>): Promise<void> {
+  let connection: string | null = null;
+  try {
+    connection = (await exec("nmcli", ["-g", "GENERAL.CONNECTION", "device", "show", iface])).trim() || null;
+  } catch {
+    connection = null;
+  }
+  if (connection !== null) {
+    await exec("nmcli", ["connection", "modify", connection, "802-3-ethernet.wake-on-lan", "magic"]);
+    return;
+  }
+  await writeText(WOL_UDEV_RULE_PATH, udevRuleFor(mac));
 }

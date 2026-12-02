@@ -498,6 +498,13 @@ guarantees callers rely on, kept current when behavior changes. Last updated
   `409 too-old` when the node's agent does not report the `reboot`
   capability (it is never sent a shutdown instead), `504 offline`,
   `502 failed`.
+- `POST /api/v1/nodes/:id/wol` (IR-354) — turn magic-packet Wake-on-LAN on
+  for the node's RJ45 port: the agent runs `ethtool -s <port> wol g` and
+  persists it (NetworkManager `802-3-ethernet.wake-on-lan magic` when NM
+  manages the port, else `/etc/udev/rules.d/70-irori-wol.rules`), then reads
+  the state back. `200 {ok, wol}`; `409 too-old` (agent without the
+  `wolSet` capability), `504 offline`, `502 failed` with the read-back
+  `wol`. Audited.
 - `POST /api/v1/nodes/:id/wake` — Wake-on-LAN: magic packet to the node's
   `/24` directed broadcast (derived from `host`) plus the global broadcast.
   The target MAC is `{mac}` in the body, else the typed `wolMac` (an

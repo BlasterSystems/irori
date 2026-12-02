@@ -6,7 +6,7 @@ import { IPV4_RE, NET_IFACE_RE } from "./network-topology.js";
 import { netLiveMsgSchema, netRatesMsgSchema } from "./network.js";
 import { engineApiKeySchema, llmLiveMsgSchema, llmMsgSchema } from "./llm.js";
 import { benchRunRequestMsgSchema, benchCancelRequestMsgSchema } from "./bench.js";
-import { jobRequestMsgSchema, jobCancelMsgSchema, catalogRequestMsgSchema, setupAckMsgSchema, setupStartMsgSchema, setupAdoptMsgSchema, setupStopMsgSchema, setupStatusMsgSchema, setupLogAttachMsgSchema, setupValidateMsgSchema, clocksGetMsgSchema, clocksSetMsgSchema, nodeShutdownMsgSchema, nodeRebootMsgSchema } from "./job-messages.js";
+import { jobRequestMsgSchema, jobCancelMsgSchema, catalogRequestMsgSchema, setupAckMsgSchema, setupStartMsgSchema, setupAdoptMsgSchema, setupStopMsgSchema, setupStatusMsgSchema, setupLogAttachMsgSchema, setupValidateMsgSchema, clocksGetMsgSchema, clocksSetMsgSchema, nodeShutdownMsgSchema, nodeRebootMsgSchema, wolSetMsgSchema } from "./job-messages.js";
 import { usageBatchAckMsgSchema } from "./usage.js";
 import { logBatchAckMsgSchema } from "./logs.js";
 
@@ -41,6 +41,9 @@ export const helloMsgSchema = z.object({
   /** IR-355: the agent handles `node-reboot`. Absent = not capable: the hub
    *  refuses a restart there (never a shutdown in its place). */
   reboot: z.boolean().optional(),
+  /** IR-354: the agent handles `wol-set`. Absent = not capable (the UI
+   *  disables Enable with an "update agent" hint). */
+  wolSet: z.boolean().optional(),
   /** IR-260: sha256 hex of the agent's own bundle file (argv[1]). Absent on
    *  pre-IR-260 agents and when the bundle cannot be located — the hub then
    *  reports the node's bundle state as unknown. */
@@ -159,6 +162,8 @@ export const serverMsgSchema = z.discriminatedUnion("type", [
   nodeShutdownMsgSchema,
   // IR-355: reboot (new frame type; old agents drop it).
   nodeRebootMsgSchema,
+  // IR-354: enable Wake-on-LAN on the RJ45 port.
+  wolSetMsgSchema,
   // IRI-164 (ADR-0021): start/stop the leased live-rate stream.
   netLiveMsgSchema,
 ]);

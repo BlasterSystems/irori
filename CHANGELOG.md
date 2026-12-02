@@ -21,6 +21,11 @@ All notable changes to Irori are recorded here. Format follows
   `systemctl reboot` after a 10 s grace. It is a new `node-reboot` frame: an
   agent that does not report the `reboot` capability is refused with
   `409 too-old` and is never sent a shutdown in its place.
+- **Enable Wake-on-LAN from the hub** (IR-354): `POST /api/v1/nodes/:id/wol`
+  has the agent run `ethtool -s <port> wol g` and keep it across reboots,
+  through NetworkManager when it manages the port, otherwise with an Irori
+  udev rule. The response carries the port's state read back afterwards.
+  Agents without the `wolSet` capability get `409 too-old`.
 
 ## [0.14.1] — 2026-12-02
 
