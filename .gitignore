@@ -28,9 +28,7 @@ deploy/.env
 coverage/
 
 # Private planning and working notes: kept locally, never published.
-# The task template stays tracked because the research/implement skills read it.
-tasks/*
-!tasks/task-template.md
+tasks/
 docs/research/
 docs/branches/
 mockups/

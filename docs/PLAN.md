@@ -4,7 +4,7 @@ The epic is **IRI-EPIC-001: Irori v1 — DGX Spark inference fleet platform**,
 sliced into vertically deliverable milestones: each ships something usable.
 Effort is indicative (single developer with LLM assistance). Task files live in
 `tasks/IR-*.md` (convention: `IR-NNN-short-title.md`, named by the Jira key;
-older `tasks/IRI-*.md` files are history; template `tasks/task-template.md`);
+older `tasks/IRI-*.md` files are history; template `docs/task-template.md`);
 research briefs in `docs/research/`.
 
 | M | Task | Theme | Exit |
