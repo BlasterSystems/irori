@@ -11,7 +11,8 @@ import express, { type Express, type NextFunction, type Request, type Response }
 import { otelRequestMiddleware } from "./otel.js";
 import { broadcastForLanIp, normalizeMac, resolveWakeMac, sendWol } from "./wol.js";
 import type { ReportedWolService } from "./power-settings.js";
-import { dispatchPower, POWER_GRACE_S } from "./power.js";
+import { dispatchPower, POWER_GRACE_S, type PowerAction } from "./power.js";
+import { dispatchFleet, fleetTargets, type FleetExcluded, type FleetTarget } from "./fleet-power.js";
 import { benchTypeSchema, bundleState, cadencePutSchema, nodeCreateSchema, nodeInfoSchema, nodePatchSchema, setupCreateSchema, setupPatchSchema, compareVersions, AGENT_UPDATE_MIN_VERSION, hfTokenPutSchema, auditQuerySchema, logQuerySchema, type HardwareSnapshot, type NodeInfo, type SetupInfo, type SseEvent } from "@irori/core";
 import type { NodeRecord, NodeStore } from "@irori/db";
 import type { CadenceService } from "./cadence.js";
@@ -56,7 +57,7 @@ import { SetupBusyError, SetupInvalidError, SetupNotFoundError, SetupOfflineErro
 import type { AuditService } from "./audit.js";
 import type { EventJournalService } from "./event-journal.js";
 import type { LogStore } from "./logs-store.js";
-import { audit, auditReadOnly } from "./audit-routes.js";
+import { audit, auditActorOf, auditReadOnly } from "./audit-routes.js";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const NO_NODES_ONLINE: ReadonlySet<string> = new Set();
@@ -1520,7 +1521,6 @@ export function createApp(deps: AppDeps): Express {
   // IRI-068 / IR-355: armed two-step power actions. Step 1 (no token) arms
   // and returns a 60 s token; step 2 confirms with it. Each action keeps its
   // own armed map, so a shutdown token can never confirm a reboot.
-  type PowerAction = "shutdown" | "reboot";
   const armedByAction: Record<PowerAction, Map<string, { token: string; expiresAt: number }>> = {
     shutdown: new Map(),
     reboot: new Map(),
@@ -1598,6 +1598,66 @@ export function createApp(deps: AppDeps): Express {
       } catch (err: unknown) {
         res.status(502).json({ error: err instanceof Error ? err.message : String(err) });
       }
+    },
+  );
+
+  // IR-356: fleet-wide shutdown/reboot. The arm step returns the exact node
+  // list; the token is bound to that list, so a node added between arm and
+  // confirm is never powered off.
+  const fleetArmed = new Map<string, { action: PowerAction; targets: FleetTarget[]; expiresAt: number }>();
+
+  app.post(
+    "/api/v1/fleet/power/:action",
+    audit({ action: "fleet.power.post", targetType: "fleet", targetId: (req) => String(req.params.action ?? ""), summary: (req) => `fleet ${String(req.params.action ?? "?")} requested` }, getAudit),
+    async (req, res) => {
+      const action = req.params.action;
+      if (action !== "shutdown" && action !== "reboot") return res.status(404).json({ error: "unknown fleet power action" });
+      const store = requireStore(res);
+      if (!store) return;
+      const body = (req.body ?? {}) as { confirmToken?: unknown; origin?: unknown; nodeIds?: unknown };
+      const now = Date.now();
+      for (const [t, e] of fleetArmed) if (e.expiresAt < now) fleetArmed.delete(t);
+
+      if (typeof body.confirmToken !== "string" || body.confirmToken.length === 0) {
+        let only: string[] | undefined;
+        if (body.nodeIds !== undefined) {
+          if (!Array.isArray(body.nodeIds) || !body.nodeIds.every((x) => typeof x === "string")) return res.status(400).json({ error: "nodeIds must be an array of node ids" });
+          only = body.nodeIds as string[];
+        }
+        const { targets, excluded } = await fleetTargets(await store.list(), only === undefined ? {} : { only });
+        if (targets.length === 0) return res.status(409).json({ error: "no Sparks to act on", excluded });
+        const hub = deps.getHub();
+        const online = hub?.online() ?? new Set<string>();
+        const token = randomUUID();
+        const expiresAt = now + 60_000;
+        fleetArmed.set(token, { action, targets, expiresAt });
+        return res.json({
+          armed: true,
+          confirmToken: token,
+          expiresAt: new Date(expiresAt).toISOString(),
+          nodes: targets.map((t) => ({ ...t, online: online.has(t.id), canReboot: hub?.supportsReboot(t.id) ?? false })),
+          excluded: excluded satisfies FleetExcluded[],
+        });
+      }
+
+      const armed = fleetArmed.get(body.confirmToken);
+      if (armed === undefined || armed.action !== action) return res.status(409).json({ error: "stale confirm token — arm again" });
+      fleetArmed.delete(body.confirmToken);
+      const hub = deps.getHub();
+      if (hub === null) return res.status(503).json({ error: "agent hub unavailable" });
+      const origin = typeof body.origin === "string" && body.origin.length > 0 ? body.origin.slice(0, 200) : "web (fleet)";
+      const results = await dispatchFleet(hub, action, armed.targets, origin);
+      // One audit row per node, besides the route's own fleet row.
+      const auditService = getAudit();
+      const { actor, detail } = auditActorOf(req);
+      for (const r of results) {
+        auditService?.record(
+          { actor, actorDetail: detail, action: `node.${action}.fleet`, targetType: "node", targetId: r.id, summary: `fleet ${action} for ${r.name}: ${r.status}` },
+          r.status === "scheduled" ? { outcome: "ok" } : { outcome: "error", error: r.error },
+        );
+      }
+      res.locals.auditAfter = { results };
+      res.json({ graceS: POWER_GRACE_S, results });
     },
   );
 

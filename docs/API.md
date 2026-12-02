@@ -498,6 +498,18 @@ guarantees callers rely on, kept current when behavior changes. Last updated
   `409 too-old` when the node's agent does not report the `reboot`
   capability (it is never sent a shutdown instead), `504 offline`,
   `502 failed`.
+- `POST /api/v1/fleet/power/:action` (IR-356; `shutdown` | `reboot`) — the
+  same two-step armed confirm, for the fleet. Step 1 (`{nodeIds?}`) returns
+  `{armed, confirmToken, expiresAt, nodes: [{id, name, online, canReboot}],
+  excluded: [{id, name, reason: "hub-host"}]}`. Targets are enabled Sparks
+  only (narrowed by `nodeIds`), minus the node the hub itself runs on. The
+  token is bound to that exact list: a node added before the confirm is not
+  included. Step 2 (`{confirmToken, origin?}`) dispatches to every listed
+  node in parallel and returns `{graceS, results: [{id, name, status,
+  error}]}` with `status` one of `scheduled`, `offline`, `too-old`,
+  `failed`. `409` for a stale, reused or other-action token, or when no
+  Spark is left. One audit row for the fleet action and one per node
+  (`node.shutdown.fleet` / `node.reboot.fleet`).
 - `POST /api/v1/nodes/:id/wol` (IR-354) — turn magic-packet Wake-on-LAN on
   for the node's RJ45 port: the agent runs `ethtool -s <port> wol g` and
   persists it (NetworkManager `802-3-ethernet.wake-on-lan magic` when NM

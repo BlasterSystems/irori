@@ -26,6 +26,11 @@ All notable changes to Irori are recorded here. Format follows
   through NetworkManager when it manages the port, otherwise with an Irori
   udev rule. The response carries the port's state read back afterwards.
   Agents without the `wolSet` capability get `409 too-old`.
+- **Shut down or restart every Spark at once** (IR-356):
+  `POST /api/v1/fleet/power/shutdown|reboot`, armed in two steps. Arming
+  returns the exact node list and the token covers only those nodes. The
+  node the hub runs on is left out. Each node gets its own result
+  (`scheduled`, `offline`, `too-old`, `failed`) and its own audit row.
 
 ## [0.14.1] — 2026-12-02
 
