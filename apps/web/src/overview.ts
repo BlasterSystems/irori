@@ -122,6 +122,47 @@ export function heroStateView(s: { stale: boolean; setupStatus: string | null; d
   return null;
 }
 
+/**
+ * IR-339: does a setup's hero cover its (head, port) probe? A starting or
+ * running setup always does. So does any setup the agent names as the
+ * launcher of the engine answering there (ADR-0028 §4): its row status can
+ * lag (or read "stopped" after a model-id mismatch on an older hub) and the
+ * engine must never read as unmanaged.
+ */
+export function setupCoversPort(
+  setup: { id: string; status: string },
+  snap: { detected: boolean; origin?: string | null; originSetupId?: string | null } | null,
+): boolean {
+  if (setup.status === "running" || setup.status === "starting") return true;
+  return snap !== null && snap.detected && snap.origin === "irori" && snap.originSetupId === setup.id;
+}
+
+/**
+ * IR-339 (review F2): the setups that get a hero, one per (head, port). Live
+ * rows (running/starting) claim their port first; a non-live row the agent
+ * names as launcher gets the card only when no live row covers that port
+ * (e.g. a sibling started inside a stop's grace while the probe still names
+ * the stopped one) — never two cards for one engine.
+ */
+export function setupHeroRows<S extends { id: string; status: string; headNodeId: string; port: number }, P>(
+  setups: readonly S[],
+  snapFor: (setup: S) => (P & { detected: boolean; origin?: string | null; originSetupId?: string | null }) | null,
+): Array<{ setup: S; snap: (P & { detected: boolean; origin?: string | null; originSetupId?: string | null }) | null }> {
+  const live = (s: S): boolean => s.status === "running" || s.status === "starting";
+  const ordered = [...setups.filter(live), ...setups.filter((s) => !live(s))];
+  const covered = new Set<string>();
+  const out: Array<{ setup: S; snap: ReturnType<typeof snapFor> }> = [];
+  for (const setup of ordered) {
+    const snap = snapFor(setup);
+    if (!setupCoversPort(setup, snap)) continue;
+    const key = `${setup.headNodeId}:${setup.port}`;
+    if (!live(setup) && covered.has(key)) continue;
+    covered.add(key);
+    out.push({ setup, snap });
+  }
+  return out;
+}
+
 /** IR-328: the dsgb10 ring-lent flag from a port snapshot's engineMeta. */
 export function ringLentFromMeta(meta: Record<string, unknown> | null | undefined): boolean {
   return meta?.ringLent === true;

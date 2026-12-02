@@ -1239,6 +1239,137 @@ d("setups service", () => {
       }
     });
 
+    describe("an engine Irori launched for a setup is that setup's whatever the model ids say (IR-339)", () => {
+      const declared = "Qwen3.8-Flash-Next-FP4-Local"; // copied from another setup
+      const served = "glm-5.3-flash-atlas";
+      const note = `serving ${served}; this setup declares ${declared}`;
+      const push = (port: number, o: Record<string, unknown>) =>
+        rings.pushLlm(ids.head, { serverTimeMs: Date.now(), ports: [makeLlmPort({ port, host: "127.0.0.1", detected: true, model: served, listener, ...o })] });
+      const exited = (id: string) =>
+        ctx.service.onDriverEvent({ type: "setup-event", setupId: id, runId: null, state: "stopped", exitCode: 0, pid: 10, pgid: 10, error: null }, ids.head);
+
+      it("the daemonizing start script's exit keeps it running, with a mismatch note (never a silent stop)", async () => {
+        const row = await ctx.service.create({ ...base, headNodeId: ids.head, name: "prov-mismatch-exit", model: declared, port: 9194 });
+        try {
+          await startAndAck(row.id);
+          push(9194, { origin: "irori", originSetupId: row.id });
+          // The production sequence: the script exits before any health tick.
+          await exited(row.id);
+          let got = (await ctx.service.get(row.id))!;
+          expect(got.status).toBe("running");
+          expect(got.health).toBe("healthy");
+          expect(got.lastError).toBe(note);
+
+          // Driver-truth polls and health ticks hold it, note and all.
+          await poll(row.id);
+          await ctx.service.tick();
+          got = (await ctx.service.get(row.id))!;
+          expect([got.status, got.health, got.lastError]).toEqual(["running", "healthy", note]);
+
+          // Correcting the setup's model clears the note on the next tick. (The
+          // patch API does not edit `model`; the row is corrected directly.)
+          await h.db.update(setups).set({ model: served }).where(eq(setups.id, row.id));
+          await ctx.service.tick();
+          got = (await ctx.service.get(row.id))!;
+          expect([got.status, got.health, got.lastError]).toEqual(["running", "healthy", null]);
+        } finally {
+          await h.db.delete(setups).where(eq(setups.id, row.id));
+        }
+      });
+
+      it("the health tick promotes a starting row on it instead of flagging a foreign engine", async () => {
+        const row = await ctx.service.create({ ...base, headNodeId: ids.head, name: "prov-mismatch-tick", model: declared, port: 9195 });
+        try {
+          await startAndAck(row.id);
+          push(9195, { origin: "irori", originSetupId: row.id });
+          await ctx.service.tick();
+          const got = (await ctx.service.get(row.id))!;
+          expect([got.status, got.health, got.lastError]).toEqual(["running", "healthy", note]);
+        } finally {
+          await h.db.delete(setups).where(eq(setups.id, row.id));
+        }
+      });
+
+      it("Start adopts it instead of refusing its own engine, and launches nothing", async () => {
+        const row = await ctx.service.create({ ...base, headNodeId: ids.head, name: "prov-mismatch-start", model: declared, port: 9196 });
+        try {
+          push(9196, { origin: "irori", originSetupId: row.id });
+          const before = ctx.sent.length;
+          const adopted = await ctx.service.start(row.id);
+          expect([adopted.status, adopted.health, adopted.lastError]).toEqual(["running", "healthy", note]);
+          expect(ctx.sent.slice(before).some((m) => m.msg.type === "setup-start")).toBe(false);
+        } finally {
+          await h.db.delete(setups).where(eq(setups.id, row.id));
+        }
+      });
+
+      it("unchanged without proof: unknown provenance or another setup's engine still needs the model", async () => {
+        const unknown = await ctx.service.create({ ...base, headNodeId: ids.head, name: "prov-unknown", model: declared, port: 9217 });
+        const other = await ctx.service.create({ ...base, headNodeId: ids.head, name: "prov-other", model: declared, port: 9218 });
+        try {
+          await startAndAck(unknown.id);
+          push(9217, { origin: "unknown", originSetupId: null });
+          await exited(unknown.id);
+          expect((await ctx.service.get(unknown.id))!.status).toBe("stopped");
+
+          await startAndAck(other.id);
+          push(9218, { origin: "irori", originSetupId: randomUUID() });
+          await exited(other.id);
+          expect((await ctx.service.get(other.id))!.status).toBe("stopped");
+        } finally {
+          await h.db.delete(setups).where(inArray(setups.id, [unknown.id, other.id]));
+        }
+      });
+
+      it("drops the note once the engine is gone: the real reason shows, a demoted row keeps no stale note (review F1)", async () => {
+        const row = await ctx.service.create({ ...base, headNodeId: ids.head, name: "prov-mismatch-gone", model: declared, port: 9220 });
+        try {
+          await startAndAck(row.id);
+          push(9220, { origin: "irori", originSetupId: row.id });
+          await ctx.service.tick();
+          expect((await ctx.service.get(row.id))!.lastError).toBe(note);
+
+          rings.pushLlm(ids.head, { serverTimeMs: Date.now(), ports: [makeLlmPort({ port: 9220, host: "127.0.0.1", detected: false, model: null })] });
+          await ctx.service.tick();
+          let got = (await ctx.service.get(row.id))!;
+          expect([got.status, got.health, got.lastError]).toEqual(["running", "timeout", "engine stopped answering on port 9220"]);
+
+          // Put the note back, then let the driver-truth poll demote the row
+          // with nothing answering: the note about a gone engine is dropped.
+          await h.db.update(setups).set({ lastError: note }).where(eq(setups.id, row.id));
+          await poll(row.id);
+          got = (await ctx.service.get(row.id))!;
+          expect([got.status, got.lastError]).toEqual(["stopped", null]);
+        } finally {
+          await h.db.delete(setups).where(eq(setups.id, row.id));
+        }
+      });
+
+      it("a row an older hub left stopped recovers on the next driver-truth poll", async () => {
+        const row = await ctx.service.create({ ...base, headNodeId: ids.head, name: "prov-mismatch-recover", model: declared, port: 9221 });
+        try {
+          await h.db.update(setups).set({ status: "stopped", lastStartedAt: new Date() }).where(eq(setups.id, row.id));
+          push(9221, { origin: "irori", originSetupId: row.id });
+          await poll(row.id);
+          const got = (await ctx.service.get(row.id))!;
+          expect([got.status, got.health, got.lastError]).toEqual(["running", "healthy", note]);
+        } finally {
+          await h.db.delete(setups).where(eq(setups.id, row.id));
+        }
+      });
+
+      it("Start still refuses an engine Irori launched for a different setup", async () => {
+        // A fresh row (no stop settling on the port, which launches by design).
+        const row = await ctx.service.create({ ...base, headNodeId: ids.head, name: "prov-not-mine", model: declared, port: 9219 });
+        try {
+          push(9219, { origin: "irori", originSetupId: randomUUID() });
+          await expect(ctx.service.start(row.id)).rejects.toThrowError(/already answering glm-5.3-flash-atlas/);
+        } finally {
+          await h.db.delete(setups).where(eq(setups.id, row.id));
+        }
+      });
+    });
+
     it("Adopt refuses an old agent, a stale pass, an Irori engine, and an agent nack", async () => {
       const row = await ctx.service.create({ ...base, headNodeId: ids.head, name: "adopt-refusals", model: "Adopt-R", port: 9193 });
       const push = (o: Record<string, unknown>, at = Date.now()) =>
