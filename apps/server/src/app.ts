@@ -12,6 +12,7 @@ import { otelRequestMiddleware } from "./otel.js";
 import { broadcastForLanIp, normalizeMac, resolveWakeMac, sendWol } from "./wol.js";
 import type { JsonSetting, ReportedWolService } from "./power-settings.js";
 import { dispatchPower, POWER_GRACE_S, type PowerAction } from "./power.js";
+import { currentWindow } from "./power-schedule.js";
 import type { PowerRestoreService } from "./power-restore.js";
 import { dispatchFleet, fleetTargets, type FleetExcluded, type FleetTarget } from "./fleet-power.js";
 import { benchTypeSchema, bundleState, cadencePutSchema, nodeCreateSchema, nodeInfoSchema, nodePatchSchema, setupCreateSchema, setupPatchSchema, compareVersions, AGENT_UPDATE_MIN_VERSION, hfTokenPutSchema, auditQuerySchema, logQuerySchema, type HardwareSnapshot, type NodeInfo, type SetupInfo, type SseEvent } from "@irori/core";
@@ -300,7 +301,7 @@ export interface AppDeps {
   /** IR-360: daily power schedule and its persisted run state. */
   getPowerSchedule?: () => { schedule: JsonSetting<PowerSchedule>; state: JsonSetting<PowerScheduleState> } | null;
   /** IR-361: records serving setups before a fleet restart. */
-  getPowerRestore?: () => Pick<PowerRestoreService, "record"> | null;
+  getPowerRestore?: () => Pick<PowerRestoreService, "record" | "forget" | "forgetSetup"> | null;
   version: string;
   /** Git tag the image was built from (IRORI_GIT_TAG); null for local builds. */
   tag: string | null;
@@ -1687,6 +1688,15 @@ export function createApp(deps: AppDeps): Express {
       if (body.data.enabled && body.data.nodeIds.length === 0) return res.status(400).json({ error: "pick at least one Spark before turning the schedule on" });
       if (body.data.wakeAt !== null && body.data.wakeAt === body.data.shutdownAt) return res.status(400).json({ error: "the power-on time must differ from the shutdown time" });
       await power.schedule.set(body.data);
+      // Saving inside today's shutdown window must not fire within a minute
+      // while the panel says "next: tomorrow" — today's run counts as done
+      // unless it already started.
+      if (body.data.enabled) {
+        const tz = (await deps.getHubTimezone?.()?.get())?.timezone ?? DEFAULT_HUB_TIMEZONE;
+        const window = currentWindow(body.data.shutdownAt, Date.now(), tz);
+        const st = await power.state.get();
+        if (window !== null && st.runDate !== window.date) await power.state.set({ runDate: window.date, startedAtMs: Date.now(), nodes: {} });
+      }
       res.json(await scheduleView(power));
     },
   );
@@ -1741,6 +1751,11 @@ export function createApp(deps: AppDeps): Express {
         await deps.getPowerRestore?.()?.record(armed.targets.map((t) => t.id)).catch(() => {});
       }
       const results = await dispatchFleet(hub, action, armed.targets, origin);
+      if (action === "reboot") {
+        // Nodes that did not restart (offline, too old, failed) keep serving: nothing to restore.
+        const stayed = results.filter((r) => r.status !== "scheduled").map((r) => r.id);
+        if (stayed.length > 0) await deps.getPowerRestore?.()?.forget(stayed).catch(() => {});
+      }
       // One audit row per node, besides the route's own fleet row.
       const auditService = getAudit();
       const { actor, detail } = auditActorOf(req);
@@ -2474,6 +2489,8 @@ export function createApp(deps: AppDeps): Express {
     if (id === null) return res.status(400).json({ error: "invalid setup id" });
     const setups = requireSetups(res);
     if (!setups) return;
+    // IR-361: an operator stop outranks an older power-cycle restore record.
+    await deps.getPowerRestore?.()?.forgetSetup(id).catch(() => {});
     try {
       const setup = await setups.stop(id);
       res.status(202).json({ setup });

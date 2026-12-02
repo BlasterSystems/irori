@@ -3,7 +3,7 @@ import request from "supertest";
 import { createApp, type AppDeps } from "../src/app.js";
 import { createRings } from "../src/rings.js";
 import { createSseHub } from "../src/sse.js";
-import { fleetTargets, isHubHost } from "../src/fleet-power.js";
+import { fleetTargets, hubNodesFromEnv, isHubHost } from "../src/fleet-power.js";
 import { makeFakeStore } from "./helpers.js";
 
 /** IR-356: fleet-wide shutdown/reboot routes and target selection. */
@@ -129,6 +129,28 @@ describe("fleet targets", () => {
     expect(await isHubHost("hub.lan", local, resolve)).toBe(true);
     expect(await isHubHost("dgx4.lan", local, resolve)).toBe(false);
     expect(await isHubHost("unresolvable", local, resolve)).toBe(false);
+  });
+
+  it("treats every loopback address as the hub's host (review BLOCK 2: 127.0.1.1 hostnames)", async () => {
+    const res = async (h: string) => (h === "flux" ? ["127.0.1.1"] : []);
+    expect(await isHubHost("flux", new Set(["10.0.10.9"]), res)).toBe(true);
+    expect(await isHubHost("::1", new Set(), res)).toBe(true);
+  });
+
+  it("leaves out a node whose host name does not resolve (fail closed)", async () => {
+    const { targets, excluded } = await fleetTargets([{ id: "a", name: "ghost", kind: "spark", enabled: true, host: "ghost.lan" }], { local, resolve });
+    expect(targets).toEqual([]);
+    expect(excluded).toEqual([{ id: "a", name: "ghost", reason: "unresolved" }]);
+  });
+
+  it("honours IRORI_HUB_NODES by id or name (containers cannot detect their host)", async () => {
+    const nodes = [
+      { id: "a", name: "dgx1", kind: "spark", enabled: true, host: "dgx4.lan" },
+      { id: "b", name: "dgx2", kind: "spark", enabled: true, host: "dgx4.lan" },
+    ];
+    const { targets, excluded } = await fleetTargets(nodes, { local, resolve, hubNodes: hubNodesFromEnv(" b , other ") });
+    expect(targets.map((t) => t.id)).toEqual(["a"]);
+    expect(excluded).toEqual([{ id: "b", name: "dgx2", reason: "hub-host" }]);
   });
 
   it("keeps enabled Sparks only", async () => {

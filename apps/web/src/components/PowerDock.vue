@@ -7,6 +7,7 @@ import {
   canEnable,
   confirmFleetPower,
   enableWol,
+  excludedText,
   fetchFleetPower,
   fetchPowerSchedule,
   hubTime,
@@ -219,7 +220,7 @@ function warningFor(n: FleetArm["nodes"][number], action: FleetAction): string |
             title="This node's agent predates Wake-on-LAN control"
           >update agent</span>
         </div>
-        <div class="dockrow-route">{{ portText(n) }}<template v-if="n.excluded === 'hub-host'"> · hub runs here, left out of fleet actions</template></div>
+        <div class="dockrow-route">{{ portText(n) }}<template v-if="n.excluded !== null"> · {{ excludedText(n.excluded) }}</template></div>
         <p v-if="enableErrors[n.id]" class="stat__sub" style="margin: 4px 0 0; color: var(--thread-ink)">{{ enableErrors[n.id] }}</p>
       </div>
       <p v-if="nodes.length === 0 && loadError === null" class="dockrow dockrow-empty">no Sparks registered</p>
@@ -249,7 +250,7 @@ function warningFor(n: FleetArm["nodes"][number], action: FleetAction): string |
               <span class="mono">{{ n.name }}</span>
               <span v-if="warningFor(n, armedAction) !== null" class="warn"> — {{ warningFor(n, armedAction) }}</span>
             </li>
-            <li v-for="n in armed.excluded" :key="n.id" class="faint"><span class="mono">{{ n.name }}</span> — left out: the hub runs on it</li>
+            <li v-for="n in armed.excluded" :key="n.id" class="faint"><span class="mono">{{ n.name }}</span> — {{ excludedText(n.reason) }}</li>
           </ul>
           <div class="row" style="justify-content: flex-end; gap: 8px">
             <button class="btn btn--ghost btn--sm" :disabled="actionBusy" @click="disarm">Cancel</button>

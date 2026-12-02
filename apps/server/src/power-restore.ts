@@ -4,12 +4,15 @@ import type { JsonSetting } from "./power-settings.js";
 /**
  * IR-361 (ADR-0030): bring serving back after a scheduled shutdown or a fleet
  * restart. Before the power action the hub records every Irori setup that is
- * starting or running on an affected node. A recorded setup is started again
- * once every node it spans has said hello since the record was made and the
- * row no longer claims to be running (an offline head keeps its last status
+ * starting or running on an affected node, with the nodes actually being
+ * power-cycled. It is started again once every node it spans is online, each
+ * power-cycled node has said hello since its record, and the row no longer
+ * claims to be running (an offline head keeps its last status
  * until the driver-truth poll corrects it). Records older than 24 h are
  * dropped: a node powered on by hand days later must not start serving on
- * its own. A manual shutdown records nothing.
+ * its own. A manual shutdown records nothing. A node that did not go down
+ * (refused or unanswered dispatch) is forgotten, and so is a setup the
+ * operator stops through the API.
  */
 
 export const RESTORE_TTL_MS = 24 * 3_600_000;
@@ -28,6 +31,10 @@ export interface PowerRestoreDeps {
 export interface PowerRestoreService {
   /** Record the setups serving on these nodes (call right before the power action). */
   record(nodeIds: readonly string[]): Promise<void>;
+  /** These nodes did not go down after all: they are not waited for, and a record left with none is dropped. */
+  forget(nodeIds: readonly string[]): Promise<void>;
+  /** The operator stopped this setup: never restart it from an older record. */
+  forgetSetup(setupId: string): Promise<void>;
   /** A node's agent said hello. */
   noteOnline(nodeId: string): void;
   /** Start every recorded setup whose nodes are back; drop expired records. */
@@ -52,7 +59,32 @@ export function createPowerRestore(deps: PowerRestoreDeps): PowerRestoreService 
       if (serving.length === 0) return;
       const current = await deps.setting.get();
       const t = now();
-      for (const s of serving) current[s.id] = { name: s.name, nodeIds: members(s), recordedAtMs: t };
+      for (const s of serving) {
+        const cycled = { ...(current[s.id]?.cycled ?? {}) };
+        for (const n of members(s)) if (affected.has(n)) cycled[n] = t;
+        current[s.id] = { name: s.name, nodeIds: members(s), cycled };
+      }
+      await deps.setting.set(current);
+    },
+
+    async forget(nodeIds) {
+      const gone = new Set(nodeIds);
+      const current = await deps.setting.get();
+      let changed = false;
+      for (const [id, r] of Object.entries(current)) {
+        const kept = Object.fromEntries(Object.entries(r.cycled).filter(([n]) => !gone.has(n)));
+        if (Object.keys(kept).length === Object.keys(r.cycled).length) continue;
+        changed = true;
+        if (Object.keys(kept).length === 0) delete current[id];
+        else current[id] = { ...r, cycled: kept };
+      }
+      if (changed) await deps.setting.set(current);
+    },
+
+    async forgetSetup(setupId) {
+      const current = await deps.setting.get();
+      if (current[setupId] === undefined) return;
+      delete current[setupId];
       await deps.setting.set(current);
     },
 
@@ -79,17 +111,19 @@ export function createPowerRestore(deps: PowerRestoreDeps): PowerRestoreService 
             changed = true;
             continue;
           }
-          if (t - r.recordedAtMs > RESTORE_TTL_MS) {
+          const cycled = Object.entries(r.cycled);
+          const firstAt = Math.min(...cycled.map(([, at]) => at));
+          if (cycled.length === 0 || t - firstAt > RESTORE_TTL_MS) {
             delete records[id];
             changed = true;
             event("restore-failed", r.nodeIds[0] ?? null, `${r.name} · not restored: its nodes did not come back within 24 h`);
             continue;
           }
-          // Every node it spans must be online and must have come back since the record.
-          const back = r.nodeIds.every((n) => online.has(n) && (onlineSince.get(n) ?? 0) > r.recordedAtMs);
+          // Every node it spans must be online; each power-cycled one must have come back since its record.
+          const back = r.nodeIds.every((n) => online.has(n)) && cycled.every(([n, at]) => (onlineSince.get(n) ?? 0) > at);
           if (!back) continue;
           if (setup.status === "running" || setup.status === "starting" || setup.status === "stopping") {
-            const lastBack = Math.max(...r.nodeIds.map((n) => onlineSince.get(n) ?? 0));
+            const lastBack = Math.max(...cycled.map(([n]) => onlineSince.get(n) ?? 0));
             if (t - lastBack >= RUNNING_GRACE_MS) {
               // Genuinely serving (not a stale pre-shutdown status): nothing to do.
               delete records[id];

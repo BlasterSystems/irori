@@ -49,7 +49,10 @@ All notable changes to Irori are recorded here. Format follows
   minutes is left up and retried every 5 minutes for two hours. The node
   the hub runs on is never included. Power-on uses the Spark's ACPI wake
   timer, armed by the agent just before the shutdown: Wake-on-LAN does not
-  wake a DGX Spark from poweroff (IR-352). The agent powers off only once
+  wake a DGX Spark from poweroff (IR-352). A cluster worker counts as busy
+  while its head serves; set `IRORI_HUB_NODES` when the hub runs in a
+  container on a Spark so the schedule and fleet actions never power off
+  the hub's own machine. The agent powers off only once
   the timer is armed. Each decision appears in the event feed; the panel
   shows the next run and the last run's result per node.
 - **Models come back after a power cycle** (IR-361). The setups that were

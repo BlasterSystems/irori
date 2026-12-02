@@ -16,7 +16,7 @@ describe("schedule section", () => {
   });
 
   it("names every run status", () => {
-    expect(Object.keys(SCHEDULE_STATUS_TEXT).sort()).toEqual(["busy", "failed", "offline", "pending", "shutdown", "shutdown-no-wake", "skipped-busy"]);
+    expect(Object.keys(SCHEDULE_STATUS_TEXT).sort()).toEqual(["busy", "failed", "offline", "pending", "removed", "shutdown", "shutdown-no-wake", "skipped-busy"]);
   });
 
   it("shows instants in the hub timezone", () => {

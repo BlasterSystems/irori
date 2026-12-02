@@ -19,15 +19,15 @@ export interface FleetPowerNode {
   /** IR-360: the agent can arm an ACPI wake timer (scheduled power-on). */
   canTimedWake: boolean;
   wol: WolState | null;
-  /** Set when the node is left out of fleet actions (the hub runs on it). */
-  excluded: "hub-host" | null;
+  /** Set when the node is left out of fleet actions: the hub runs on it, or its host name does not resolve. */
+  excluded: "hub-host" | "unresolved" | null;
 }
 
 export interface FleetArm {
   confirmToken: string;
   expiresAt: string;
   nodes: Array<{ id: string; name: string; online: boolean; canReboot: boolean }>;
-  excluded: Array<{ id: string; name: string; reason: "hub-host" }>;
+  excluded: Array<{ id: string; name: string; reason: "hub-host" | "unresolved" }>;
 }
 
 export interface FleetResult {
@@ -150,10 +150,16 @@ export const SCHEDULE_STATUS_TEXT: Record<ScheduleNodeStatus, string> = {
   "shutdown-no-wake": "shut down, no power-on",
   offline: "already offline",
   "skipped-busy": "skipped — busy for 2 h",
+  removed: "left out — removed from the schedule",
   failed: "failed",
 };
 
 /** A wall-clock instant in the hub timezone, e.g. "Thu 07:00". */
 export function hubTime(iso: string, tz: string): string {
   return new Intl.DateTimeFormat("en-GB", { timeZone: tz, weekday: "short", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(new Date(iso));
+}
+
+/** Why a node is left out of fleet actions and the schedule. */
+export function excludedText(reason: "hub-host" | "unresolved"): string {
+  return reason === "hub-host" ? "hub runs here, left out of fleet actions" : "host name does not resolve, left out of fleet actions";
 }

@@ -46,7 +46,7 @@ export const powerScheduleSchema = z.object({
 export type PowerSchedule = z.infer<typeof powerScheduleSchema>;
 export const DEFAULT_POWER_SCHEDULE: PowerSchedule = { enabled: false, shutdownAt: "23:00", wakeAt: "07:00", nodeIds: [] };
 
-export const scheduleNodeStatusSchema = z.enum(["pending", "busy", "shutdown", "shutdown-no-wake", "offline", "skipped-busy", "failed"]);
+export const scheduleNodeStatusSchema = z.enum(["pending", "busy", "shutdown", "shutdown-no-wake", "offline", "skipped-busy", "removed", "failed"]);
 export type ScheduleNodeStatus = z.infer<typeof scheduleNodeStatusSchema>;
 
 /** Persisted run state (settings `power.schedule_state`): survives a hub restart. */
@@ -98,8 +98,10 @@ function zoneOffsetMs(ms: number, tz: string): number {
 
 /**
  * The next instant after `nowMs` whose wall clock in `tz` reads `hhmm`.
- * DST-safe: the UTC instant is solved per candidate day from the zone offset
- * at that instant (a skipped spring-forward minute lands an hour later).
+ * DST-safe. For each candidate day both zone offsets around the target are
+ * tried; a wall time that exists once is matched exactly, an ambiguous one
+ * (fall back) takes the first instant, and a time skipped by spring-forward
+ * resolves to the first instant after the gap, the same in every zone.
  */
 export function nextOccurrenceMs(hhmm: string, nowMs: number, tz: string): number {
   const target = hhmmToMinutes(hhmm);
@@ -107,11 +109,24 @@ export function nextOccurrenceMs(hhmm: string, nowMs: number, tz: string): numbe
   const [y, mo, d] = today.split("-").map(Number);
   for (let add = 0; add <= 2; add++) {
     const naive = Date.UTC(y!, mo! - 1, d! + add, Math.floor(target / 60), target % 60);
-    let guess = naive - zoneOffsetMs(naive, tz);
-    guess = naive - zoneOffsetMs(guess, tz);
-    if (guess > nowMs) return guess;
+    const offsets = [zoneOffsetMs(naive - 12 * 3_600_000, tz), zoneOffsetMs(naive + 12 * 3_600_000, tz)];
+    const candidates = [...new Set(offsets.map((o) => naive - o))].sort((a, b) => a - b);
+    const exact = candidates.filter((c) => zonedClock(c, tz).minutes === target);
+    // Skipped wall time: neither candidate reads `hhmm`; the later one lands just after the gap.
+    const pick = exact.length > 0 ? exact.find((c) => c > nowMs) : candidates.at(-1)! > nowMs ? candidates.at(-1) : undefined;
+    if (pick !== undefined) return pick;
   }
   return nowMs + 86_400_000; // unreachable for valid zones
+}
+
+/** The latest instant at or before `nowMs` whose wall clock in `tz` reads `hhmm`. */
+export function prevOccurrenceMs(hhmm: string, nowMs: number, tz: string): number {
+  let t = nextOccurrenceMs(hhmm, nowMs - 3 * 86_400_000, tz);
+  for (;;) {
+    const n = nextOccurrenceMs(hhmm, t, tz);
+    if (n > nowMs) return t;
+    t = n;
+  }
 }
 
 /* ── IR-361: serving restore after a power cycle ──────────────────────────── */
@@ -121,9 +136,10 @@ export const powerRestoreSchema = z.record(
   z.string().uuid(),
   z.object({
     name: z.string(),
-    /** Head first, then workers: every node must have said hello since `recordedAtMs`. */
+    /** Every node the setup spans (head first): all must be online to restart it. */
     nodeIds: z.array(z.string().uuid()).min(1).max(16),
-    recordedAtMs: z.number(),
+    /** The nodes actually power-cycled, with when each was recorded: each must say hello after its time. */
+    cycled: z.record(z.string().uuid(), z.number()),
   }),
 );
 export type PowerRestore = z.infer<typeof powerRestoreSchema>;

@@ -18,6 +18,7 @@ function memory<T>(initial: T): JsonSetting<T> & { value: () => T } {
 
 interface Opts {
   schedule?: Partial<PowerSchedule>;
+  setups?: Array<{ headNodeId: string; nodes: Array<{ nodeId: string }>; status: string }>;
   tz?: string;
   startMs: number;
   offline?: string[];
@@ -37,6 +38,8 @@ function harness(opts: Opts) {
   const shutdowns: Array<{ nodeId: string; wakeInS: number | undefined; origin: string }> = [];
   const events: PowerEvent[] = [];
   const before: string[] = [];
+  const forgotten: string[] = [];
+  const audits: Array<{ nodeId: string; ok: boolean }> = [];
   const online = new Set([A, B, HUBHOST, NAS].filter((id) => !(opts.offline ?? []).includes(id)));
   const make = () =>
     createPowerScheduler({
@@ -60,7 +63,9 @@ function harness(opts: Opts) {
         },
       }),
       activity,
-      beforeShutdown: async (id) => void before.push(id),
+      restore: { record: async (ids) => void before.push(...ids), forget: async (ids) => void forgotten.push(...ids) },
+      listSetups: async () => opts.setups ?? [],
+      audit: ({ nodeId, ok }) => void audits.push({ nodeId, ok }),
       emit: (e) => events.push(e),
       now,
       local: new Set(["10.0.10.9"]),
@@ -74,6 +79,8 @@ function harness(opts: Opts) {
     shutdowns,
     events,
     before,
+    forgotten,
+    audits,
     tick: () => scheduler.tick(),
     restartHub: () => {
       scheduler = make();
@@ -166,10 +173,36 @@ describe("power schedule", () => {
     expect(h.shutdowns.every((s) => s.wakeInS === undefined)).toBe(true);
   });
 
-  it("marks a node failed when its agent refuses (wake timer not armed)", async () => {
+  it("marks a node failed when its agent refuses (wake timer not armed), forgets its restore record and audits", async () => {
     const h = harness({ startMs: at("2026-12-02T23:00:00Z"), nack: "wake timer not armed, staying up: EACCES" });
     await h.tick();
     expect(h.state.value().nodes[A]).toMatchObject({ status: "failed", error: "wake timer not armed, staying up: EACCES" });
+    expect(h.forgotten).toEqual([A]);
+    expect(h.audits.find((a) => a.nodeId === A)).toEqual({ nodeId: A, ok: false });
+    expect(h.audits.find((a) => a.nodeId === B)).toEqual({ nodeId: B, ok: true });
+  });
+
+  it("keeps a cluster worker up while its head is serving (review BLOCK 1)", async () => {
+    const h = harness({ startMs: at("2026-12-02T23:00:00Z"), setups: [{ headNodeId: A, nodes: [{ nodeId: B }], status: "running" }] });
+    h.busy(A);
+    await h.tick();
+    expect(h.shutdowns).toEqual([]);
+    expect(h.state.value().nodes[B]!.status).toBe("busy");
+    h.advance(11 * 60_000);
+    await h.tick();
+    expect(h.shutdowns.map((s) => s.nodeId).sort()).toEqual([A, B].sort());
+  });
+
+  it("leaves alone a node removed from the schedule while it was being retried (review SHOULD 4)", async () => {
+    const h = harness({ startMs: at("2026-12-02T23:00:00Z") });
+    h.busy(B);
+    await h.tick();
+    expect(h.shutdowns.map((s) => s.nodeId)).toEqual([A]);
+    await h.schedule.set({ ...(await h.schedule.get()), nodeIds: [A] });
+    h.advance(11 * 60_000);
+    await h.tick();
+    expect(h.shutdowns.map((s) => s.nodeId)).toEqual([A]);
+    expect(h.state.value().nodes[B]!.status).toBe("removed");
   });
 
   it("does not repeat the day's run after a hub restart", async () => {
@@ -190,10 +223,14 @@ describe("power schedule", () => {
     expect(h.state.value().runDate).toBe("2026-12-03");
   });
 
-  it("starts a late run when the hub comes up inside the 2 h window, not after it", async () => {
+  it("starts a late run when the hub comes up inside the 2 h window, across midnight, not after it (review SHOULD 7)", async () => {
     const late = harness({ startMs: at("2026-12-02T23:30:00Z") });
     await late.tick();
     expect(late.shutdowns).toHaveLength(2);
+    const afterMidnight = harness({ startMs: at("2026-12-03T00:30:00Z") });
+    await afterMidnight.tick();
+    expect(afterMidnight.shutdowns).toHaveLength(2);
+    expect(afterMidnight.state.value().runDate).toBe("2026-12-02");
     const tooLate = harness({ startMs: at("2026-12-03T01:30:00Z") });
     await tooLate.tick();
     expect(tooLate.shutdowns).toHaveLength(0);

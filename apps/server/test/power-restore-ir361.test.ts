@@ -144,6 +144,56 @@ describe("serving restore", () => {
   });
 });
 
+describe("review fixes", () => {
+  it("forgets a node that did not go down, so a later stop is not undone (SHOULD 5)", async () => {
+    const h = harness([setup(S1, "glm", "running", HEAD)]);
+    await h.svc.record([HEAD]);
+    await h.svc.forget([HEAD]); // the scheduled shutdown was refused
+    h.advance(60_000);
+    h.setStatus(S1, "stopped"); // operator stops it the next morning
+    h.up(HEAD); // agent reconnects later
+    await h.svc.tryRestore();
+    expect(h.started).toEqual([]);
+    expect(h.stored()).toEqual({});
+  });
+
+  it("forgets a setup the operator stopped through the API (SHOULD 5)", async () => {
+    const h = harness([setup(S1, "glm", "running", HEAD)]);
+    await h.svc.record([HEAD]);
+    await h.svc.forgetSetup(S1);
+    expect(h.stored()).toEqual({});
+  });
+
+  it("waits only for the power-cycled members of a cluster setup (SHOULD 6)", async () => {
+    // Worker stays up (hub host / skipped); only the head is restarted.
+    const h = harness([setup(S1, "glm-tp2", "running", HEAD, [WORKER])]);
+    await h.svc.record([HEAD]);
+    h.down(HEAD);
+    h.advance(60_000);
+    h.up(HEAD);
+    h.setStatus(S1, "failed");
+    await h.svc.tryRestore();
+    expect(h.started).toEqual([S1]);
+  });
+
+  it("merges per-node records when a cluster's nodes go down on separate ticks", async () => {
+    const h = harness([setup(S1, "glm-tp2", "running", HEAD, [WORKER])]);
+    await h.svc.record([HEAD]);
+    h.advance(5 * 60_000);
+    await h.svc.record([WORKER]);
+    expect(Object.keys(h.stored()[S1]!.cycled).sort()).toEqual([HEAD, WORKER].sort());
+    h.down(HEAD, WORKER);
+    h.advance(60_000);
+    h.up(HEAD);
+    h.setStatus(S1, "stopped");
+    await h.svc.tryRestore();
+    expect(h.started).toEqual([]);
+    h.up(WORKER);
+    await h.svc.tryRestore();
+    expect(h.started).toEqual([S1]);
+  });
+});
+
 describe("fleet routes and restore", () => {
   function app(recorded: string[][]) {
     const fake = makeFakeStore();
@@ -156,7 +206,7 @@ describe("fleet routes and restore", () => {
       dbHealthy: async () => true,
       rings: createRings(),
       sse: createSseHub({ heartbeatMs: 0 }),
-      getPowerRestore: () => ({ record: async (ids: readonly string[]) => void recorded.push([...ids]) }),
+      getPowerRestore: () => ({ record: async (ids: readonly string[]) => void recorded.push([...ids]), forget: async () => {}, forgetSetup: async () => {} }),
       getHub: () => ({
         online: () => online,
         supportsReboot: () => true,

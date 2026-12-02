@@ -514,7 +514,9 @@ guarantees callers rely on, kept current when behavior changes. Last updated
   shutdown and power-on instants (null while off). `PUT` answers `400` for
   malformed times, an enabled schedule with no Spark, or equal times;
   audited as `power.schedule.put`. A node is skipped while it served an
-  inference request in the last 10 min (retried every 5 min for 2 h).
+  inference request in the last 10 min, or belongs to a running setup with
+  such a member (retried every 5 min for 2 h). Saving inside today's window
+  marks today done. Scheduled shutdowns audit as `node.shutdown.schedule`.
   The power-on arms the node's ACPI wake timer before the shutdown
   (`node-shutdown.wakeInS`, agents reporting `timedWake` only); the agent
   stays up if the timer does not arm. Decisions emit `power` SSE events.
@@ -526,9 +528,11 @@ guarantees callers rely on, kept current when behavior changes. Last updated
 - `POST /api/v1/fleet/power/:action` (IR-356; `shutdown` | `reboot`) — the
   same two-step armed confirm, for the fleet. Step 1 (`{nodeIds?}`) returns
   `{armed, confirmToken, expiresAt, nodes: [{id, name, online, canReboot}],
-  excluded: [{id, name, reason: "hub-host"}]}`. Targets are enabled Sparks
-  only (narrowed by `nodeIds`), minus the node the hub itself runs on. The
-  token is bound to that exact list: a node added before the confirm is not
+  excluded: [{id, name, reason: "hub-host" | "unresolved"}]}`. Targets are
+  enabled Sparks only (narrowed by `nodeIds`), minus the node the hub itself
+  runs on (loopback host incl. `127.0.1.1`, one of the hub's own addresses,
+  or listed in `IRORI_HUB_NODES`) and any node whose host name does not
+  resolve. The token is bound to that exact list: a node added before the confirm is not
   included. Step 2 (`{confirmToken, origin?}`) dispatches to every listed
   node in parallel and returns `{graceS, results: [{id, name, status,
   error}]}` with `status` one of `scheduled`, `offline`, `too-old`,

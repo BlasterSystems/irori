@@ -77,11 +77,22 @@ describe("hub power frames", () => {
     expect(await frame).toMatchObject({ type: "node-shutdown", graceS: 10, origin: "schedule", wakeInS: 28_800 });
   });
 
-  it("omits wakeInS for an agent without timedWake", async () => {
+  it("refuses a wake-timed shutdown for an agent without timedWake — never powers it off with no wake", async () => {
+    const { hub, id, connect } = await setup();
+    const ws = await connect({});
+    let got = false;
+    ws.on("message", () => void (got = true));
+    const ack = await hub.shutdownNode(id, 10, "schedule", 28_800);
+    expect(ack).toMatchObject({ ok: false });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(got).toBe(false);
+  });
+
+  it("still sends a plain shutdown to an agent without timedWake", async () => {
     const { hub, id, connect } = await setup();
     const ws = await connect({});
     const frame = ackNext(ws, "node-shutdown-ack");
-    await hub.shutdownNode(id, 10, "schedule", 28_800);
+    expect((await hub.shutdownNode(id, 10, "web"))?.ok).toBe(true);
     expect(await frame).not.toHaveProperty("wakeInS");
   });
 

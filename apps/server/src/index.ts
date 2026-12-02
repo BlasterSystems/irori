@@ -846,7 +846,10 @@ async function boot(): Promise<void> {
     listNodes: () => store.list(),
     hub: () => hub,
     activity,
-    beforeShutdown: (nodeId) => powerRestore.record([nodeId]),
+    restore: powerRestore,
+    listSetups: () => setupsService.list(),
+    audit: ({ nodeId, ok, summary, error }) =>
+      state.audit?.record({ actor: "hub", action: "node.shutdown.schedule", targetType: "node", targetId: nodeId, summary }, ok ? { outcome: "ok" } : { outcome: "error", error }),
     emit: (event) => sse.send(event),
   });
   const powerTimer = setInterval(() => {

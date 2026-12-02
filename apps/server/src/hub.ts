@@ -718,6 +718,9 @@ export function createAgentHub(deps: AgentHubDeps): AgentHub {
       return reply;
     },
     async shutdownNode(nodeId, graceS, origin, wakeInS) {
+      if (wakeInS !== undefined && !timedWakeNodes.has(nodeId)) {
+        return { type: "node-shutdown-ack", id: randomUUID(), ok: false, error: "the node's agent cannot arm a wake timer — not shut down" };
+      }
       // IRI-068: fire-and-ack — the agent acks BEFORE the grace poweroff.
       const id = randomUUID();
       const ws = nodeSockets.get(nodeId);
@@ -728,9 +731,10 @@ export function createAgentHub(deps: AgentHubDeps): AgentHub {
           resolve(null);
         }, 8000);
         clocksPending.set(`${nodeId}:${id}`, { resolve: (f) => resolve(f as NodeShutdownAckMsg), timer });
-        // IR-360: wakeInS only to agents that announced the timer; an older
-        // agent would drop the field and power off with no wake.
-        const wake = wakeInS !== undefined && timedWakeNodes.has(nodeId) ? { wakeInS } : {};
+        // IR-360: wakeInS only to agents that announced the timer (an older
+        // agent would drop it and power off with no wake). A caller that asks
+        // for a wake the agent cannot arm is refused, never silently downgraded.
+        const wake = wakeInS !== undefined ? { wakeInS } : {};
         ws.send(JSON.stringify({ type: "node-shutdown", id, graceS, origin, ...wake }));
       });
       return reply;

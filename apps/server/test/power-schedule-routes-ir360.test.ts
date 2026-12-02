@@ -11,7 +11,7 @@ import { makeFakeStore } from "./helpers.js";
 
 const A = "11111111-1111-4111-8111-111111111111";
 
-function makeApp() {
+function makeApp(tz = "Europe/Lisbon") {
   let sched: PowerSchedule = { ...DEFAULT_POWER_SCHEDULE, nodeIds: [] };
   let st: PowerScheduleState = { ...EMPTY_SCHEDULE_STATE, nodes: {} };
   const schedule: JsonSetting<PowerSchedule> = { get: async () => sched, set: async (v) => void (sched = v) };
@@ -25,7 +25,7 @@ function makeApp() {
     rings: createRings(),
     sse: createSseHub({ heartbeatMs: 0 }),
     getHub: () => null,
-    getHubTimezone: () => ({ get: async () => ({ timezone: "Europe/Lisbon" }), set: async () => {} }),
+    getHubTimezone: () => ({ get: async () => ({ timezone: tz }), set: async () => {} }),
     getPowerSchedule: () => ({ schedule, state }),
     version: "test",
     tag: null,
@@ -51,6 +51,18 @@ describe("power schedule routes", () => {
     const wake = Date.parse(res.body.next.wakeAt);
     expect(wake - shutdown).toBe(8 * 3_600_000);
     expect((await request(app).get("/api/v1/power/schedule")).body.schedule.nodeIds).toEqual([A]);
+  });
+
+  it("saving inside today's shutdown window marks today done, so nothing fires within the minute (review SHOULD 3)", async () => {
+    const now = new Date();
+    const hhmm = (d: Date) => `${String(d.getUTCHours()).padStart(2, "0")}:${String(d.getUTCMinutes()).padStart(2, "0")}`;
+    // A shutdown time 20 minutes ago, in UTC (the test hub's zone is set below).
+    const app = makeApp("UTC");
+    const res = await request(app).put("/api/v1/power/schedule").send({ enabled: true, shutdownAt: hhmm(new Date(now.getTime() - 20 * 60_000)), wakeAt: null, nodeIds: [A] });
+    expect(res.status).toBe(200);
+    expect(res.body.state.runDate).not.toBeNull();
+    expect(Object.keys(res.body.state.nodes)).toEqual([]);
+    expect(Date.parse(res.body.next.shutdownAt) - now.getTime()).toBeGreaterThan(23 * 3_600_000);
   });
 
   it("rejects bad times, an enabled schedule with no Spark, and equal times", async () => {
