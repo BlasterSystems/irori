@@ -273,10 +273,14 @@ function warningFor(n: FleetArm["nodes"][number], action: FleetAction): string |
           <span>Shut down every day, unless a node served a request in the last 10 min</span>
         </label>
         <div class="row sched-times">
-          <label class="bs-field__label" for="schedShutdown">Shut down at</label>
-          <input id="schedShutdown" v-model="draft.shutdownAt" type="time" class="bs-field__input sched-time" />
-          <label class="bs-field__label" for="schedWake">Power on at</label>
-          <input id="schedWake" v-model="draft.wakeAt" type="time" class="bs-field__input sched-time" />
+          <span class="sched-pair">
+            <label class="bs-field__label" for="schedShutdown">Shut down at</label>
+            <input id="schedShutdown" v-model="draft.shutdownAt" type="time" class="bs-field__input sched-time" />
+          </span>
+          <span class="sched-pair">
+            <label class="bs-field__label" for="schedWake">Power on at</label>
+            <input id="schedWake" v-model="draft.wakeAt" type="time" class="bs-field__input sched-time" />
+          </span>
         </div>
         <p class="stat__sub faint" style="margin: 2px 0 6px">
           Times in {{ view.timezone }} (Hub settings). Leave power-on empty to stay off. A busy node is retried every 5 min for 2 h.
@@ -410,8 +414,16 @@ function warningFor(n: FleetArm["nodes"][number], action: FleetAction): string |
   margin-top: 8px;
   flex-wrap: wrap;
 }
+.sched-pair {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
 .sched-time {
+  /* Room for a 12-hour locale's AM/PM segment (the value is always 24 h). */
   width: auto;
+  min-width: 8.5rem;
   font-family: var(--font-mono);
 }
 .armlist .mono {

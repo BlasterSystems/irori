@@ -25,6 +25,7 @@ function makeApp(opts: { offline?: string[]; noReboot?: string[] } = {}) {
       online: () => online,
       supportsReboot: (id: string) => !(opts.noReboot ?? []).some((n) => ids[n] === id),
       supportsWolSet: (id: string) => !(opts.noReboot ?? []).some((n) => ids[n] === id),
+      supportsTimedWake: () => true,
       shutdownNode: async (id: string) => {
         if (!online.has(id)) return null;
         sent.push(["shutdown", id]);

@@ -6,6 +6,8 @@ All notable changes to Irori are recorded here. Format follows
 
 ## [Unreleased]
 
+## [0.15.0] — 2026-12-02
+
 ### Added
 
 - **Nodes report their RJ45 port's Wake-on-LAN state** (IR-353). The agent
