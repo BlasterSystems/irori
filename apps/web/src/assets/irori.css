@@ -249,7 +249,6 @@ html[data-tier="small"] .bs-perf .bs-perf__sep--model { display: none; }
 .countbub { display: inline-flex; align-items: center; justify-content: center; min-width: 18px; height: 16px; padding: 0 4px;
   margin-left: 5px; border: 1px solid var(--rule-2); border-radius: 8px;
   font-family: var(--font-mono); font-size: 10px; color: var(--fg); background: var(--surface); }
-.countbub--warn { border-color: var(--thread); color: var(--thread-ink); background: var(--thread-wash); }
 
 .range-select { width: auto; min-width: 96px; font-family: var(--font-mono); font-size: 12.5px; }
 

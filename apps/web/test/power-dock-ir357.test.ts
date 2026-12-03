@@ -1,25 +1,29 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { HardwareSnapshot, NodeInfo, WolState } from "@irori/core";
 import appSource from "../src/App.vue?raw";
 import dockSource from "../src/components/PowerDock.vue?raw";
-import { armFleetPower, busyReason, canEnable, confirmFleetPower, enableWol, notWakeReadyCount, outcomeLabel, wolReadiness } from "../src/power";
+import { armFleetPower, busyReason, confirmFleetPower, outcomeLabel } from "../src/power";
 import type { JobLive } from "../src/jobs";
 import type { LlmLiveEntry } from "../src/live";
 
 /** IR-357: the top-bar Power button and panel. */
 
-const ready: WolState = { iface: "enP7s7", mac: "74:67:5f:78:8c:21", supports: "pumbg", wakeOn: "g", persistent: true, sampledAtMs: 1 };
-
 afterEach(() => vi.unstubAllGlobals());
 
 describe("top bar", () => {
-  it("puts Power immediately left of Transfers, labelled, with a warn badge", () => {
+  it("puts Power immediately left of Transfers, labelled, with no badge (IR-369)", () => {
     const power = appSource.indexOf('aria-label="Open power"');
     const transfers = appSource.indexOf('aria-label="Open transfers"');
     expect(power).toBeGreaterThan(-1);
     expect(power).toBeLessThan(transfers);
-    expect(appSource.slice(power, transfers)).toContain('class="countbub countbub--warn"');
+    expect(appSource.slice(power, transfers)).not.toContain("countbub");
     expect(appSource).toContain('<PowerDock v-if="powerOpen"');
+  });
+
+  it("has no Wake-on-LAN section, keeps fleet actions, the schedule and excluded nodes (IR-369)", () => {
+    expect(dockSource).not.toMatch(/Wake-on-LAN · RJ45|Enable on all|enableWol|wolReadiness/);
+    for (const token of ["Fleet actions · Sparks", "Daily schedule · Sparks", 'v-for="n in excludedNodes"', "excludedText(n.reason)", "excludedText(n.excluded!)"]) {
+      expect(dockSource).toContain(token);
+    }
   });
 
   it("opens Power and Transfers in the same slot, one at a time", () => {
@@ -31,42 +35,6 @@ describe("top bar", () => {
     expect(dockSource).toContain('role="dialog" aria-label="Power"');
     expect(dockSource).toContain('aria-label="Close power panel"');
     expect(dockSource).toContain('role="alertdialog"');
-  });
-});
-
-describe("wake readiness", () => {
-  it("classifies ports and never shows unknown as off", () => {
-    expect(wolReadiness(ready)).toBe("ready");
-    expect(wolReadiness({ ...ready, wakeOn: "d" })).toBe("off");
-    expect(wolReadiness({ ...ready, persistent: false })).toBe("not-persistent");
-    expect(wolReadiness({ ...ready, persistent: null })).toBe("not-persistent");
-    expect(wolReadiness({ ...ready, supports: "pumb", wakeOn: "d" })).toBe("unsupported");
-    expect(wolReadiness(null)).toBe("unknown");
-    expect(wolReadiness(undefined)).toBe("unknown");
-  });
-
-  it("offers Enable only where the agent can fix it", () => {
-    const off = { ...ready, wakeOn: "d" };
-    expect(canEnable({ online: true, canSetWol: true, wol: off })).toBe(true);
-    expect(canEnable({ online: true, canSetWol: false, wol: off })).toBe(false);
-    expect(canEnable({ online: false, canSetWol: true, wol: off })).toBe(false);
-    expect(canEnable({ online: true, canSetWol: true, wol: ready })).toBe(false);
-    expect(canEnable({ online: true, canSetWol: true, wol: null })).toBe(false);
-  });
-
-  it("badges online enabled Sparks whose port is known and not ready", () => {
-    const node = (id: string, over: Partial<NodeInfo> = {}) => ({ id, kind: "spark", enabled: true, online: true, ...over }) as NodeInfo;
-    const snap = (wol: WolState | null) => ({ wol }) as unknown as HardwareSnapshot;
-    const nodes = [node("a"), node("b"), node("c"), node("d", { online: false }), node("e", { kind: "nas" }), node("f")];
-    const snaps = new Map([
-      ["a", snap({ ...ready, wakeOn: "d" })],
-      ["b", snap(ready)],
-      ["c", snap(null)],
-      ["d", snap({ ...ready, wakeOn: "d" })],
-      ["e", snap({ ...ready, wakeOn: "d" })],
-      ["f", snap({ ...ready, persistent: false })],
-    ]);
-    expect(notWakeReadyCount(nodes, snaps)).toBe(2);
   });
 });
 
@@ -105,7 +73,7 @@ describe("power API wrappers", () => {
   });
 
   it("surfaces the hub's error message", async () => {
-    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: "the node's agent is too old to enable Wake-on-LAN — update the agent", code: "too-old" }), { status: 409 })));
-    await expect(enableWol("a")).rejects.toThrow("too old to enable Wake-on-LAN");
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: "no Sparks to act on" }), { status: 409 })));
+    await expect(armFleetPower("shutdown")).rejects.toThrow("no Sparks to act on");
   });
 });

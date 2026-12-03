@@ -1,4 +1,4 @@
-import { isWolReady, type HardwareSnapshot, type NodeInfo, type PowerSchedule, type PowerScheduleState, type ScheduleNodeStatus, type WolState } from "@irori/core";
+import { type PowerSchedule, type PowerScheduleState, type ScheduleNodeStatus, type WolState } from "@irori/core";
 import type { JobLive } from "./jobs";
 import type { LlmLiveEntry } from "./live";
 
@@ -62,43 +62,6 @@ export async function armFleetPower(action: FleetAction): Promise<FleetArm> {
 export async function confirmFleetPower(action: FleetAction, confirmToken: string): Promise<FleetResult[]> {
   const res = await fetch(`/api/v1/fleet/power/${action}`, { ...JSON_POST, body: JSON.stringify({ confirmToken, origin: "web (Power panel)" }) });
   return (await jsonOrThrow<{ results: FleetResult[] }>(res)).results;
-}
-
-/** IR-354: enable Wake-on-LAN on one node; returns the state read back. */
-export async function enableWol(nodeId: string): Promise<WolState | null> {
-  const res = await fetch(`/api/v1/nodes/${encodeURIComponent(nodeId)}/wol`, { ...JSON_POST, body: "{}" });
-  return (await jsonOrThrow<{ wol: WolState | null }>(res)).wol;
-}
-
-export type WolReadiness = "ready" | "off" | "not-persistent" | "unsupported" | "unknown";
-
-/** One word for a port's Wake-on-LAN state; unknown is never shown as off. */
-export function wolReadiness(wol: WolState | null | undefined): WolReadiness {
-  if (wol === null || wol === undefined) return "unknown";
-  if (isWolReady(wol)) return "ready";
-  if (!wol.supports.includes("g")) return "unsupported";
-  if (!wol.wakeOn.includes("g")) return "off";
-  return "not-persistent";
-}
-
-/** Can the Enable button fix this node? */
-export function canEnable(n: Pick<FleetPowerNode, "online" | "canSetWol" | "wol">): boolean {
-  const r = wolReadiness(n.wol);
-  return n.online && n.canSetWol && (r === "off" || r === "not-persistent");
-}
-
-/**
- * The top-bar badge: online Sparks whose port is known and not wake-ready.
- * Live snapshots carry the reading, so the badge needs no extra request.
- */
-export function notWakeReadyCount(nodes: Iterable<NodeInfo>, snapshots: ReadonlyMap<string, HardwareSnapshot>): number {
-  let n = 0;
-  for (const node of nodes) {
-    if (node.kind !== "spark" || !node.enabled || !node.online) continue;
-    const r = wolReadiness(snapshots.get(node.id)?.wol);
-    if (r === "off" || r === "not-persistent") n += 1;
-  }
-  return n;
 }
 
 /** A live capture block counts as serving when it saw a request or one is in flight. */

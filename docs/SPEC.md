@@ -502,10 +502,12 @@ node**, with time ranges backed by rollups:
   dispatch; reboot only for agents reporting the capability) and WoL
   `POST /nodes/:id/wake` (magic packet to the typed or agent-reported RJ45
   MAC, /24 directed + global broadcast).
-- **Fleet power (IR-351, ADR-0030):** top-bar Power panel — WoL readiness
-  and enable, fleet shutdown/restart (`/fleet/power/:action`), and a daily
-  schedule that skips nodes with an inference request in the last 10 min
-  and powers Sparks back on with their ACPI wake timer.
+- **Fleet power (IR-351, ADR-0030):** top-bar Power panel — fleet
+  shutdown/restart (`/fleet/power/:action`) and a daily schedule that skips
+  nodes with an inference request in the last 10 min and powers Sparks back
+  on with their ACPI wake timer. Wake-on-LAN is API-only (`POST
+  /nodes/:id/wol`, `/wake`); the panel shows none (IR-369), as a magic packet
+  cannot wake a Spark from poweroff.
 - CPU (IRI-124): per-policy `cpufreq` `scaling_max_freq` ceiling — **not**
   `max_perf` on GB10 (accepted but re-derived). A cap is a **ceiling, not an
   operating point**: each policy receives `min(cap, cpuinfo_max_freq)`
