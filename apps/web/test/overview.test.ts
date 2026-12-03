@@ -91,13 +91,13 @@ describe("hero spark + peak", () => {
   });
 
   it("IR-235: the peak sub-label names its bucket granularity", () => {
-    expect(peakSubLabel("hour", 86.4)).toBe("peak hour 86");
-    expect(peakSubLabel("minute", 105.6)).toBe("peak minute 106");
-    expect(peakSubLabel("day", 45)).toBe("peak day 45");
+    expect(peakSubLabel("hour", 86.4)).toBe("peak 86 tok/s · 1h");
+    expect(peakSubLabel("minute", 105.6)).toBe("peak 106 tok/s · 1m");
+    expect(peakSubLabel("day", 45)).toBe("peak 45 tok/s · 1d");
   });
 
   it("IR-341: the live tier names the ring's actual coverage", () => {
-    expect(peakSubLabel("30m", 38, "last 6 m")).toBe("peak last 6 m 38");
+    expect(peakSubLabel("30m", 38, "last 6m")).toBe("peak 38 tok/s · last 6m");
   });
 
   it("IR-341: a fully covered ring keeps the granularity peak label", () => {
@@ -109,7 +109,7 @@ describe("hero spark + peak", () => {
       peak: { granularity: "30m", peak: 38, windowLabel: undefined },
       nowMs: 0,
     });
-    expect(tiles.decodeSub).toBe("peak 30 m 38");
+    expect(tiles.decodeSub).toBe("peak 38 tok/s · 30m");
   });
 
   it("charts decode and prefill as two series with independent zero-floored scales", () => {
@@ -138,7 +138,7 @@ describe("hero spark + peak", () => {
       { t: 2, decodeTps: 40, prefillTps: 65600, queueRunning: null, queueWaiting: null, kvCachePct: null, ttftP95Ms: null, samples: 1 },
       { t: 3, decodeTps: 12, prefillTps: 30000, queueRunning: null, queueWaiting: null, kvCachePct: null, ttftP95Ms: null, samples: 1 },
     ];
-    const chart = heroSpark(FAST, "last 30 m");
+    const chart = heroSpark(FAST, "last 30m");
     // Per-series 0-floored domains (IR-110): decode spans the full plot height
     // instead of the 40/65600 ≈ 0.06 % it filled on IR-331's shared scale.
     expect(chart.series[0]?.scale).toEqual({ min: 0, max: 40 });
@@ -156,14 +156,14 @@ describe("coverageLabel", () => {
   const pts = (coveredMs: number): Array<{ t: number }> => [{ t: 0 }, { t: coveredMs }];
 
   it("IR-341: names the ring's actual coverage when it is younger than the window", () => {
-    expect(coverageLabel(pts(330_000), 1_800_000)).toBe("last 6 m"); // 5.5 m → ceil 6
-    expect(coverageLabel(pts(1_740_000), 1_800_000)).toBe("last 29 m");
-    expect(coverageLabel([{ t: 5 }], 1_800_000)).toBe("last 1 m"); // single sample
+    expect(coverageLabel(pts(330_000), 1_800_000)).toBe("last 6m"); // 5.5 m → ceil 6
+    expect(coverageLabel(pts(1_740_000), 1_800_000)).toBe("last 29m");
+    expect(coverageLabel([{ t: 5 }], 1_800_000)).toBe("last 1m"); // single sample
   });
 
   it("keeps the tier label when the window is fully covered", () => {
-    expect(coverageLabel(pts(1_800_000), 1_800_000)).toBe("last 30 m");
-    expect(coverageLabel(pts(1_798_000), 1_800_000)).toBe("last 30 m"); // within one 2 s sample
+    expect(coverageLabel(pts(1_800_000), 1_800_000)).toBe("last 30m");
+    expect(coverageLabel(pts(1_798_000), 1_800_000)).toBe("last 30m"); // within one 2 s sample
   });
 });
 
@@ -405,8 +405,8 @@ describe("OverviewView source pins", () => {
   it("IR-341: the live tier names the ring's actual coverage, not the tier", () => {
     expect(OVERVIEW_SRC).toContain("coverageLabel(points, 1_800_000)");
     expect(OVERVIEW_SRC).toContain("heroSpark(points, coverage)");
-    expect(OVERVIEW_SRC).toContain('coverage === "last 30 m" ? undefined : coverage');
-    expect(OVERVIEW_SRC).not.toContain('heroSpark(points, "last 30 m")');
+    expect(OVERVIEW_SRC).toContain('coverage === "last 30m" ? undefined : coverage');
+    expect(OVERVIEW_SRC).not.toContain('heroSpark(points, "last 30m")');
   });
 
   it("hero head is title + one mono meta line, chips only when degraded (IR-127)", () => {
@@ -441,13 +441,18 @@ describe("OverviewView source pins", () => {
     expect(OVERVIEW_SRC).not.toContain("@media (max-width: 900px)"); // superseded by the tier store
   });
 
-  it("fleet temps strip renders above the heroes on small only; hottest joins the page head (IR-129)", () => {
-    const tempsIdx = OVERVIEW_SRC.indexOf('class="card tempscard');
-    const heroesIdx = OVERVIEW_SRC.indexOf('class="hero-grid section-gap"');
-    expect(tempsIdx).toBeGreaterThan(-1);
-    expect(tempsIdx).toBeLessThan(heroesIdx); // ordered above the serving cards
-    expect(OVERVIEW_SRC).toContain('html[data-tier="medium"] .tempscard'); // small-tier only
-    expect(OVERVIEW_SRC).toContain("— OFFLINE");
+  it("hero tiles hide on null data and pin the working state (IR-344/346)", () => {
+    expect(OVERVIEW_SRC).toContain('v-if="tilesFor(p).queue !== null"');
+    expect(OVERVIEW_SRC).toContain("tilesFor(p).prefill === null && tilesFor(p).prefillBusy");
+    expect(OVERVIEW_SRC).toContain('tilesFor(p).prefillBusy ? "working"');
+    expect(OVERVIEW_SRC).toContain('count === 3) return "statgrid statgrid--3"');
+  });
+
+  it("has no fleet-temps card on any tier; the page head keeps the hottest summary (IR-348)", () => {
+    expect(OVERVIEW_SRC).not.toContain('class="card tempscard');
+    expect(OVERVIEW_SRC).not.toContain("tempsbody");
+    expect(OVERVIEW_SRC).not.toContain("tempitem");
+    expect(OVERVIEW_SRC).not.toContain("— OFFLINE");
     expect(OVERVIEW_SRC).toContain("hottest <span"); // page-head token on every tier
     expect(OVERVIEW_SRC).toContain("fleetTemps(");
   });

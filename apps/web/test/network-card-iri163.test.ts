@@ -106,7 +106,9 @@ describe("NetworkCard", () => {
     expect(text).toContain("DGX-2 → DGX-1 1.0 Gb/s");
     expect(text).toContain("2/2 lanes up");
     expect(w.findAll(".nettile")).toHaveLength(4);
-    expect(text).not.toContain("NAS");
+    // IR-347: the tooltip copy is now in the a11y tree (visually hidden), so
+    // assert on the ring's own tiles — the NAS never gets a tile.
+    expect(w.findAll(".nettile").map((n) => n.text()).join(" ")).not.toContain("NAS");
     w.unmount();
   });
 

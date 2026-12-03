@@ -74,12 +74,13 @@ describe("hero tile sources (IR-327)", () => {
     const t = tiles({ hero: ENGINE_HERO, engineMetrics: true, live: LIVE, captured: CAPTURED, peak: { granularity: "hour", peak: 168 } });
     expect(t.source).toBe("engine");
     expect(t.decode).toBe(65);
-    expect(t.decodeSub).toBe("peak hour 168");
-    expect(t.queue).toBe("2 · 1");
-    expect(t.queueSub).toBe("running · waiting");
+    expect(t.decodeSub).toBe("peak 168 tok/s · 1h");
+    expect(t.queue).toBe("2");
+    expect(t.queueSub).toBe("1 waiting");
     expect(t.kvPct).toBe(32);
     expect(t.ttftSub).toBe("E2E 900 ms");
     expect(t.showItl).toBe(true);
+    expect(t.latencyLabel).toBe("ITL p95");
     expect(t.prefillSub).toBe("cache hit 40%");
   });
 
@@ -98,12 +99,12 @@ describe("hero tile sources (IR-327)", () => {
     expect(t.ttft).toBe(24430);
     expect(t.ttftLabel).toBe("TTFT mean");
     expect(t.ttftSub).toBe("mean · engine");
-    expect(t.queueSub).toBe("running · waiting · gate · wait 490 ms");
+    expect(t.queueSub).toBe("1 waiting · gate · wait 490 ms");
     expect(t.showTtft).toBe(true);
   });
 
   it("names a 30 m peak without calling it an hour", () => {
-    expect(peakSubLabel("30m", 168)).toBe("peak 30 m 168");
+    expect(peakSubLabel("30m", 168)).toBe("peak 168 tok/s · 30m");
   });
 
   it("the live block drives the tiles with aggregate primary", () => {
@@ -119,6 +120,8 @@ describe("hero tile sources (IR-327)", () => {
     expect(t.ttftSub).toBe("p50 400 ms · p95 900 ms · n 9");
     expect(t.kvPct).toBeNull();
     expect(t.showItl).toBe(false);
+    expect(t.prefillBusy).toBe(true);
+    expect(t.latencyLabel).toBe("ITL");
   });
 
   it("an idle proxy block is not a source — the card stays '—'", () => {
@@ -136,6 +139,7 @@ describe("hero tile sources (IR-327)", () => {
     expect(t.ttftSub).toBe("p50 300 ms · p95 450 ms · n 27");
     expect(t.queue).toBeNull();
     expect(t.prefill).toBeNull();
+    expect(t.prefillBusy).toBe(true);
   });
 
   it("no data at all renders '—' everywhere", () => {
@@ -143,6 +147,60 @@ describe("hero tile sources (IR-327)", () => {
     expect(t.source).toBe("none");
     expect([t.decode, t.prefill, t.queue, t.kvPct, t.ttft]).toEqual([null, null, null, null, null]);
     expect(t.showTtft).toBe(false);
+    expect(t.showItl).toBe(false);
+    expect(t.prefillBusy).toBe(false);
+    expect(t.latencyLabel).toBe("ITL");
+  });
+
+  it("IR-350: capacity renders running / slots and free slots in the sub-label", () => {
+    const t = tiles({ hero: { ...ENGINE_HERO, queueRunning: 3, queueWaiting: 1, queueCapacity: 8 }, engineMetrics: true });
+    expect(t.queue).toBe("3 / 8");
+    expect(t.queueSub).toBe("1 waiting · 5 slots free");
+  });
+
+  it("IR-350: without capacity the value is the bare running count", () => {
+    const t = tiles({ hero: { ...ENGINE_HERO, queueRunning: 3, queueWaiting: 0 }, engineMetrics: true });
+    expect(t.queue).toBe("3");
+    expect(t.queueSub).toBe("running");
+  });
+
+  it("IR-349: a summary-only engine surfaces TPOT mean, never p95 under a mean label", () => {
+    const t = tiles({ hero: { ...ENGINE_HERO, itlP95Ms: null, tpotMeanMs: 43.4 }, engineMetrics: true });
+    expect(t.showItl).toBe(true);
+    expect(t.itl).toBe(43.4);
+    expect(t.latencyLabel).toBe("TPOT mean");
+  });
+
+  it("IR-349: no per-token latency hides the tile", () => {
+    const t = tiles({ hero: { ...ENGINE_HERO, itlP95Ms: null, tpotMeanMs: null }, engineMetrics: true });
+    expect(t.showItl).toBe(false);
+  });
+
+  it("IR-346: busy with no prefill rate is a working state", () => {
+    const t = tiles({ hero: { ...NO_METRICS, queueRunning: 2 }, engineMetrics: true });
+    expect(t.prefill).toBeNull();
+    expect(t.prefillBusy).toBe(true);
+  });
+
+  it("IR-346: an idle engine without a prefill rate is not busy", () => {
+    const t = tiles({ hero: { ...NO_METRICS, queueRunning: 0 }, engineMetrics: true });
+    expect(t.prefillBusy).toBe(false);
+  });
+
+  it("IR-345: null KV and null queue leave their tiles empty of data", () => {
+    const t = tiles({ hero: { ...ENGINE_HERO, kvCachePct: null, queueRunning: null, queueWaiting: null }, engineMetrics: true });
+    expect(t.kvPct).toBeNull();
+    expect(t.queue).toBeNull();
+  });
+
+  it("IR-344: a waiting-only reading hides the queue tile", () => {
+    const t = tiles({ hero: { ...ENGINE_HERO, queueRunning: null, queueWaiting: 3 }, engineMetrics: true });
+    expect(t.queue).toBeNull();
+  });
+
+  it("IR-344: a zero wait is not called out", () => {
+    const t = tiles({ hero: { ...ENGINE_HERO, queueWaiting: 0, queueWaitMs: 0 }, engineMetrics: true });
+    expect(t.queueSub).toBe("running");
   });
 });
 

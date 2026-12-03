@@ -296,6 +296,9 @@ html[data-tier="small"] .bs-perf .bs-perf__sep--model { display: none; }
 /* IRI-155: a focusable tip (tabindex) shows its text on keyboard focus too. */
 .tip:focus-visible::after { display: block; }
 .tip:focus-visible { color: var(--fg); }
+/* IR-347: right-column tooltips open leftwards so the box never crosses the
+   viewport edge on phones. */
+.tip--end::after { left: auto; right: 0; }
 
 /* ── Buttons ───────────────────────────────────────────────────────── */
 /* v1.1: ink action (44px), quiet secondary = transparent + inset rule-2 ring,

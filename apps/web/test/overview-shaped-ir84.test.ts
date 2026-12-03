@@ -80,7 +80,7 @@ describe("OverviewView shaped tier", () => {
     const text = w.text();
     expect(text).toContain("GLM-Flash-TP2-MIIA");
     expect(text).toContain("2 serving"); // hero card + detected engine card
-    expect(text).toContain("KV cache");
+    expect(text).not.toContain("KV cache"); // IR-345: null KV renders no tile
     expect(text).toContain("baseline cached"); // updates card renders the served baseline
     expect(text).toContain("44 W"); // fleet now = live snapshot math (gpu + base overhead)
     expect(text).toContain("Energy · 24 h"); // the power card is pinned to 24 h
