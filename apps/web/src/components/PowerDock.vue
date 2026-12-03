@@ -4,9 +4,7 @@ import { live } from "../live";
 import {
   armFleetPower,
   busyReason,
-  canEnable,
   confirmFleetPower,
-  enableWol,
   excludedText,
   fetchFleetPower,
   fetchPowerSchedule,
@@ -15,17 +13,16 @@ import {
   SCHEDULE_STATUS_TEXT,
   type ScheduleView,
   outcomeLabel,
-  wolReadiness,
   type FleetAction,
   type FleetArm,
   type FleetPowerNode,
   type FleetResult,
-  type WolReadiness,
 } from "../power";
 
-/** IR-357: the top-bar Power panel (TransfersDock idiom) — Wake-on-LAN
- *  readiness per Spark, and fleet-wide shutdown / restart armed in two
- *  steps that list the exact nodes the hub will act on. */
+/** IR-357: the top-bar Power panel (TransfersDock idiom) — fleet-wide
+ *  shutdown / restart armed in two steps that list the exact nodes the hub
+ *  will act on, and the daily schedule (IR-360). IR-369: no Wake-on-LAN
+ *  section — a magic packet cannot wake a Spark from poweroff (IR-352). */
 const emit = defineEmits<{ close: [] }>();
 
 const nodes = ref<FleetPowerNode[]>([]);
@@ -92,54 +89,7 @@ const lastRun = computed(() => {
   return Object.entries(st.nodes).map(([id, n]) => ({ id, ...n }));
 });
 const schedulable = computed(() => nodes.value.filter((n) => n.excluded === null));
-
-/** The live snapshot's reading wins over the panel's last fetch. */
-function wolOf(n: FleetPowerNode): FleetPowerNode["wol"] {
-  const snap = live.snapshots.get(n.id);
-  return snap?.wol === undefined ? n.wol : snap.wol;
-}
-function readiness(n: FleetPowerNode): WolReadiness {
-  return wolReadiness(wolOf(n));
-}
-const READINESS_TEXT: Record<WolReadiness, string> = {
-  ready: "ready",
-  off: "off",
-  "not-persistent": "lost on reboot",
-  unsupported: "not supported",
-  unknown: "unknown",
-};
-function readinessChip(r: WolReadiness): string {
-  return r === "ready" ? "chip--ok" : r === "unknown" ? "" : "chip--warn";
-}
-function portText(n: FleetPowerNode): string {
-  const w = wolOf(n);
-  return w === null ? (n.online ? "no readable RJ45 port" : "offline") : `${w.iface} · ${w.mac} · wake-on ${w.wakeOn || "—"}`;
-}
-
-const enabling = ref<Set<string>>(new Set());
-const enableErrors = ref<Record<string, string>>({});
-const fixable = computed(() => nodes.value.filter((n) => canEnable({ ...n, wol: wolOf(n) })));
-
-async function enableOne(n: FleetPowerNode): Promise<void> {
-  if (enabling.value.has(n.id)) return;
-  enabling.value = new Set([...enabling.value, n.id]);
-  const errors = { ...enableErrors.value };
-  delete errors[n.id];
-  enableErrors.value = errors;
-  try {
-    const wol = await enableWol(n.id);
-    nodes.value = nodes.value.map((x) => (x.id === n.id ? { ...x, wol } : x));
-  } catch (err) {
-    enableErrors.value = { ...enableErrors.value, [n.id]: err instanceof Error ? err.message : String(err) };
-  } finally {
-    const next = new Set(enabling.value);
-    next.delete(n.id);
-    enabling.value = next;
-  }
-}
-async function enableAll(): Promise<void> {
-  for (const n of fixable.value) await enableOne(n);
-}
+const excludedNodes = computed(() => nodes.value.filter((n) => n.excluded !== null));
 
 // ─── Fleet actions (IR-356) ─────────────────────────────────────────────────
 
@@ -200,39 +150,8 @@ function warningFor(n: FleetArm["nodes"][number], action: FleetAction): string |
     <div class="dock-body">
       <p v-if="loadError !== null" class="banner banner--warn" style="margin: 10px 14px">{{ loadError }}</p>
 
-      <div class="xsub">
-        <span class="label">Wake-on-LAN · RJ45</span>
-      </div>
-      <div v-for="n in nodes" :key="n.id" class="dockrow">
-        <div class="dockrow-top">
-          <span class="chip" :class="readinessChip(readiness(n))" style="flex: none">{{ READINESS_TEXT[readiness(n)] }}</span>
-          <span class="xmodel">{{ n.name }}</span>
-          <button
-            v-if="canEnable({ ...n, wol: wolOf(n) })"
-            class="btn btn--secondary btn--sm"
-            :disabled="enabling.has(n.id)"
-            :aria-label="`Enable Wake-on-LAN on ${n.name}`"
-            @click="enableOne(n)"
-          >{{ enabling.has(n.id) ? "working…" : "Enable" }}</button>
-          <span
-            v-else-if="n.online && !n.canSetWol && (readiness(n) === 'off' || readiness(n) === 'not-persistent')"
-            class="stat__sub faint"
-            title="This node's agent predates Wake-on-LAN control"
-          >update agent</span>
-        </div>
-        <div class="dockrow-route">{{ portText(n) }}<template v-if="n.excluded !== null"> · {{ excludedText(n.excluded) }}</template></div>
-        <p v-if="enableErrors[n.id]" class="stat__sub" style="margin: 4px 0 0; color: var(--thread-ink)">{{ enableErrors[n.id] }}</p>
-      </div>
-      <p v-if="nodes.length === 0 && loadError === null" class="dockrow dockrow-empty">no Sparks registered</p>
-      <div v-if="fixable.length > 1" class="dockrow">
-        <button class="btn btn--secondary btn--sm" :disabled="enabling.size > 0" @click="enableAll">Enable on all ({{ fixable.length }})</button>
-      </div>
-      <p class="stat__sub faint dockrow-note">
-        A DGX Spark does not power on from a magic packet once it is fully off (IR-352). The daily schedule powers Sparks on
-        with their own ACPI wake timer instead; Wake-on-LAN still helps hosts that honour it.
-      </p>
-
       <div class="xsub"><span class="label">Fleet actions · Sparks</span></div>
+      <p v-if="nodes.length === 0 && loadError === null" class="dockrow dockrow-empty">no Sparks registered</p>
       <div class="dockrow">
         <div class="row" style="gap: 8px">
           <button class="btn btn--secondary btn--sm" :disabled="actionBusy || armed !== null" @click="arm('shutdown')">Shut down all…</button>
@@ -294,6 +213,7 @@ function warningFor(n: FleetArm["nodes"][number], action: FleetAction): string |
               <span v-if="draft.wakeAt !== '' && !n.canTimedWake" class="warn"> — no power-on: {{ n.online ? "no wake timer on this node or agent too old" : "offline" }}</span>
             </label>
           </li>
+          <li v-for="n in excludedNodes" :key="n.id" class="faint"><span class="mono">{{ n.name }}</span> — {{ excludedText(n.excluded!) }}</li>
         </ul>
         <p v-if="scheduleError !== null" class="stat__sub" style="margin: 4px 0; color: var(--thread-ink)">{{ scheduleError }}</p>
         <div class="row" style="justify-content: space-between; gap: 8px">
@@ -362,10 +282,6 @@ function warningFor(n: FleetArm["nodes"][number], action: FleetAction): string |
   color: var(--faint);
   font-family: var(--font-mono);
   font-size: 12px;
-}
-.dockrow-note {
-  padding: 8px 14px;
-  margin: 0;
 }
 .dockrow-top {
   display: flex;

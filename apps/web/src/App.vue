@@ -16,7 +16,6 @@ import HubSettingsModal from "./components/HubSettingsModal.vue";
 import TelemetryDrawer from "./components/TelemetryDrawer.vue";
 import TransfersDock from "./components/TransfersDock.vue";
 import PowerDock from "./components/PowerDock.vue";
-import { notWakeReadyCount } from "./power";
 import BsIcon from "./components/BsIcon.vue";
 import NodeModal from "./components/NodeModal.vue";
 import { parseHash, chatsHash, usageHash, type Route } from "./router";
@@ -124,8 +123,6 @@ const telemetryOpen = ref(false);
 const transfersOpen = ref(false);
 /** IR-357: the Power dock (same slot as Transfers — opening one closes the other). */
 const powerOpen = ref(false);
-/** IR-357: online Sparks whose RJ45 port is known and not wake-ready. */
-const notWakeReady = computed(() => notWakeReadyCount(live.nodes.values(), live.snapshots));
 const activeTransfers = computed(() => {
   let n = 0;
   for (const job of live.jobs.values()) {
@@ -306,7 +303,7 @@ onUnmounted(() => {
             <span class="bs-perf__sep">·</span>
             {{ wattsText ?? "—" }}
           </a>
-          <button class="btn btn--secondary btn--sm" aria-label="Open power" :title="notWakeReady > 0 ? `${notWakeReady} Spark${notWakeReady === 1 ? '' : 's'} not wake-ready` : 'Power'" @click="powerOpen = true; transfersOpen = false">Power<span v-if="notWakeReady > 0" class="countbub countbub--warn">{{ notWakeReady }}</span></button>
+          <button class="btn btn--secondary btn--sm" aria-label="Open power" title="Power" @click="powerOpen = true; transfersOpen = false">Power</button>
           <button class="btn btn--secondary btn--sm" aria-label="Open transfers" @click="transfersOpen = true; powerOpen = false">Transfers<span v-if="activeTransfers > 0" class="countbub">{{ activeTransfers }}</span></button>
           <button class="btn btn--secondary btn--sm" aria-label="Open live telemetry" @click="telemetryOpen = true">Telemetry</button>
           <button class="iconbtn" aria-label="Hub settings" title="Hub settings" @click="hubSettingsOpen = true">

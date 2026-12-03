@@ -47,6 +47,19 @@ All notable changes to Irori are recorded here. Format follows
   head's hottest summary and the node cards' own GPU/CPU readings already
   carry the same data; the strip was a duplicate card above the fold.
 
+## [0.15.1] — 2026-12-03
+
+### Changed
+
+- **The Power panel no longer shows Wake-on-LAN** (IR-369). A magic packet
+  cannot wake a DGX Spark from poweroff (IR-352), so the per-Spark
+  Wake-on-LAN rows, **Enable** / **Enable on all** and the not-wake-ready
+  badge on the Power button are gone. The panel keeps **Shut down all**,
+  **Restart all** and the daily schedule, which powers Sparks on with their
+  ACPI wake timer. Nodes left out of fleet actions (the hub's own machine,
+  unresolved host names) are now listed in the schedule section. The
+  Wake-on-LAN API routes and agent reporting are unchanged.
+
 ## [0.15.0] — 2026-12-02
 
 ### Added
