@@ -64,6 +64,21 @@ Database: PostgreSQL on the Proxmox pgsql server **10.0.0.136** (role/db
 persisted on the VM itself. Boot migrations apply automatically and are
 advisory-locked (ADR-0002).
 
+### Settings page probe (IR-362)
+
+Settings is a client-rendered page; `curl` only proves the SPA shell. Probe
+it in a browser against the deployed dev hub:
+
+1. Open `http://<dev-hub>/#/settings` at 1568×1026 and 1280×720.
+2. Expect the `Settings` h1, the section rail, and no horizontal document
+   scroll (`document.documentElement.scrollWidth <= document.documentElement.clientWidth`).
+3. Open Costs and Alert webhooks; the URL becomes `#/settings/costs` /
+   `#/settings/webhooks`, and the browser Back button returns to the previous
+   section.
+4. Save one section and confirm the audit entry (`settings.*.put`).
+
+Record the viewport sizes and the result in the deploy evidence.
+
 ### Ops notes
 
 - Rollback: the previous image ID is saved to `/tmp/irori-dev.prev`; a failed

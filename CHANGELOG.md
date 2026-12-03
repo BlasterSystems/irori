@@ -6,6 +6,25 @@ All notable changes to Irori are recorded here. Format follows
 
 ## [Unreleased]
 
+## [0.15.0] — 2026-12-03
+
+### Added
+
+- **Settings is a page** (IR-362, IR-363–IR-367). The topbar gear opens
+  `#/settings` with a section rail — Hub access, Snapshot cadence, Costs,
+  Alert webhooks — and deep links (`#/settings/costs`, `#/settings/webhooks`).
+  The page uses the app's normal scroll; the clipped modal is gone. The old
+  Usage "Configure pricing" links now land on the settings page instead of
+  falling back to Overview.
+- **Alert webhook rows scale** (IR-365). Rules render as two-line rows with
+  one editor open at a time, a two-step Clear (the URL is never echoed back),
+  and a "Show all" disclosure beyond eight rules.
+
+### Changed
+
+- **Cost currencies are independent** (IR-366). Energy and token cost each
+  save their own currency; changing one section no longer relabels the other.
+
 ## [0.14.0] — 2026-12-02
 
 ### Changed

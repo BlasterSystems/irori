@@ -138,6 +138,9 @@ guarantees callers rely on, kept current when behavior changes. Last updated
 
 ## Hub settings — global HF token (IRI-019, ADR-0009)
 
+UI: the settings page at `#/settings` hosts this token, snapshot cadence,
+costs, and alert webhooks (IR-362). The endpoints below are unchanged.
+
 - `GET /api/v1/settings/hf-token` → `{configured: boolean}` — **presence
   only**; the token itself never appears in any response body. `503` while
   the DB is degraded.
