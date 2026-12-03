@@ -6,7 +6,7 @@ All notable changes to Irori are recorded here. Format follows
 
 ## [Unreleased]
 
-## [0.16.0] — 2026-12-03
+## [0.17.0] — 2026-12-03
 
 ### Added
 
@@ -46,6 +46,25 @@ All notable changes to Irori are recorded here. Format follows
 - **The phone-only Fleet temperatures strip is removed** (IR-348). The page
   head's hottest summary and the node cards' own GPU/CPU readings already
   carry the same data; the strip was a duplicate card above the fold.
+
+## [0.16.0] — 2026-12-03
+
+### Added
+
+- **Settings is a page** (IR-362, IR-363–IR-367). The topbar gear opens
+  `#/settings` with a section rail — Hub access, Snapshot cadence, Timezone,
+  Costs, Alert webhooks — and deep links (`#/settings/costs`,
+  `#/settings/webhooks`). The page uses the app's normal scroll; the clipped
+  modal is gone. The old Usage "Configure pricing" links now land on the
+  settings page instead of falling back to Overview.
+- **Alert webhook rows scale** (IR-365). Rules render as two-line rows with
+  one editor open at a time, a two-step Clear (the URL is never echoed back),
+  and a "Show all" disclosure beyond eight rules.
+
+### Changed
+
+- **Cost currencies are independent** (IR-366). Energy and token cost each
+  save their own currency; changing one section no longer relabels the other.
 
 ## [0.15.1] — 2026-12-03
 

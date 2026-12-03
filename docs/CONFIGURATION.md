@@ -20,7 +20,7 @@ whenever `DATABASE_URL` is set (ADR-0002):
 | `AUDIT_KEEP_DAYS` | `365` | Durable audit-log retention (IRI-077); the event journal keeps a fixed 90 d |
 | `LOG_KEEP_DAYS` | `30` | Durable log retention for rows below `warn` (IRI-078) |
 | `LOG_WARN_KEEP_DAYS` | `180` | Durable log retention for `warn`+ rows (IRI-078) |
-| `CADENCE_MS` | `2000` | Snapshot cadence handed to agents (bounded 1–60 s); the persisted hub setting (hub settings modal) overrides it and is live-pushed via config-update |
+| `CADENCE_MS` | `2000` | Snapshot cadence handed to agents (bounded 1–60 s); the persisted setting (settings page) overrides it and is live-pushed via config-update |
 | `HUB_DISK_PATH` | `/` | Filesystem the hub disk gauge watches for the `hub_disk_pct` health rule (IR-201); in the deployed container this is the container root. The gauge runs once per 30 s sweep, never per request |
 | `IRORI_STATIC_DIR` | `apps/web/dist` | Served web assets |
 | `IRORI_AGENT_ARTIFACTS_DIR` | bundled | Served agent installer/unit/bundle (ADR-0007) |
@@ -139,20 +139,27 @@ engine's own configuration as before, and keep sending it from your clients.
 If `ENCRYPTION_KEY` changes, stored tokens can no longer be read; re-enter
 them in each setup.
 
-### Hub settings (runtime, IRI-019)
+### Hub settings (runtime, IRI-019, IR-362)
 
-The global HF token is defined in the UI (topbar gear → Hub settings; the
-v1.1 shell moved the gear from the retired footer into the topbar chrome —
-epic IR-214) or via
-`PUT /api/v1/settings/hf-token` (`{ "hfToken": "hf_…" }` sets, `null`
+Settings are a page at `#/settings`, not a modal. The topbar gear links to
+it; the section rail carries Hub access, Snapshot cadence, Costs, and Alert
+webhooks, each with its own deep link (`#/settings/hub`,
+`#/settings/cadence`, `#/settings/costs`, `#/settings/webhooks`), and the
+audit log link opens the settings-filtered audit view. The page uses the
+app's normal document scroll, so no dialog height contract can clip it.
+
+The global HF token is defined there (or via
+`PUT /api/v1/settings/hf-token` — `{ "hfToken": "hf_…" }` sets, `null`
 clears). It lives in the `settings` table, is pushed to online agents via
 `config-update` (offline agents pick it up on their next hello), and always
 wins over the agent's `IRORI_HF_TOKEN`. `GET /api/v1/settings/hf-token` is
 presence-only — the token itself never appears in a response body. The token
 is always optional; when unset, modelctl runs without `HF_TOKEN` and the
-quants listing sends no Authorization header. The modal's fields (HF token,
-snapshot cadence, energy cost, token cost) are unchanged by the v1.1
-restyle — only the surface (underline fields, ink actions) moved.
+quants listing sends no Authorization header.
+
+The energy and token cost sections keep independent currencies: changing
+one section's currency never rewrites the other's stored value, and each
+section saves its currency with its prices.
 
 ### Network settings (runtime, ADR-0021)
 
@@ -172,12 +179,15 @@ A `PUT` re-sends `config-update` to every online agent. Link tests also
 install `iperf3` and `perftest` on demand (apt, no parameters); there is no
 setting for the listener ports (iperf3 5201–5210, perftest 18515–18524).
 
-### Alarm webhooks (runtime, IR-241)
+### Alert webhooks (runtime, IR-241, IR-365)
 
-Per-rule push alarms live in the same surface (topbar gear → Hub settings →
-Alarm webhooks): each health rule takes an optional webhook URL via the
-existing `PUT /api/v1/health/rules/:id` (`{ "webhookUrl": "https://…" }`
-sets, `null` clears; any other PUT body fields are optional partial patches).
+Per-rule push alarms live in the settings page (`#/settings/webhooks`): each
+health rule takes an optional webhook URL via the existing
+`PUT /api/v1/health/rules/:id` (`{ "webhookUrl": "https://…" }` sets, `null`
+clears; any other PUT body fields are optional partial patches). The list
+uses two-line rows (name and channel state on line one, state and actions on
+line two), one editor at a time, and a two-step Clear because the URL is
+never echoed back. Rules beyond eight collapse behind a "Show all" control.
 The URL is stored encrypted in `secrets` (`health:webhook:<ruleId>`) with an
 `alert_channels` row — the wire form `GET /api/v1/health/rules` exposes only
 a boolean `hasWebhook`, never the URL. On a rule transition the hub POSTs

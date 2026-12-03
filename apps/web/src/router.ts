@@ -1,9 +1,12 @@
+import { parseSettingsSection, type SettingsSection } from "./settings-data";
+
 /**
  * Tiny hash router: "#/node/:id" for the node drill-down, "#/models" for the
- * Models v2 page, "#/serve" for serving orchestration, everything else is the
- * fleet overview. vue-router is deliberately not used (M1 constraint).
+ * Models v2 page, "#/serve" for serving orchestration, "#/settings" for the
+ * settings page, everything else is the fleet overview. vue-router is
+ * deliberately not used (M1 constraint).
  */
-export type Route = { view: "overview" } | { view: "node"; id: string } | { view: "models" } | { view: "serve"; recipeJob?: string | null } | { view: "benchmarks" } | { view: "analytics" } | { view: "usage" } | { view: "chats" } | { view: "audit" } | { view: "logs" } | { view: "community" };
+export type Route = { view: "overview" } | { view: "node"; id: string } | { view: "models" } | { view: "serve"; recipeJob?: string | null } | { view: "benchmarks" } | { view: "analytics" } | { view: "usage" } | { view: "chats" } | { view: "audit" } | { view: "logs" } | { view: "community" } | { view: "settings"; section: SettingsSection };
 
 export function parseHash(hash: string): Route {
   const h = hash.startsWith("#") ? hash.slice(1) : hash;
@@ -19,6 +22,11 @@ export function parseHash(hash: string): Route {
     }
   }
   if (h === "/community") return { view: "community" };
+  // IR-362: settings is a page, not a modal; #/settings/<section> is the
+  // deep-link form. Unknown sections fall back to the hub section.
+  if (h === "/settings" || h.startsWith("/settings/") || h.startsWith("/settings?")) {
+    return { view: "settings", section: parseSettingsSection(h) };
+  }
   if (h === "/models") return { view: "models" };
   if (h === "/serve") return { view: "serve" };
   // IRI-082: a settled recipe install deep-links into the wizard pre-filled.

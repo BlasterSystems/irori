@@ -471,7 +471,7 @@ node**, with time ranges backed by rollups:
   Reads: `GET /api/v1/usage/cost?groupBy=model|client|setup|day|node` returns
   `{totalMinor, currency, rows}` consistent with the underlying buckets; the
   Overview token-cost preview and per-model tables read the same engine.
-  Minor-unit integer math (no floats), one shared currency (settings).
+  Minor-unit integer math (no floats); each cost section stores its own currency (settings).
 - **Token macro views (IRI-040/IR-118, inside the tokens lens):** fleet tiles
   (total = generated + input, generated, input, cache, cache hit % =
   cache / input), a By-cluster/node totals table folded from the series, and
