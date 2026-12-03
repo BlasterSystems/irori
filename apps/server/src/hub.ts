@@ -18,12 +18,15 @@ import {
   type ClocksGetResultMsg,
   type ClocksSetResultMsg,
   type NodeShutdownAckMsg,
+  type NodeRebootAckMsg,
+  type WolSetResultMsg,
   type ScannedModel,
   type TransferProgress,
   type UsageRequest,
   type NetRatesMsg,
 } from "@irori/core";
 import { randomUUID } from "node:crypto";
+import type { ActivityTracker } from "./activity.js";
 import type { NodeStore } from "@irori/db";
 import type { LlmStore } from "./llm-store.js";
 import { nodeLlmAssignments } from "./llm-store.js";
@@ -126,6 +129,10 @@ export interface AgentHubDeps {
   getNetConfig?: (nodeId: string) => Promise<{ netProbeIntervalS: number; netPeers: Array<{ iface: string; ip: string }> }>;
   /** IRI-164 (ADR-0021): a live fabric-rate frame; the lease manager decides whether it is forwarded. */
   onNetRates?: (nodeId: string, msg: NetRatesMsg) => void;
+  /** IR-360: the inference-activity guard's tracker (fed from llm / llm-live frames). */
+  activity?: ActivityTracker;
+  /** IR-353: the snapshot carried the node's RJ45 Wake-on-LAN reading. */
+  onWolReport?: (nodeId: string, iface: string, mac: string) => void;
   /**
    * IR-189: fired once per authenticated hello, after the socket is registered
    * and the config-update is sent. The clock-cap service re-applies any stored
@@ -174,7 +181,17 @@ export interface AgentHub {
    *  leaves that side untouched. */
   setClocks(nodeId: string, caps: ClockCaps, persist?: boolean): Promise<ClocksSetResultMsg | null>;
   /** IRI-068: armed node shutdown; the agent acks, then powers off after graceS. */
-  shutdownNode(nodeId: string, graceS: number, origin: string): Promise<NodeShutdownAckMsg | null>;
+  shutdownNode(nodeId: string, graceS: number, origin: string, wakeInS?: number): Promise<NodeShutdownAckMsg | null>;
+  /** IR-360: the node's agent can arm an ACPI wake timer before a shutdown. */
+  supportsTimedWake(nodeId: string): boolean;
+  /** IR-355: armed node reboot; only for agents whose hello set `reboot`. */
+  rebootNode(nodeId: string, graceS: number, origin: string): Promise<NodeRebootAckMsg | null>;
+  /** IR-355: the node's live agent handles `node-reboot`. */
+  supportsReboot(nodeId: string): boolean;
+  /** IR-354: enable Wake-on-LAN on the node's RJ45 port; null = offline, no capability, or no reply. */
+  setWol(nodeId: string): Promise<WolSetResultMsg | null>;
+  /** IR-354: the node's live agent handles `wol-set`. */
+  supportsWolSet(nodeId: string): boolean;
   stop(): void;
 }
 
@@ -206,6 +223,9 @@ export function createAgentHub(deps: AgentHubDeps): AgentHub {
   const scopeCapableNodes = new Set<string>();
   const scriptArgsNodes = new Set<string>();
   const provenanceNodes = new Set<string>();
+  const rebootNodes = new Set<string>();
+  const wolSetNodes = new Set<string>();
+  const timedWakeNodes = new Set<string>();
   const nodeSockets = new Map<string, WebSocket>();
   const lastMarkedAt = new Map<string, number>();
   const pending: Array<{ nodeId: string; kind: "snapshot" | "llm" | "job-done" | "bench-done"; payload: unknown }> = [];
@@ -304,7 +324,7 @@ export function createAgentHub(deps: AgentHubDeps): AgentHub {
 
   // IRI-067/068: clocks + shutdown request/response — keyed `${nodeId}:${requestId}` (uuids
   // cannot collide, so a hub-wide map is safe across reconnects).
-  const clocksPending = new Map<string, { resolve: (frame: ClocksGetResultMsg | ClocksSetResultMsg | NodeShutdownAckMsg) => void; timer: NodeJS.Timeout }>();
+  const clocksPending = new Map<string, { resolve: (frame: ClocksGetResultMsg | ClocksSetResultMsg | NodeShutdownAckMsg | NodeRebootAckMsg | WolSetResultMsg) => void; timer: NodeJS.Timeout }>();
 
   wss.on("connection", (ws: WebSocket, req: IncomingMessage) => {
     let nodeId: string | null = null;
@@ -381,6 +401,12 @@ export function createAgentHub(deps: AgentHubDeps): AgentHub {
         else scriptArgsNodes.delete(id);
         if (msg.provenance === true) provenanceNodes.add(id);
         else provenanceNodes.delete(id);
+        if (msg.reboot === true) rebootNodes.add(id);
+        else rebootNodes.delete(id);
+        if (msg.wolSet === true) wolSetNodes.add(id);
+        else wolSetNodes.delete(id);
+        if (msg.timedWake === true) timedWakeNodes.add(id);
+        else timedWakeNodes.delete(id);
         // IRI-012: settle any in-flight agent-update from the fresh version.
         // markSeen is throttled, so this hook is the only unthrottled spot.
         if (deps.jobEvents?.onHello) void deps.jobEvents.onHello(id, msg.agentVersion).catch(() => {});
@@ -410,6 +436,7 @@ export function createAgentHub(deps: AgentHubDeps): AgentHub {
         const prev = deps.rings.latest(currentId);
         deps.rings.push(currentId, snapshot);
         deps.sse.send({ type: "snapshot", serverTimeMs: Date.now(), nodeId: currentId, snapshot });
+        if (snapshot.wol !== null && snapshot.wol !== undefined) deps.onWolReport?.(currentId, snapshot.wol.iface, snapshot.wol.mac);
         // IRI-013: GPU throttle-reason set changes become feed events
         // (e.g. "HW Slowdown" appearing, then clearing) without any new
         // agent surface — computed from consecutive snapshots.
@@ -428,6 +455,7 @@ export function createAgentHub(deps: AgentHubDeps): AgentHub {
       if (msg.type === "llm") {
         const entry: LlmRingEntry = { serverTimeMs: Date.now(), ports: msg.ports };
         deps.rings.pushLlm(currentId, entry);
+        deps.activity?.noteProbe(currentId, msg.ports);
         deps.sse.send({ type: "llm", serverTimeMs: entry.serverTimeMs, nodeId: currentId, ports: msg.ports });
         const payload = { schemaVersion: msg.schemaVersion, agentVersion: msg.agentVersion, ports: msg.ports };
         try {
@@ -442,6 +470,7 @@ export function createAgentHub(deps: AgentHubDeps): AgentHub {
         // IR-326: ephemeral — SSE only, never a ring, the journal or storage
         // (FEED_EXCLUDED); the capture proxy's own ring is the history.
         deps.sse.send({ type: "llm-live", serverTimeMs: Date.now(), nodeId: currentId, ports: msg.ports });
+        deps.activity?.noteLive(currentId, msg.ports);
         return;
       }
 
@@ -493,7 +522,7 @@ export function createAgentHub(deps: AgentHubDeps): AgentHub {
       log.debug(`agentServerFrame ${parsed.data.type} from ${nodeId}`);
       const currentId: string = nodeId;
       const frame = parsed.data;
-      if (frame.type === "clocks-get-result" || frame.type === "clocks-set-result" || frame.type === "node-shutdown-ack") {
+      if (frame.type === "clocks-get-result" || frame.type === "clocks-set-result" || frame.type === "node-shutdown-ack" || frame.type === "node-reboot-ack" || frame.type === "wol-set-result") {
         // IRI-067: resolve the matching pending request; a reply after the
         // caller timed out is dropped (the map entry is already gone).
         const key = `${currentId}:${frame.id}`;
@@ -635,6 +664,9 @@ export function createAgentHub(deps: AgentHubDeps): AgentHub {
     isScopeCapable: (nodeId) => scopeCapableNodes.has(nodeId),
     supportsScriptArgs: (nodeId) => scriptArgsNodes.has(nodeId),
     supportsProvenance: (nodeId) => provenanceNodes.has(nodeId),
+    supportsReboot: (nodeId) => rebootNodes.has(nodeId),
+    supportsWolSet: (nodeId) => wolSetNodes.has(nodeId),
+    supportsTimedWake: (nodeId) => timedWakeNodes.has(nodeId),
     sendToNode(nodeId, msg) {
       const ws = nodeSockets.get(nodeId);
       if (ws === undefined || ws.readyState !== WebSocket.OPEN) return false;
@@ -685,7 +717,10 @@ export function createAgentHub(deps: AgentHubDeps): AgentHub {
       });
       return reply;
     },
-    async shutdownNode(nodeId, graceS, origin) {
+    async shutdownNode(nodeId, graceS, origin, wakeInS) {
+      if (wakeInS !== undefined && !timedWakeNodes.has(nodeId)) {
+        return { type: "node-shutdown-ack", id: randomUUID(), ok: false, error: "the node's agent cannot arm a wake timer — not shut down" };
+      }
       // IRI-068: fire-and-ack — the agent acks BEFORE the grace poweroff.
       const id = randomUUID();
       const ws = nodeSockets.get(nodeId);
@@ -696,9 +731,45 @@ export function createAgentHub(deps: AgentHubDeps): AgentHub {
           resolve(null);
         }, 8000);
         clocksPending.set(`${nodeId}:${id}`, { resolve: (f) => resolve(f as NodeShutdownAckMsg), timer });
-        ws.send(JSON.stringify({ type: "node-shutdown", id, graceS, origin }));
+        // IR-360: wakeInS only to agents that announced the timer (an older
+        // agent would drop it and power off with no wake). A caller that asks
+        // for a wake the agent cannot arm is refused, never silently downgraded.
+        const wake = wakeInS !== undefined ? { wakeInS } : {};
+        ws.send(JSON.stringify({ type: "node-shutdown", id, graceS, origin, ...wake }));
       });
       return reply;
+    },
+    async rebootNode(nodeId, graceS, origin) {
+      // IR-355: same fire-and-ack as the shutdown. Never sent to an agent
+      // without the capability: it would drop the frame (no harm), but the
+      // caller must say "too old" instead of waiting for a timeout.
+      if (!rebootNodes.has(nodeId)) return null;
+      const id = randomUUID();
+      const ws = nodeSockets.get(nodeId);
+      if (ws === undefined || ws.readyState !== WebSocket.OPEN) return null;
+      return new Promise<NodeRebootAckMsg | null>((resolve) => {
+        const timer = setTimeout(() => {
+          clocksPending.delete(`${nodeId}:${id}`);
+          resolve(null);
+        }, 8000);
+        clocksPending.set(`${nodeId}:${id}`, { resolve: (f) => resolve(f as NodeRebootAckMsg), timer });
+        ws.send(JSON.stringify({ type: "node-reboot", id, graceS, origin }));
+      });
+    },
+    async setWol(nodeId) {
+      if (!wolSetNodes.has(nodeId)) return null;
+      const id = randomUUID();
+      const ws = nodeSockets.get(nodeId);
+      if (ws === undefined || ws.readyState !== WebSocket.OPEN) return null;
+      return new Promise<WolSetResultMsg | null>((resolve) => {
+        // ethtool + nmcli + a read-back: allow more than the clocks timeout.
+        const timer = setTimeout(() => {
+          clocksPending.delete(`${nodeId}:${id}`);
+          resolve(null);
+        }, 20_000);
+        clocksPending.set(`${nodeId}:${id}`, { resolve: (f) => resolve(f as WolSetResultMsg), timer });
+        ws.send(JSON.stringify({ type: "wol-set", id }));
+      });
     },
     stop() {
       clearInterval(flushTimer);

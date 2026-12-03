@@ -7,6 +7,7 @@
 export const SETTINGS_SECTIONS = [
   { id: "hub", label: "Hub access" },
   { id: "cadence", label: "Snapshot cadence" },
+  { id: "timezone", label: "Timezone" },
   { id: "costs", label: "Costs" },
   { id: "webhooks", label: "Alert webhooks" },
 ] as const;
@@ -14,7 +15,7 @@ export const SETTINGS_SECTIONS = [
 export type SettingsSection = (typeof SETTINGS_SECTIONS)[number]["id"];
 
 export function isSettingsSection(value: string | undefined | null): value is SettingsSection {
-  return value === "hub" || value === "cadence" || value === "costs" || value === "webhooks";
+  return value === "hub" || value === "cadence" || value === "timezone" || value === "costs" || value === "webhooks";
 }
 
 /** Parse `#/settings` or `#/settings/<section>`; anything else is the hub. */

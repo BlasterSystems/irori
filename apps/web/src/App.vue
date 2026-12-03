@@ -15,6 +15,7 @@ import LogsView from "./components/LogsView.vue";
 import SettingsView from "./components/SettingsView.vue";
 import TelemetryDrawer from "./components/TelemetryDrawer.vue";
 import TransfersDock from "./components/TransfersDock.vue";
+import PowerDock from "./components/PowerDock.vue";
 import BsIcon from "./components/BsIcon.vue";
 import NodeModal from "./components/NodeModal.vue";
 import { parseHash, chatsHash, usageHash, type Route } from "./router";
@@ -117,6 +118,8 @@ const telemetryOpen = ref(false);
 
 /** IR-131 shape B: the cross-page transfers dock. */
 const transfersOpen = ref(false);
+/** IR-357: the Power dock (same slot as Transfers — opening one closes the other). */
+const powerOpen = ref(false);
 const activeTransfers = computed(() => {
   let n = 0;
   for (const job of live.jobs.values()) {
@@ -297,7 +300,8 @@ onUnmounted(() => {
             <span class="bs-perf__sep">·</span>
             {{ wattsText ?? "—" }}
           </a>
-          <button class="btn btn--secondary btn--sm" aria-label="Open transfers" @click="transfersOpen = true">Transfers<span v-if="activeTransfers > 0" class="countbub">{{ activeTransfers }}</span></button>
+          <button class="btn btn--secondary btn--sm" aria-label="Open power" title="Power" @click="powerOpen = true; transfersOpen = false">Power</button>
+          <button class="btn btn--secondary btn--sm" aria-label="Open transfers" @click="transfersOpen = true; powerOpen = false">Transfers<span v-if="activeTransfers > 0" class="countbub">{{ activeTransfers }}</span></button>
           <button class="btn btn--secondary btn--sm" aria-label="Open live telemetry" @click="telemetryOpen = true">Telemetry</button>
           <a class="iconbtn" href="#/settings" aria-label="Hub settings" title="Hub settings">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33 1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82 1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
@@ -348,6 +352,7 @@ onUnmounted(() => {
 
   <TelemetryDrawer v-if="telemetryOpen" @close="telemetryOpen = false" />
   <TransfersDock v-if="transfersOpen" @close="transfersOpen = false" />
+  <PowerDock v-if="powerOpen" @close="powerOpen = false" />
   <NodeModal v-if="addNodeOpen" mode="create" @close="addNodeOpen = false" />
 </template>
 

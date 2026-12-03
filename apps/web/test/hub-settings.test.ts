@@ -2,6 +2,7 @@ import { expect, it } from "vitest";
 import appSource from "../src/App.vue?raw";
 import pageSource from "../src/components/SettingsView.vue?raw";
 import hubSource from "../src/components/settings/HubAccessSection.vue?raw";
+import timezoneSource from "../src/components/settings/TimezoneSection.vue?raw";
 
 /**
  * IR-362: the gear is a link to the settings page; the old modal is gone.
@@ -39,4 +40,10 @@ it("HubAccessSection keeps the token write-only and tri-state", () => {
   // Write-only: the input binds only the local ref — no server-derived value.
   expect(hubSource).toContain('v-model="token"');
   expect(hubSource).not.toMatch(/:value="(token|configured)/);
+});
+
+it("TimezoneSection edits the hub timezone, defaulting to UTC (IR-359)", () => {
+  for (const token of ["Timezone", 'list="hub-timezone-options"', "putHubTimezone", "fetchHubTimezone", "Save timezone", '["UTC",']) {
+    expect(timezoneSource).toContain(token);
+  }
 });

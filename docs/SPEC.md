@@ -497,9 +497,17 @@ node**, with time ranges backed by rollups:
   stores the cap on the node; a persistent cap re-applies at boot via the
   `irori-gpu-clock-cap.service` oneshot (removed on clear; foreign units with
   the same name are refused).
-- **Power (IRI-068):** armed two-step `POST /nodes/:id/shutdown` (10 s grace,
-  origin logged, audited before dispatch) and WoL `POST /nodes/:id/wake`
-  (magic packet to the stored `wolMac`, /24 directed + global broadcast).
+- **Power (IRI-068, IR-351):** armed two-step `POST /nodes/:id/shutdown` and
+  `POST /nodes/:id/reboot` (10 s grace, origin logged, audited before
+  dispatch; reboot only for agents reporting the capability) and WoL
+  `POST /nodes/:id/wake` (magic packet to the typed or agent-reported RJ45
+  MAC, /24 directed + global broadcast).
+- **Fleet power (IR-351, ADR-0030):** top-bar Power panel — fleet
+  shutdown/restart (`/fleet/power/:action`) and a daily schedule that skips
+  nodes with an inference request in the last 10 min and powers Sparks back
+  on with their ACPI wake timer. Wake-on-LAN is API-only (`POST
+  /nodes/:id/wol`, `/wake`); the panel shows none (IR-369), as a magic packet
+  cannot wake a Spark from poweroff.
 - CPU (IRI-124): per-policy `cpufreq` `scaling_max_freq` ceiling — **not**
   `max_perf` on GB10 (accepted but re-derived). A cap is a **ceiling, not an
   operating point**: each policy receives `min(cap, cpuinfo_max_freq)`
@@ -678,7 +686,7 @@ reported in every snapshot; upgrade = re-run install.
 | Audit & journal | `GET /api/v1/audit?range=&actor=&domain=&targetId=&q=&cursor=&limit=` (durable mutation record, IRI-077), `GET /api/v1/events/journal?range=&type=&nodeId=&limit=&cursor=` (restart-surviving SSE frames, IRI-077) |
 | Logs | `GET /api/v1/logs?nodeId=&setupId=&runId=&jobId=&scope=&source=&level=&q=&range=&limit=&cursor=&after=` + `GET /api/v1/logs/summary` (durable structured record behind the rings, IRI-078) |
 | Clocks | `GET /api/v1/nodes/:id/clocks`, `POST /api/v1/nodes/:id/clocks` |
-| Power | `POST /api/v1/nodes/:id/shutdown` (armed two-step), `POST /api/v1/nodes/:id/wake` (WoL), `PUT /api/v1/nodes/:id/clock-cap` (IRI-068) |
+| Power | `POST /api/v1/nodes/:id/shutdown` and `/reboot` (armed two-step), `POST /api/v1/nodes/:id/wake` (WoL), `PUT /api/v1/nodes/:id/clock-cap` (IRI-068) |
 | Health & metrics | `GET /api/v1/health/{rules,findings,thresholds}`, `PUT /api/v1/health/rules/:id`, `GET/PUT /api/v1/settings/metrics`, `GET /api/v1/metrics` (Prometheus, IRI-069) |
 | Efficiency | `GET /api/v1/analytics/efficiency?range=&groupBy=node\|model` (Wh/ktok read-time join, NAS excluded, IRI-073) |
 | Meta | `GET /healthz`, `GET /api/v1/version`, `GET /api/v1/settings`, `PUT /api/v1/settings`, `GET/PUT /api/v1/settings/hf-token` (global HF token, ADR-0009), `GET/PUT /api/v1/settings/cadence-ms` (snapshot cadence, IR-87), `GET/PUT /api/v1/settings/energy-cost` + `/token-cost` (cost settings, IRI-025), `GET/PUT /api/v1/settings/modelctl-pin` (modelctl pin + auto-provisioning, IR-105), WS `/agent-ws` |

@@ -7,6 +7,7 @@ describe("settings routes", () => {
     expect(parseSettingsSection("#/settings/")).toBe("hub");
     expect(parseSettingsSection("#/settings/hub")).toBe("hub");
     expect(parseSettingsSection("#/settings/cadence")).toBe("cadence");
+    expect(parseSettingsSection("#/settings/timezone")).toBe("timezone");
     expect(parseSettingsSection("#/settings/costs")).toBe("costs");
     expect(parseSettingsSection("#/settings/webhooks")).toBe("webhooks");
     expect(parseSettingsSection("#/settings/unknown")).toBe("hub");
@@ -15,7 +16,7 @@ describe("settings routes", () => {
   });
 
   it("round-trips the canonical hash", () => {
-    for (const section of ["hub", "cadence", "costs", "webhooks"] as const) {
+    for (const section of ["hub", "cadence", "timezone", "costs", "webhooks"] as const) {
       expect(parseSettingsSection(settingsHash(section))).toBe(section);
     }
   });

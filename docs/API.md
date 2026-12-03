@@ -480,12 +480,15 @@ costs, and alert webhooks (IR-362). The endpoints below are unchanged.
   `usage_buckets` stamps.
 - `GET /api/v1/settings/token-cost` / `PUT …/token-cost` (`{input, cached,
   output, currency}` — €/Mtok per class) — the global default price.
+- `GET /api/v1/settings/timezone` / `PUT …/timezone` (`{timezone}`) — IR-359
+  hub-wide IANA timezone, `UTC` when unset; `400` for a name `Intl` does not
+  know. The daily power schedule reads its times in this zone.
 - `GET /api/v1/settings/model-prices` / `PUT …/model-prices` (`{pattern,
   input, cached, output, currency}`) / `DELETE …/model-prices/:pattern` —
   per-model overrides; exact match beats the longest glob prefix beats the
   default. Writes re-price stamped buckets via the resumable backfill.
 
-## Power actions (IRI-068)
+## Power actions (IRI-068, IR-351)
 
 - `POST /api/v1/nodes/:id/shutdown` — two-step armed confirm (node-delete
   idiom). Step 1 (empty body) arms: `{armed, confirmToken, expiresAt}` (60 s).
@@ -494,10 +497,66 @@ costs, and alert webhooks (IR-362). The endpoints below are unchanged.
   `node-shutdown` to the agent: it logs the origin, acks, and powers off after
   a 10 s grace (`systemctl poweroff`). The audit row is written before
   dispatch; the dispatch never rides an SSE-reconnect path.
+- `POST /api/v1/nodes/:id/reboot` (IR-355) — same two-step armed confirm as
+  the shutdown, with its own tokens (a shutdown token cannot confirm a
+  reboot). Dispatches `node-reboot`; the agent acks, then runs
+  `systemctl reboot` after the 10 s grace. Errors carry a `code`:
+  `409 too-old` when the node's agent does not report the `reboot`
+  capability (it is never sent a shutdown instead), `504 offline`,
+  `502 failed`.
+- `GET /api/v1/fleet/power` (IR-357) — the Power panel's view: enabled
+  Sparks as `{nodes: [{id, name, online, canReboot, canSetWol, wol,
+  excluded}]}`; `wol` is the latest snapshot's RJ45 reading (null =
+  unknown), `excluded` is `"hub-host"` for the node the hub runs on or
+  `"unresolved"` for a host name that does not resolve. Since IR-369 the
+  panel uses only the capabilities and `excluded`.
+- `GET /api/v1/power/schedule` / `PUT …/power/schedule` (IR-360, ADR-0030) —
+  the daily power schedule `{enabled, shutdownAt, wakeAt, nodeIds}` (times
+  `HH:MM` in the hub timezone, `wakeAt` null = stay off; off by default).
+  `GET` returns `{schedule, state, timezone, next}`: `state` is the last
+  run (`runDate`, per node `status` among `pending`, `busy`, `shutdown`,
+  `shutdown-no-wake`, `offline`, `skipped-busy`, `failed`), `next` the next
+  shutdown and power-on instants (null while off). `PUT` answers `400` for
+  malformed times, an enabled schedule with no Spark, or equal times;
+  audited as `power.schedule.put`. A node is skipped while it served an
+  inference request in the last 10 min, or belongs to a running setup with
+  such a member (retried every 5 min for 2 h). Saving inside today's window
+  marks today done. Scheduled shutdowns audit as `node.shutdown.schedule`.
+  The power-on arms the node's ACPI wake timer before the shutdown
+  (`node-shutdown.wakeInS`, agents reporting `timedWake` only); the agent
+  stays up if the timer does not arm. Decisions emit `power` SSE events.
+  Serving restore (IR-361): before a scheduled shutdown or a fleet
+  **restart**, the hub records the Irori setups starting or running on the
+  affected nodes (`power.restore`) and starts them again once every node
+  they span has said hello since and the row no longer claims to be
+  running. Records expire after 24 h; a manual shutdown records nothing.
+- `POST /api/v1/fleet/power/:action` (IR-356; `shutdown` | `reboot`) — the
+  same two-step armed confirm, for the fleet. Step 1 (`{nodeIds?}`) returns
+  `{armed, confirmToken, expiresAt, nodes: [{id, name, online, canReboot}],
+  excluded: [{id, name, reason: "hub-host" | "unresolved"}]}`. Targets are
+  enabled Sparks only (narrowed by `nodeIds`), minus the node the hub itself
+  runs on (loopback host incl. `127.0.1.1`, one of the hub's own addresses,
+  or listed in `IRORI_HUB_NODES`) and any node whose host name does not
+  resolve. The token is bound to that exact list: a node added before the confirm is not
+  included. Step 2 (`{confirmToken, origin?}`) dispatches to every listed
+  node in parallel and returns `{graceS, results: [{id, name, status,
+  error}]}` with `status` one of `scheduled`, `offline`, `too-old`,
+  `failed`. `409` for a stale, reused or other-action token, or when no
+  Spark is left. One audit row for the fleet action and one per node
+  (`node.shutdown.fleet` / `node.reboot.fleet`).
+- `POST /api/v1/nodes/:id/wol` (IR-354) — turn magic-packet Wake-on-LAN on
+  for the node's RJ45 port: the agent runs `ethtool -s <port> wol g` and
+  persists it (NetworkManager `802-3-ethernet.wake-on-lan magic` when NM
+  manages the port, else `/etc/udev/rules.d/70-irori-wol.rules`), then reads
+  the state back. `200 {ok, wol}`; `409 too-old` (agent without the
+  `wolSet` capability), `504 offline`, `502 failed` with the read-back
+  `wol`. Audited.
 - `POST /api/v1/nodes/:id/wake` — Wake-on-LAN: magic packet to the node's
-  `/24` directed broadcast (derived from `host`) plus the global broadcast,
-  using the stored `wolMac` (or `{mac}` in the body). `400` when neither
-  exists.
+  `/24` directed broadcast (derived from `host`) plus the global broadcast.
+  The target MAC is `{mac}` in the body, else the typed `wolMac` (an
+  override), else the RJ45 MAC the node's agent reported (IR-353, kept
+  across hub restarts). `400` when none exists. On DGX Spark (GB10) a magic
+  packet does not wake a node from poweroff (IR-352).
 - `PUT /api/v1/nodes/:id/clock-cap`
   (`{capMHz?: number|null, cpuCapMHz?: number|null, persistent?}`) — applies
   GPU and CPU clock caps through the agent (IRI-067/IRI-124 clocks verb).

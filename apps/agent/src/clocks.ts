@@ -193,10 +193,19 @@ export async function persistClockCap(capMHz: number | null, unitDir = SYSTEMD_U
  * origin before scheduling (IRI-077 companion evidence on the hub side).
  */
 export function scheduleNodeShutdown(graceS: number, origin: string, log: (line: string) => void): void {
-  log(`node shutdown armed by ${origin} — powering off in ${graceS}s`);
+  schedulePowerAction("poweroff", graceS, origin, log);
+}
+
+/** IR-355: same flow as the shutdown, ending in `systemctl reboot`. */
+export function scheduleNodeReboot(graceS: number, origin: string, log: (line: string) => void): void {
+  schedulePowerAction("reboot", graceS, origin, log);
+}
+
+function schedulePowerAction(action: "poweroff" | "reboot", graceS: number, origin: string, log: (line: string) => void): void {
+  log(`node ${action === "poweroff" ? "shutdown" : "reboot"} armed by ${origin} — ${action === "poweroff" ? "powering off" : "rebooting"} in ${graceS}s`);
   setTimeout(() => {
-    void execFileAsync("systemctl", ["poweroff"], { timeout: 30_000 }).catch((err: unknown) => {
-      log(`poweroff failed: ${err instanceof Error ? err.message : String(err)}`);
+    void execFileAsync("systemctl", [action], { timeout: 30_000 }).catch((err: unknown) => {
+      log(`${action} failed: ${err instanceof Error ? err.message : String(err)}`);
     });
   }, graceS * 1000);
 }

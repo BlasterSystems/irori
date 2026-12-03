@@ -4,6 +4,7 @@ import { benchProgressMsgSchema, benchDoneMsgSchema } from "./bench.js";
 import { usageBatchMsgSchema, bodyRetentionSchema } from "./usage.js";
 import { logBatchMsgSchema } from "./logs.js";
 import { scriptArgsSchema } from "./setups.js";
+import { wolStateSchema } from "./snapshot.js";
 
 /** Server → agent: run one job (one active per node enforced by the server). */
 export const jobRequestMsgSchema = z.object({
@@ -239,6 +240,10 @@ export const nodeShutdownMsgSchema = z.object({
   id: z.string().uuid(),
   graceS: z.number().int().positive().max(300),
   origin: z.string().min(1).max(200),
+  /** IR-360 (ADR-0030): arm the node's ACPI wake timer for this many seconds
+   *  before powering off; the agent powers off only if the timer armed. Sent
+   *  only to agents whose hello reports `timedWake`. */
+  wakeInS: z.number().int().min(60).max(7 * 86_400).optional(),
 });
 
 /** Agent → server: shutdown frame accepted (the poweroff follows the grace). */
@@ -247,6 +252,41 @@ export const nodeShutdownAckMsgSchema = z.object({
   id: z.string().uuid(),
   ok: z.boolean(),
   error: z.string().nullable().default(null),
+});
+
+/** IR-355: server → agent: reboot the node (armed confirm checked hub-side).
+ *  A separate frame type on purpose: an agent older than IR-355 drops it as
+ *  unrecognized, while a `reboot` flag added to node-shutdown would be
+ *  stripped by its schema and the node would power off instead. */
+export const nodeRebootMsgSchema = z.object({
+  type: z.literal("node-reboot"),
+  id: z.string().uuid(),
+  graceS: z.number().int().positive().max(300),
+  origin: z.string().min(1).max(200),
+});
+
+/** IR-355: agent → server: reboot frame accepted (the reboot follows the grace). */
+export const nodeRebootAckMsgSchema = z.object({
+  type: z.literal("node-reboot-ack"),
+  id: z.string().uuid(),
+  ok: z.boolean(),
+  error: z.string().nullable().default(null),
+});
+
+/** IR-354: server → agent: turn magic-packet Wake-on-LAN on for the RJ45
+ *  port now and across reboots (NetworkManager, else Irori's udev rule). */
+export const wolSetMsgSchema = z.object({
+  type: z.literal("wol-set"),
+  id: z.string().uuid(),
+});
+
+/** IR-354: agent → server: outcome plus the port's state read back after. */
+export const wolSetResultMsgSchema = z.object({
+  type: z.literal("wol-set-result"),
+  id: z.string().uuid(),
+  ok: z.boolean(),
+  error: z.string().max(500).nullable().default(null),
+  wol: wolStateSchema.nullable().default(null),
 });
 
 /** Agent → server: cap application outcome. */
@@ -273,6 +313,8 @@ export const agentServerMsgSchema = z.discriminatedUnion("type", [
   clocksGetResultMsgSchema,
   clocksSetResultMsgSchema,
   nodeShutdownAckMsgSchema,
+  nodeRebootAckMsgSchema,
+  wolSetResultMsgSchema,
 ]);
 
 export type ClocksGetMsg = z.infer<typeof clocksGetMsgSchema>;
@@ -284,6 +326,10 @@ export type ClocksSetMsg = z.infer<typeof clocksSetMsgSchema>;
 export type ClocksSetResultMsg = z.infer<typeof clocksSetResultMsgSchema>;
 export type NodeShutdownMsg = z.infer<typeof nodeShutdownMsgSchema>;
 export type NodeShutdownAckMsg = z.infer<typeof nodeShutdownAckMsgSchema>;
+export type NodeRebootMsg = z.infer<typeof nodeRebootMsgSchema>;
+export type NodeRebootAckMsg = z.infer<typeof nodeRebootAckMsgSchema>;
+export type WolSetMsg = z.infer<typeof wolSetMsgSchema>;
+export type WolSetResultMsg = z.infer<typeof wolSetResultMsgSchema>;
 export type AgentServerMsg = z.infer<typeof agentServerMsgSchema>;
 export type JobRequestMsg = z.infer<typeof jobRequestMsgSchema>;
 export type JobCancelMsg = z.infer<typeof jobCancelMsgSchema>;

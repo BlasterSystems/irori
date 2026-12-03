@@ -31,7 +31,7 @@ export const nodeInfoSchema = z.object({
   nasRoot: z.string().nullable().default(null),
   /** IR-101: cache owner for transfers; null = the agent's own user (root). */
   cacheUser: z.string().regex(CACHE_USER_PATTERN).nullable().default(null),
-  /** IRI-068: Wake-on-LAN target MAC (aa:bb:cc:dd:ee:ff); null = cannot wake. */
+  /** IRI-068: Wake-on-LAN target MAC override; null = use the RJ45 MAC the agent reports (IR-353). */
   wolMac: z.string().regex(/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i).nullable().default(null),
   /** IRI-068: GPU clock cap in MHz applied on the node; null = uncapped. */
   gpuClockCapMHz: z.number().int().min(300).max(4000).nullable().default(null),

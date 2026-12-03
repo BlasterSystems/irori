@@ -25,6 +25,7 @@ whenever `DATABASE_URL` is set (ADR-0002):
 | `IRORI_STATIC_DIR` | `apps/web/dist` | Served web assets |
 | `IRORI_AGENT_ARTIFACTS_DIR` | bundled | Served agent installer/unit/bundle (ADR-0007) |
 | `IRORI_GIT_TAG` | none | Deployed git tag surfaced in the version footer |
+| `IRORI_HUB_NODES` | none | Comma-separated node ids or names the hub itself runs on (IR-351). Fleet shutdown/restart and the daily power schedule never act on them. Set it when the hub runs in a container on a Spark: detection from inside a container cannot see the host. Without it, a node whose host is loopback, one of the hub's own addresses, or does not resolve is left out. |
 
 ## Agent
 

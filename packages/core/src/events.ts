@@ -187,6 +187,17 @@ export const healthEventSchema = z.object({
   summary: z.string(),
 });
 
+/** IR-360/361 (ADR-0030): a power-schedule or serving-restore decision for a
+ *  node — a feed line and a journal row; the state itself is REST. */
+export const powerEventSchema = z.object({
+  type: z.literal("power"),
+  serverTimeMs: z.number(),
+  nodeId: z.string().uuid().nullable(),
+  kind: z.enum(["schedule-shutdown", "schedule-busy", "schedule-skipped", "schedule-offline", "schedule-failed", "restore-started", "restore-failed"]),
+  summary: z.string().max(500),
+});
+export type PowerEvent = z.infer<typeof powerEventSchema>;
+
 export const sseEventSchema = z.discriminatedUnion("type", [
   snapshotEventSchema,
   nodeStatusEventSchema,
@@ -205,6 +216,7 @@ export const sseEventSchema = z.discriminatedUnion("type", [
   usageEventSchema,
   logUpdateEventSchema,
   healthEventSchema,
+  powerEventSchema,
   // IRI-164 (ADR-0021): live fabric rates (never journaled).
   netRatesEventSchema,
   // IRI-166: a link test started, advanced or finished (journaled).

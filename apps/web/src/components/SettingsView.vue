@@ -4,6 +4,7 @@ import { auditDomainHash } from "../audit-data";
 import { SETTINGS_SECTIONS, settingsHash, type SettingsSection } from "../settings-data";
 import HubAccessSection from "./settings/HubAccessSection.vue";
 import CadenceSection from "./settings/CadenceSection.vue";
+import TimezoneSection from "./settings/TimezoneSection.vue";
 import CostsSection from "./settings/CostsSection.vue";
 import WebhooksSection from "./settings/WebhooksSection.vue";
 
@@ -76,6 +77,7 @@ onBeforeUnmount(() => {
       <div class="settings-pane">
         <HubAccessSection v-if="section === 'hub'" />
         <CadenceSection v-else-if="section === 'cadence'" />
+        <TimezoneSection v-else-if="section === 'timezone'" />
         <CostsSection v-else-if="section === 'costs'" />
         <WebhooksSection v-else />
       </div>

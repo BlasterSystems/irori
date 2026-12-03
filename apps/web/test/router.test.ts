@@ -29,6 +29,7 @@ describe("parseHash", () => {
     expect(parseHash("#/settings")).toEqual({ view: "settings", section: "hub" });
     expect(parseHash("#/settings/hub")).toEqual({ view: "settings", section: "hub" });
     expect(parseHash("#/settings/cadence")).toEqual({ view: "settings", section: "cadence" });
+    expect(parseHash("#/settings/timezone")).toEqual({ view: "settings", section: "timezone" });
     expect(parseHash("#/settings/costs")).toEqual({ view: "settings", section: "costs" });
     expect(parseHash("#/settings/webhooks")).toEqual({ view: "settings", section: "webhooks" });
     // Unknown sections fall back to the hub rather than the Overview.

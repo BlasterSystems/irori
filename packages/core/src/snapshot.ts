@@ -31,6 +31,27 @@ export type GpuSnapshot = z.infer<typeof gpuSnapshotSchema>;
 export const networkKindSchema = z.enum(["fabric", "lan", "virtual"]);
 export type NetworkKind = z.infer<typeof networkKindSchema>;
 
+/**
+ * IR-353: Wake-on-LAN state of the RJ45 port (ethtool `Supports Wake-on` /
+ * `Wake-on` mode letters). `persistent` = the magic-packet mode survives a
+ * reboot (NetworkManager `wake-on-lan` includes magic, or Irori's udev rule
+ * is installed); null when the agent cannot tell.
+ */
+export const wolStateSchema = z.object({
+  iface: z.string().min(1).max(15),
+  mac: z.string().regex(/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/),
+  supports: z.string().regex(/^[pumbgsfd]*$/).max(8),
+  wakeOn: z.string().regex(/^[pumbgsfd]*$/).max(8),
+  persistent: z.boolean().nullable(),
+  sampledAtMs: z.number(),
+});
+export type WolState = z.infer<typeof wolStateSchema>;
+
+/** IR-353: the node will wake on a magic packet now and after a reboot. */
+export function isWolReady(w: WolState | null | undefined): boolean {
+  return w !== null && w !== undefined && w.wakeOn.includes("g") && w.persistent === true;
+}
+
 /** IRI-161: RDMA port facts from /sys/class/infiniband/<dev>/ports/<n>. */
 export const rdmaPortSchema = z.object({
   device: z.string(),
@@ -180,6 +201,12 @@ export const hardwareSnapshotSchema = z.object({
     .default(null),
   load1: z.number().nonnegative().optional(),
   uptimeS: z.number().nonnegative().optional(),
+  /**
+   * IR-353: Wake-on-LAN state of the node's RJ45 port, read with ethtool on a
+   * slow cadence. Absent = an agent older than IR-353; null = the agent could
+   * not tell (no ethtool, no wired LAN port, or the read failed).
+   */
+  wol: wolStateSchema.nullable().optional(),
 });
 
 export type HardwareSnapshot = z.infer<typeof hardwareSnapshotSchema>;
