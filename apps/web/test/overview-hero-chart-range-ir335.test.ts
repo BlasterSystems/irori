@@ -24,6 +24,10 @@ describe("heroChartSourceLine", () => {
     expect(heroChartSourceLine("live", "engine", "30m", "30m")).toBe("tok/s · last 30m · engine · 2 s samples");
   });
 
+  it("IR-341: names the ring's actual coverage when it is younger than the window", () => {
+    expect(heroChartSourceLine("live", "engine", "30m", "30m", "last 6m")).toBe("tok/s · last 6m · engine · 2 s samples");
+  });
+
   it("names probe buckets with their sample resolution", () => {
     expect(heroChartSourceLine("history", "engine", "1h", "minute")).toBe("tok/s · last 1h · engine · 1m samples");
     expect(heroChartSourceLine("history", "engine", "24h", "hour")).toBe("tok/s · last 24h · engine · 1h samples");
@@ -46,7 +50,7 @@ describe("wiring", () => {
     expect(OVERVIEW_SRC).toContain('if (range.value !== "30m") return out;');
     expect(OVERVIEW_SRC).toContain("fetchLlmRecent(nodeId, 1800)");
     expect(OVERVIEW_SRC).toContain('if (range.value === "30m") void seedLiveCharts();');
-    expect(OVERVIEW_SRC).toContain("heroChartSourceLine(kind, entry.source, range.value, entry.granularity)");
+    expect(OVERVIEW_SRC).toContain("heroChartSourceLine(kind, entry.source, range.value, entry.granularity, entry.windowLabel)");
   });
 
   it("no longer pins the chart to a hardcoded 60 s", () => {

@@ -5,7 +5,7 @@ import { collect, linkFactsCacheFor, readLinkDetail } from "./collector.js";
 import { fabricAddrsOf, runNetTestClient, runNetTestServer, type NetTestDeps } from "./net-tests.js";
 import { LinkProber } from "./link-prober.js";
 import { NetLive } from "./net-live.js";
-import { readClocks, setSmCap, persistClockCap, scheduleNodeShutdown, shouldPersist } from "./clocks.js";
+import { readClocks, setSmCap, persistClockCap, scheduleNodeReboot, scheduleNodeShutdown, shouldPersist } from "./clocks.js";
 import { mergeClocksReply, persistCpuCap, readCpuClocks, setCpuCap } from "./cpu-clocks.js";
 import { readStore } from "./catalog-read.js";
 import { applyDockerLogRotation, auditHygiene, cleanHygiene } from "./hygiene.js";
@@ -28,6 +28,8 @@ import { adoptTarget, ListenerResolver, processStartTime, realProcFs, withProven
 import { AgentTransport, type LlmRuntimeConfig } from "./transport.js";
 import { selfBundleSha256Sync } from "./bundle.js";
 import { AGENT_VERSION } from "./version.js";
+import { createWolReader } from "./wol.js";
+import { armWakeTimer, hasTimedWake } from "./acpi-wake.js";
 import { log, logger } from "./logger.js";
 
 function fail(message: string): never {
@@ -381,6 +383,9 @@ async function run(): Promise<void> {
     log,
   });
 
+  // IR-353: RJ45 Wake-on-LAN state, refreshed every five minutes.
+  const wolReader = createWolReader();
+
   const transport = new AgentTransport({
     token: config.token,
     hostname: os.hostname(),
@@ -393,7 +398,8 @@ async function run(): Promise<void> {
       const snapshot = await collect();
       noteStoreFree(snapshot, transport?.getNasRoot() ?? null);
       const probes = prober.results();
-      return probes.length > 0 ? { ...snapshot, linkProbes: probes } : snapshot;
+      const withWol = { ...snapshot, wol: wolReader.reading(snapshot.network) };
+      return probes.length > 0 ? { ...withWol, linkProbes: probes } : withWol;
     },
     onNetConfig: (intervalS, peers) => prober.configure(intervalS, peers),
     // IRI-164: leased live rates — stop with the socket, never buffered.
@@ -525,9 +531,39 @@ async function run(): Promise<void> {
         transport.sendAgentServer({ type: "clocks-set-result", id, ok: false, error: err instanceof Error ? err.message : String(err) }),
       );
     },
-    onNodeShutdown: (id, graceS, origin) => {
-      scheduleNodeShutdown(graceS, origin, (line) => log(line));
-      transport.sendAgentServer({ type: "node-shutdown-ack", id, ok: true, error: null });
+    timedWake: hasTimedWake(),
+    onNodeShutdown: (id, graceS, origin, wakeInS) => {
+      if (wakeInS === undefined) {
+        scheduleNodeShutdown(graceS, origin, (line) => log(line));
+        transport.sendAgentServer({ type: "node-shutdown-ack", id, ok: true, error: null });
+        return;
+      }
+      // IR-360 (ADR-0030): a shutdown that promises a power-on happens only
+      // once the wake timer is armed — otherwise the node stays up.
+      void armWakeTimer(wakeInS)
+        .then((armed) => {
+          log(`wake timer armed: power-on in ${armed}s`);
+          scheduleNodeShutdown(graceS, origin, (line) => log(line));
+          transport.sendAgentServer({ type: "node-shutdown-ack", id, ok: true, error: null });
+        })
+        .catch((err: unknown) => {
+          const msg = `wake timer not armed, staying up: ${err instanceof Error ? err.message : String(err)}`;
+          log(msg);
+          transport.sendAgentServer({ type: "node-shutdown-ack", id, ok: false, error: msg.slice(0, 500) });
+        });
+    },
+    onWolSet: (id) => {
+      void wolReader
+        .enable()
+        .then((r) => {
+          log(r.ok ? `wake-on-lan enabled on ${r.wol?.iface ?? "?"} (wake-on ${r.wol?.wakeOn ?? "?"}, persistent ${String(r.wol?.persistent)})` : `wake-on-lan enable failed: ${r.error ?? "unknown"}`);
+          transport.sendAgentServer({ type: "wol-set-result", id, ok: r.ok, error: r.error, wol: r.wol });
+        })
+        .catch((err: unknown) => transport.sendAgentServer({ type: "wol-set-result", id, ok: false, error: err instanceof Error ? err.message.slice(0, 500) : String(err), wol: null }));
+    },
+    onNodeReboot: (id, graceS, origin) => {
+      scheduleNodeReboot(graceS, origin, (line) => log(line));
+      transport.sendAgentServer({ type: "node-reboot-ack", id, ok: true, error: null });
     },
     onCatalogRequest: () => {
       const root = transport.getNasRoot();

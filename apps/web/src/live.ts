@@ -299,6 +299,8 @@ export function createLiveStore(options: LiveStoreOptions = {}): LiveStore {
       case "thermal":
       case "setup-state":
       case "setup-transfer":
+      // IR-360/361: power schedule and serving-restore decisions.
+      case "power":
         pushEvent(event);
         break;
       // IRI-166: link-test lifecycle — feed line + a pulse the card re-reads on.

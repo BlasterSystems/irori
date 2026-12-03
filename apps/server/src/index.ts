@@ -20,6 +20,11 @@ import { createHfTokenService, type HfTokenService } from "./hf-token.js";
 import { createCadenceService, type CadenceService } from "./cadence.js";
 import { createCostService, type CostService } from "./cost.js";
 import { createModelctlPinService, type ModelctlPinService } from "./modelctl-pin.js";
+import { createReportedWolService, hubTimezoneSetting, jsonSetting, powerRestoreSetting, powerScheduleSetting, powerScheduleStateSetting, REPORTED_WOL_KEY, reportedWolSchema, type JsonSetting, type ReportedWolService } from "./power-settings.js";
+import { DEFAULT_HUB_TIMEZONE, type HubTimezone, type PowerSchedule, type PowerScheduleState } from "@irori/core";
+import { createActivityTracker } from "./activity.js";
+import { createPowerScheduler } from "./power-schedule.js";
+import { createPowerRestore, type PowerRestoreService } from "./power-restore.js";
 import { createHealthService, HEALTH_SWEEP_MS, type HealthService } from "./health.js";
 import { createClockCapService, type ClockCapService } from "./clock-caps.js";
 import { getUpdateBaseline, BASELINE_TTL_MS, type UpdateBaseline } from "./updates-baseline.js";
@@ -122,6 +127,14 @@ const state: {
   history: HistoryBuilder | null;
   llmHistory: LlmHistoryBuilder | null;
   modelctlPin: ModelctlPinService | null;
+  /** IR-353: reported RJ45 MACs (settings row). */
+  reportedWol: ReportedWolService | null;
+  /** IR-359: hub timezone setting. */
+  hubTimezone: JsonSetting<HubTimezone> | null;
+  /** IR-360: daily power schedule + run state. */
+  powerSchedule: { schedule: JsonSetting<PowerSchedule>; state: JsonSetting<PowerScheduleState> } | null;
+  /** IR-361: serving restore after a power cycle. */
+  powerRestore: PowerRestoreService | null;
   health: HealthService | null;
   baseline: (() => Promise<UpdateBaseline | null>) | null;
   recipes: RecipeService | null;
@@ -151,6 +164,10 @@ const state: {
   cadence: null,
   cost: null,
   modelctlPin: null,
+  reportedWol: null,
+  hubTimezone: null,
+  powerSchedule: null,
+  powerRestore: null,
   health: null,
   baseline: null,
   recipes: null,
@@ -222,6 +239,10 @@ const app = createApp({
   getBaseline: async () => (state.baseline === null ? null : state.baseline().catch(() => null)),
   getRecipes: () => state.recipes,
   getCommunity: () => state.community,
+  getReportedWol: () => state.reportedWol,
+  getHubTimezone: () => state.hubTimezone,
+  getPowerSchedule: () => state.powerSchedule,
+  getPowerRestore: () => state.powerRestore,
   getNodesSnapshot: async () => {
     const rows = await state.store?.list() ?? [];
     const online = state.hub?.online() ?? new Set<string>();
@@ -334,6 +355,10 @@ async function boot(): Promise<void> {
 
   // IR-105: hub-pinned modelctl version (config-update + auto-provisioning).
   state.modelctlPin = createModelctlPinService(dbHandle.db);
+  state.hubTimezone = hubTimezoneSetting(dbHandle.db);
+  const powerSettings = { schedule: powerScheduleSetting(dbHandle.db), state: powerScheduleStateSetting(dbHandle.db) };
+  state.powerSchedule = powerSettings;
+  state.reportedWol = createReportedWolService(jsonSetting(dbHandle.db, REPORTED_WOL_KEY, reportedWolSchema, () => ({})));
 
   // IR-189: SPEC §10 — re-apply stored clock caps on node online and report
   // sustained drift. The hub is created further down, so it is read lazily.
@@ -572,7 +597,9 @@ async function boot(): Promise<void> {
   // every snapshot-driven rule (disk_pct, gpu_temp_c, kernel_xid, …) was dead
   // while sweep-driven rules worked. The wrap passes get/markSeen/verifyToken
   // through and only overrides insertSnapshot.
-  const hub = createAgentHub({ store: wrappedStore, llmStore, rings, sse, getCadenceMs: () => activeCadenceMs, serverVersion: version, getEngineApiKeys: (nodeId) => setupsService.engineApiKeys(nodeId), getHfToken: () => (state.hfToken === null ? Promise.resolve(undefined) : state.hfToken.get()), getModelctlPin: () => (state.modelctlPin === null ? Promise.resolve(null) : state.modelctlPin.get()), getNetConfig: (nodeId) => (state.netPeers === null ? Promise.reject(new Error("network not ready")) : state.netPeers.configFor(nodeId)), onNetRates: (nodeId, msg) => state.netLive?.onRates(nodeId, msg), jobEvents, onNodeOnline: (nodeId) => { state.netLive?.onNodeOnline(nodeId); void clockCaps.reassert(nodeId); void state.provisioner?.onAgentOnline(nodeId).catch(() => {}); }, setupEvents: {
+  // IR-360 (ADR-0030): last inference activity per node, in memory only.
+  const activity = createActivityTracker();
+  const hub = createAgentHub({ activity, store: wrappedStore, llmStore, rings, sse, getCadenceMs: () => activeCadenceMs, serverVersion: version, getEngineApiKeys: (nodeId) => setupsService.engineApiKeys(nodeId), getHfToken: () => (state.hfToken === null ? Promise.resolve(undefined) : state.hfToken.get()), getModelctlPin: () => (state.modelctlPin === null ? Promise.resolve(null) : state.modelctlPin.get()), getNetConfig: (nodeId) => (state.netPeers === null ? Promise.reject(new Error("network not ready")) : state.netPeers.configFor(nodeId)), onNetRates: (nodeId, msg) => state.netLive?.onRates(nodeId, msg), onWolReport: (nodeId, iface, mac) => void state.reportedWol?.note(nodeId, iface, mac).catch(() => {}), jobEvents, onNodeOnline: (nodeId) => { state.powerRestore?.noteOnline(nodeId); state.netLive?.onNodeOnline(nodeId); void clockCaps.reassert(nodeId); void state.provisioner?.onAgentOnline(nodeId).catch(() => {}); }, setupEvents: {
     onAck: (msg, senderNodeId) => setupsService.onDriverAck(msg, senderNodeId),
     onEvent: (msg, senderNodeId) => setupsService.onDriverEvent(msg, senderNodeId).catch(() => {}),
     onLog: (msg, senderNodeId) => setupsService.onDriverLog(msg, senderNodeId).catch(() => {}),
@@ -799,6 +826,40 @@ async function boot(): Promise<void> {
     });
   }, 60_000);
   jobReaper.unref();
+
+  // IR-361 (ADR-0030): setups recorded before a scheduled shutdown or a fleet
+  // restart start again once their nodes are back.
+  const powerRestore = createPowerRestore({
+    setting: powerRestoreSetting(dbHandle.db),
+    listSetups: () => setupsService.list(),
+    startSetup: (id) => setupsService.start(id),
+    online: () => hub.online(),
+    emit: (event) => sse.send(event),
+  });
+  state.powerRestore = powerRestore;
+
+  // IR-360 (ADR-0030): the daily power schedule, once a minute.
+  const powerScheduler = createPowerScheduler({
+    schedule: powerSettings.schedule,
+    state: powerSettings.state,
+    timezone: async () => (await state.hubTimezone?.get())?.timezone ?? DEFAULT_HUB_TIMEZONE,
+    listNodes: () => store.list(),
+    hub: () => hub,
+    activity,
+    restore: powerRestore,
+    listSetups: () => setupsService.list(),
+    audit: ({ nodeId, ok, summary, error }) =>
+      state.audit?.record({ actor: "hub", action: "node.shutdown.schedule", targetType: "node", targetId: nodeId, summary }, ok ? { outcome: "ok" } : { outcome: "error", error }),
+    emit: (event) => sse.send(event),
+  });
+  const powerTimer = setInterval(() => {
+    void dbHandle?.isHealthy().then((healthy) => {
+      if (!healthy) return;
+      void powerScheduler.tick().catch((err: unknown) => log.error(`power scheduler failed (${err instanceof Error ? err.message : String(err)})`));
+      void powerRestore.tryRestore().catch((err: unknown) => log.error(`power restore failed (${err instanceof Error ? err.message : String(err)})`));
+    });
+  }, 60_000);
+  powerTimer.unref();
 
   startPruneLoop(store, llmStore, dbHandle.db, config, benchService, usageStore);
   log.info(`agent hub ready on /agent-ws (cadence ${config.cadenceMs} ms)`);

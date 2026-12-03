@@ -1117,6 +1117,27 @@ export async function putCadenceMs(cadenceMs: number): Promise<void> {
   if (!res.ok) throw new Error(`PUT /api/v1/settings/cadence-ms failed: HTTP ${res.status}`);
 }
 
+/** IR-359: hub-wide timezone (IANA name; "UTC" when unset). */
+export async function fetchHubTimezone(signal?: AbortSignal): Promise<string> {
+  const res = await fetch("/api/v1/settings/timezone", { headers: { accept: "application/json" }, signal });
+  if (!res.ok) throw new Error(`GET /api/v1/settings/timezone failed: HTTP ${res.status}`);
+  const body: unknown = await res.json();
+  if (typeof body !== "object" || body === null || typeof (body as { timezone?: unknown }).timezone !== "string") {
+    throw new Error("malformed timezone payload");
+  }
+  return (body as { timezone: string }).timezone;
+}
+
+/** IR-359: save the hub timezone; the server rejects unknown zone names (400). */
+export async function putHubTimezone(timezone: string): Promise<void> {
+  const res = await fetch("/api/v1/settings/timezone", {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ timezone }),
+  });
+  if (!res.ok) throw new Error(res.status === 400 ? `"${timezone}" is not a known IANA timezone` : `PUT /api/v1/settings/timezone failed: HTTP ${res.status}`);
+}
+
 /** IRI-025: energy + token cost settings. null = not configured. */
 export async function fetchEnergyCost(signal?: AbortSignal): Promise<EnergyCost | null> {
   const res = await fetch("/api/v1/settings/energy-cost", { headers: { accept: "application/json" }, signal });
