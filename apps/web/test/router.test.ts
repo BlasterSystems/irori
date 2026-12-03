@@ -24,4 +24,17 @@ describe("parseHash", () => {
   it("round-trips nodeHash", () => {
     expect(parseHash(nodeHash("spark 1"))).toEqual({ view: "node", id: "spark 1" });
   });
+
+  it("parses the settings page and its deep links", () => {
+    expect(parseHash("#/settings")).toEqual({ view: "settings", section: "hub" });
+    expect(parseHash("#/settings/hub")).toEqual({ view: "settings", section: "hub" });
+    expect(parseHash("#/settings/cadence")).toEqual({ view: "settings", section: "cadence" });
+    expect(parseHash("#/settings/timezone")).toEqual({ view: "settings", section: "timezone" });
+    expect(parseHash("#/settings/costs")).toEqual({ view: "settings", section: "costs" });
+    expect(parseHash("#/settings/webhooks")).toEqual({ view: "settings", section: "webhooks" });
+    // Unknown sections fall back to the hub rather than the Overview.
+    expect(parseHash("#/settings/nope")).toEqual({ view: "settings", section: "hub" });
+    // A query string is still the settings page (canonicalized to the hub).
+    expect(parseHash("#/settings?tab=costs")).toEqual({ view: "settings", section: "hub" });
+  });
 });

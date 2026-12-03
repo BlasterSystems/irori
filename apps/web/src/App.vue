@@ -12,7 +12,7 @@ import UsageView from "./components/UsageView.vue";
 import ChatsView from "./components/ChatsView.vue";
 import AuditView from "./components/AuditView.vue";
 import LogsView from "./components/LogsView.vue";
-import HubSettingsModal from "./components/HubSettingsModal.vue";
+import SettingsView from "./components/SettingsView.vue";
 import TelemetryDrawer from "./components/TelemetryDrawer.vue";
 import TransfersDock from "./components/TransfersDock.vue";
 import PowerDock from "./components/PowerDock.vue";
@@ -112,9 +112,6 @@ watch(tier, () => closeNav());
 const detailNodeId = computed(() =>
   route.value.view === "node" ? route.value.id : null,
 );
-
-/** IRI-019: the gear opens hub-wide settings (global HF token). */
-const hubSettingsOpen = ref(false);
 
 /** IRI-043: always-available live telemetry drawer. */
 const telemetryOpen = ref(false);
@@ -306,9 +303,9 @@ onUnmounted(() => {
           <button class="btn btn--secondary btn--sm" aria-label="Open power" title="Power" @click="powerOpen = true; transfersOpen = false">Power</button>
           <button class="btn btn--secondary btn--sm" aria-label="Open transfers" @click="transfersOpen = true; powerOpen = false">Transfers<span v-if="activeTransfers > 0" class="countbub">{{ activeTransfers }}</span></button>
           <button class="btn btn--secondary btn--sm" aria-label="Open live telemetry" @click="telemetryOpen = true">Telemetry</button>
-          <button class="iconbtn" aria-label="Hub settings" title="Hub settings" @click="hubSettingsOpen = true">
+          <a class="iconbtn" href="#/settings" aria-label="Hub settings" title="Hub settings">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33 1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82 1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
-          </button>
+          </a>
           <button class="bs-theme" type="button" aria-label="Toggle theme" @click="toggleTheme"><span></span></button>
         </div>
         <nav ref="navMenuEl" id="navMenu" class="bs-topbar__menu" :class="{ 'is-open': navOpen }" aria-label="Primary menu">
@@ -346,13 +343,13 @@ onUnmounted(() => {
         <ChatsView v-else-if="route.view === 'chats'" />
         <AuditView v-else-if="route.view === 'audit'" />
         <LogsView v-else-if="route.view === 'logs'" />
+        <SettingsView v-else-if="route.view === 'settings'" :section="route.section" />
         <NodeDetail v-else-if="detailNodeId !== null" :node-id="detailNodeId" />
         <OverviewView v-else />
       </main>
     </div>
   </div>
 
-  <HubSettingsModal v-if="hubSettingsOpen" @close="hubSettingsOpen = false" />
   <TelemetryDrawer v-if="telemetryOpen" @close="telemetryOpen = false" />
   <TransfersDock v-if="transfersOpen" @close="transfersOpen = false" />
   <PowerDock v-if="powerOpen" @close="powerOpen = false" />

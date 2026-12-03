@@ -4,7 +4,7 @@ import { fetchEnergyCost, fetchTokenCost } from "./api";
 
 /**
  * Reactive cost settings (IRI-025): loaded at boot and refreshed after the
- * hub-settings modal saves, so the Overview cost previews update without a
+ * hub-settings page saves, so the Overview cost previews update without a
  * reload. null = not configured (the UI hides the affected stats).
  */
 export const energyCost = ref<EnergyCost | null>(null);

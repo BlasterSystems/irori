@@ -8,7 +8,7 @@ export type { Currency };
 /**
  * Cost settings (IRI-025): the energy price (€/kWh) behind the Overview power
  * cost estimate and the per-million-token prices behind the token cost
- * preview. One shared currency feeds both. Persisted as settings rows by the
+ * preview. Each cost section stores its own currency. Persisted as settings rows by the
  * server (apps/server/src/cost.ts) — null means "not configured" everywhere.
  */
 
