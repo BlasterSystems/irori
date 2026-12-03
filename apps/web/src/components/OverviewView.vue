@@ -791,12 +791,14 @@ const refreshNoteText = computed(() => {
 });
 
 /** IR-343/344/345: the grid follows the visible tiles — a null queue or KV
- *  tile is not rendered, so the class is derived from the count. 5-tile
- *  heroes get a dedicated 5-col track; 6-tile heroes the existing --6. */
+ *  tile is not rendered, so the class is derived from the count. Heroes with
+ *  3 or 5 visible tiles get their own track (the base grid is 4-col; a
+ *  3-tile hero would leave a dead cell); 6-tile heroes the existing --6. */
 function heroGridClass(t: HeroTiles): string {
   const count = 2 + (t.queue !== null ? 1 : 0) + (t.kvPct !== null ? 1 : 0) + (t.showTtft ? 1 : 0) + (t.showItl ? 1 : 0);
   if (count >= 6) return "statgrid statgrid--6";
   if (count === 5) return "statgrid statgrid--5";
+  if (count === 3) return "statgrid statgrid--3";
   return "statgrid";
 }
 /** IRI-159: the compact 4-tile hero splits internally (stats | sparkline);

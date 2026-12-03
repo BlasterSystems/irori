@@ -192,6 +192,16 @@ describe("hero tile sources (IR-327)", () => {
     expect(t.kvPct).toBeNull();
     expect(t.queue).toBeNull();
   });
+
+  it("IR-344: a waiting-only reading hides the queue tile", () => {
+    const t = tiles({ hero: { ...ENGINE_HERO, queueRunning: null, queueWaiting: 3 }, engineMetrics: true });
+    expect(t.queue).toBeNull();
+  });
+
+  it("IR-344: a zero wait is not called out", () => {
+    const t = tiles({ hero: { ...ENGINE_HERO, queueWaiting: 0, queueWaitMs: 0 }, engineMetrics: true });
+    expect(t.queueSub).toBe("running");
+  });
 });
 
 describe("hero note by source (IR-327)", () => {

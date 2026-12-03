@@ -109,6 +109,7 @@ export function engineReportsMetrics(h: HeroData): boolean {
     (h.ttftMeanMs ?? null) !== null ||
     h.e2eP95Ms !== null ||
     h.itlP95Ms !== null ||
+    (h.tpotMeanMs ?? null) !== null ||
     h.cacheHitPct !== null
   );
 }
@@ -387,8 +388,8 @@ export function heroTiles(input: HeroTilesInput): HeroTiles {
     prefill = hero.prefillTps;
     prefillBusy = (hero.queueRunning ?? 0) > 0;
     prefillSub = hero.cacheHitPct !== null ? `cache hit ${Math.round(hero.cacheHitPct)}%` : null;
-    if (hero.queueRunning !== null || hero.queueWaiting !== null) {
-      queue = queueValue(hero);
+    if (hero.queueRunning !== null) {
+      queue = queueValue(hero, Math.round(hero.queueRunning));
       queueSub = queueSubLabel(hero);
     }
     kvPct = hero.kvCachePct;
@@ -453,15 +454,12 @@ export function heroTiles(input: HeroTilesInput): HeroTiles {
   };
 }
 
-/** IR-344/350: the queue value is a single running count; the capacity
- *  suffix (`3 / 8`) only appears when the engine publishes a ceiling.
- *  Waiting never joins the value — it rides the sub-label. */
-function queueValue(h: HeroData): string {
-  const running = h.queueRunning !== null ? Math.round(h.queueRunning) : null;
+/** IR-344/350: the queue value is the running count; the capacity suffix
+ *  (`3 / 8`) only appears when the engine publishes a ceiling. Callers gate
+ *  on `queueRunning !== null` — a waiting-only reading hides the tile. */
+function queueValue(h: HeroData, running: number): string {
   const capacity = h.queueCapacity ?? null;
-  if (running !== null && capacity !== null) return `${running} / ${capacity}`;
-  if (running !== null) return String(running);
-  return String(Math.round(h.queueWaiting ?? 0));
+  return capacity !== null ? `${running} / ${capacity}` : String(running);
 }
 
 /** IR-344: the sub-label names the value. Waiting is only called out when
@@ -469,17 +467,17 @@ function queueValue(h: HeroData): string {
 function queueSubLabel(h: HeroData): string {
   const parts: string[] = [];
   const waiting = h.queueWaiting !== null ? Math.round(h.queueWaiting) : null;
-  const capacity = h.queueCapacity ?? null;
   if (waiting !== null && waiting > 0) {
     parts.push(`${waiting} waiting`);
-    if (capacity !== null) parts.push(`${Math.max(0, capacity - Math.round(h.queueRunning ?? 0))} slots free`);
-  } else if (h.queueRunning !== null) {
-    parts.push("running");
+    const capacity = h.queueCapacity ?? null;
+    if (capacity !== null && h.queueRunning !== null) {
+      parts.push(`${Math.max(0, capacity - Math.round(h.queueRunning))} slots free`);
+    }
   } else {
-    parts.push("waiting");
+    parts.push("running");
   }
   if (h.queueSource === "gate") parts.push("gate");
-  if (h.queueWaitMs !== null && h.queueWaitMs !== undefined) {
+  if (typeof h.queueWaitMs === "number" && h.queueWaitMs > 0) {
     parts.push(`wait ${Math.round(h.queueWaitMs)} ms`);
   }
   return parts.join(" · ");
@@ -788,9 +786,8 @@ export function relativeTime(iso: string | null, nowMs: number): string | null {
 
 // ─── fleet temperatures (IR-129) ────────────────────────────────────────────
 
-/** Warn/crit thresholds (°C) for the fleet-temperature surfaces. */
+/** Warn threshold (°C) for the fleet-temperature surfaces. */
 export const TEMP_WARN_C = 70;
-export const TEMP_CRIT_C = 90;
 
 export interface FleetTempItem {
   id: string;

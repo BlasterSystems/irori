@@ -401,6 +401,13 @@ describe("OverviewView source pins", () => {
     expect(OVERVIEW_SRC).not.toContain("@media (max-width: 900px)"); // superseded by the tier store
   });
 
+  it("hero tiles hide on null data and pin the working state (IR-344/346)", () => {
+    expect(OVERVIEW_SRC).toContain('v-if="tilesFor(p).queue !== null"');
+    expect(OVERVIEW_SRC).toContain("tilesFor(p).prefill === null && tilesFor(p).prefillBusy");
+    expect(OVERVIEW_SRC).toContain('tilesFor(p).prefillBusy ? "working"');
+    expect(OVERVIEW_SRC).toContain('count === 3) return "statgrid statgrid--3"');
+  });
+
   it("has no fleet-temps card on any tier; the page head keeps the hottest summary (IR-348)", () => {
     expect(OVERVIEW_SRC).not.toContain('class="card tempscard');
     expect(OVERVIEW_SRC).not.toContain("tempsbody");
