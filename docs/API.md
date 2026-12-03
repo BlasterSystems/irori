@@ -504,7 +504,9 @@ guarantees callers rely on, kept current when behavior changes. Last updated
 - `GET /api/v1/fleet/power` (IR-357) — the Power panel's view: enabled
   Sparks as `{nodes: [{id, name, online, canReboot, canSetWol, wol,
   excluded}]}`; `wol` is the latest snapshot's RJ45 reading (null =
-  unknown), `excluded` is `"hub-host"` for the node the hub runs on.
+  unknown), `excluded` is `"hub-host"` for the node the hub runs on or
+  `"unresolved"` for a host name that does not resolve. Since IR-369 the
+  panel uses only the capabilities and `excluded`.
 - `GET /api/v1/power/schedule` / `PUT …/power/schedule` (IR-360, ADR-0030) —
   the daily power schedule `{enabled, shutdownAt, wakeAt, nodeIds}` (times
   `HH:MM` in the hub timezone, `wakeAt` null = stay off; off by default).

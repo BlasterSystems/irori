@@ -21,7 +21,7 @@ describe("top bar", () => {
 
   it("has no Wake-on-LAN section, keeps fleet actions, the schedule and excluded nodes (IR-369)", () => {
     expect(dockSource).not.toMatch(/Wake-on-LAN · RJ45|Enable on all|enableWol|wolReadiness/);
-    for (const token of ["Fleet actions · Sparks", "Daily schedule · Sparks", 'v-for="n in excludedNodes"', "excludedText(n.reason)"]) {
+    for (const token of ["Fleet actions · Sparks", "Daily schedule · Sparks", 'v-for="n in excludedNodes"', "excludedText(n.reason)", "excludedText(n.excluded!)"]) {
       expect(dockSource).toContain(token);
     }
   });
