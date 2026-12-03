@@ -12,7 +12,7 @@ import { parseHash } from "../src/router";
 import appSource from "../src/App.vue?raw";
 import nodeDetailSource from "../src/components/NodeDetail.vue?raw";
 import serveViewSource from "../src/components/ServeView.vue?raw";
-import hubSettingsSource from "../src/components/HubSettingsModal.vue?raw";
+import settingsViewSource from "../src/components/SettingsView.vue?raw";
 
 describe("parseAuditHash", () => {
   it("defaults on a bare or junk hash", () => {
@@ -116,7 +116,7 @@ it("nav and every entity view link into the Audit page", () => {
   expect(appSource.match(/#\/audit/g)!.length).toBeGreaterThanOrEqual(2); // full + hamburger nav
   expect(nodeDetailSource).toContain("auditTargetHash(nodeId)");
   expect(serveViewSource).toContain("auditDomainHash('setup')");
-  expect(hubSettingsSource).toContain("auditDomainHash('settings')");
+  expect(settingsViewSource).toContain("auditDomainHash('settings')");
 });
 
 const AUDIT_ROW = {
