@@ -6,6 +6,12 @@ All notable changes to Irori are recorded here. Format follows
 
 ## [Unreleased]
 
+## [0.17.1] — 2026-12-15
+
+### Security
+
+- **Bump Vite to 7.3.8** to address CVE-2026-140097 (dev-server remote code execution when the Vite dev server is exposed to the network).
+
 ## [0.17.0] — 2026-12-03
 
 ### Added
