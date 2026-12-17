@@ -6,6 +6,12 @@ All notable changes to Irori are recorded here. Format follows
 
 ## [Unreleased]
 
+## [0.18.1] — 2026-12-17
+
+### Security
+
+- **Bump undici to 7.30.3** to address six upstream advisories (CVE-2026-116592 high; CVE-2026-120474, CVE-2026-116630, CVE-2026-120415, CVE-2026-120222, CVE-2026-120423 medium).
+
 ## [0.18.0] — 2026-12-17
 
 ### Added
