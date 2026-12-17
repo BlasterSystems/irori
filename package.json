@@ -6,7 +6,7 @@
     "type": "git",
     "url": "git+https://github.com/BlasterSystems/irori.git"
   },
-  "version": "0.18.1",
+  "version": "0.18.2",
   "description": "Irori — AI fleet platform for DGX Spark homelabs",
   "packageManager": "pnpm@10.33.2",
   "pnpm": {
@@ -40,7 +40,7 @@
     "eslint": "^9.35.0",
     "eslint-config-prettier": "^10.1.8",
     "happy-dom": "^21.0.4",
-    "prettier": "^3.6.2",
+    "prettier": "^3.10.1",
     "typescript": "^5.9.2"
   }
 }
