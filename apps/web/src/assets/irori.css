@@ -545,6 +545,12 @@ svg[role="img"] path, svg[role="img"] line, svg[role="img"] polyline { vector-ef
   font-family: var(--font-mono); font-size: var(--fs-label-sm); text-transform: uppercase; letter-spacing: .08em;
   display: flex; align-items: center; justify-content: center; min-height: 64px; }
 
+/* IR-370: the setup page fills the space under the topbar (its buttons stay at
+   the bottom) and, at 1280×720 and above, never scrolls. Flex, not a fixed
+   calc: the topbar may wrap to two rows. */
+.main:has(.setup-page) { display: flex; flex-direction: column; min-height: 100dvh; }
+.content:has(> .setup-page) { flex: 1; display: flex; width: 100%; padding-top: 14px; padding-bottom: 14px; }
+
 /* ≤900: sidebar folds away, the topbar carries the brand lockup + hamburger. */
 @media (max-width: 900px) {
   .shell { grid-template-columns: 1fr; }
@@ -577,7 +583,7 @@ svg[role="img"] path, svg[role="img"] line, svg[role="img"] polyline { vector-ef
   .btn, .btn--sm, .input, .select { min-height: 44px; }
   .iconbtn { width: 44px; height: 44px; }
   input[type="checkbox"] { width: 22px; height: 22px; }
-  body .drawer, body .modal__panel, body .wizard { width: 100%; max-width: 100%; min-width: 0; }
+  body .drawer, body .modal__panel { width: 100%; max-width: 100%; min-width: 0; }
   /* IR-224 S5: the visibility gate is gone — every drawer lives in a
      v-if'd .drawer-scrim (or is mounted only while open), so closed drawers
      never paint; the old rule statically hid the five drawers that never
@@ -585,10 +591,6 @@ svg[role="img"] path, svg[role="img"] line, svg[role="img"] polyline { vector-ef
   body .drawer { border-left: 0; }
   body .modal__panel { min-height: 100dvh; border-radius: 0; display: flex; flex-direction: column; }
   body .backdrop { padding: 0; align-items: stretch; }
-  body .wizard { min-height: 100dvh; border: 0; border-radius: 0; display: flex; flex-direction: column; }
-  body .wizard .row { flex-wrap: wrap; }
-  body .steps { overflow-x: auto; scrollbar-width: none; flex-wrap: nowrap; }
-  body .wizard > .wizard__foot { margin-top: auto; padding: 10px 16px calc(10px + env(safe-area-inset-bottom)); }
   .card__body--flush { overflow-x: auto; -webkit-overflow-scrolling: touch; }
   .card__body--flush .table { min-width: 640px; }
   .card__body--flush th:first-child, .card__body--flush td:first-child { position: sticky; left: 0; background: var(--surface); }

@@ -4,6 +4,7 @@ import { and, desc, eq, inArray, ne } from "drizzle-orm";
 import {
   deriveNodeRoles,
   diffNodeRoles,
+  customEnvSchema,
   envExportsSchema,
   modelIdMatches,
   parseTransferProgress,
@@ -165,6 +166,31 @@ function toNodes(raw: unknown): Array<{ nodeId: string; role: "worker" }> {
 function toArgs(raw: unknown): string[] {
   const parsed = scriptArgsSchema.safeParse(raw);
   return parsed.success ? parsed.data : [];
+}
+
+/**
+ * The env a setup's scripts run with — one builder for start and adopt, so a
+ * run's stop script never sees a different set. IR-370: the operator's
+ * variables go in first and Irori's own after, so Irori's always win. Stored
+ * variables are checked again here: they are only ever saved valid, but a row
+ * written by another hub version must not reach the root launcher unchecked.
+ */
+function scriptEnv(row: typeof setups.$inferSelect): Record<string, string> {
+  const cfg = envExportsSchema.parse(row.env);
+  const custom = customEnvSchema.safeParse(cfg.custom);
+  if (!custom.success) {
+    throw new SetupStartError(
+      `the stored environment variables are not valid (${custom.error.issues[0]!.message}) — edit the setup and save it again`,
+    );
+  }
+  const env: Record<string, string> = { ...custom.data };
+  if (cfg.modelName) env.MODEL_NAME = row.model;
+  // ADR-0008 §7: captured setups get the agent-chosen loopback engine
+  // port injected agent-side ($PORT contract) — the server cannot know a
+  // node-local free port, so it omits PORT here.
+  if (cfg.port && row.captureProxy !== true) env.PORT = String(row.port);
+  if (cfg.extraArgs.length > 0) env.EXTRA_ARGS = cfg.extraArgs;
+  return env;
 }
 
 function toStages(raw: unknown): TransferStage[] {
@@ -877,11 +903,7 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
     if (!storedStart.success || !storedStop.success) {
       throw new SetupStartError("the stored start/stop command arguments are not valid — edit the setup and save it again");
     }
-    const envCfg = envExportsSchema.parse(row.env);
-    const env: Record<string, string> = {};
-    if (envCfg.modelName) env.MODEL_NAME = row.model;
-    if (envCfg.port) env.PORT = String(row.port);
-    if (envCfg.extraArgs.length > 0) env.EXTRA_ARGS = envCfg.extraArgs;
+    const env = scriptEnv(row);
 
     const runId = randomUUID();
     await deps.db.insert(setupRuns).values({ id: runId, setupId: row.id, status: "running", pid: snap.listener.pid });
@@ -998,13 +1020,7 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
         );
       }
     }
-    const env: Record<string, string> = {};
-    if (envCfg.modelName) env.MODEL_NAME = row.model;
-    // ADR-0008 §7: captured setups get the agent-chosen loopback engine
-    // port injected agent-side ($PORT contract) — the server cannot know a
-    // node-local free port, so it omits PORT here.
-    if (envCfg.port && row.captureProxy !== true) env.PORT = String(row.port);
-    if (envCfg.extraArgs.length > 0) env.EXTRA_ARGS = envCfg.extraArgs;
+    const env = scriptEnv(row);
 
     await ensurePortAssigned(row.headNodeId, row.port);
 
@@ -1192,7 +1208,8 @@ export function createSetupsService(deps: SetupsServiceDeps): SetupsService {
         ...(patch.scriptStartArgs !== undefined ? { scriptStartArgs: patch.scriptStartArgs } : {}),
         ...(patch.scriptStopArgs !== undefined ? { scriptStopArgs: patch.scriptStopArgs } : {}),
         ...(patch.apiKey !== undefined ? { apiKeyEnc: sealApiKey(patch.apiKey) } : {}),
-        ...(patch.env !== undefined ? { env: patch.env } : {}),
+        // IR-370: an env without `custom` keeps the stored variables.
+        ...(patch.env !== undefined ? { env: { ...patch.env, custom: patch.env.custom ?? envExportsSchema.parse(row.env).custom } } : {}),
         ...(patch.captureProxy !== undefined ? { captureProxy: patch.captureProxy } : {}),
         ...(patch.bodyRetention !== undefined ? { bodyRetention: patch.bodyRetention } : {}),
       });

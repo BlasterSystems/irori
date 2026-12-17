@@ -1,13 +1,17 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { fetchCleanup, fetchNodes, fetchNodeLlm, fetchRecipeDraft, type LlmSnapshot } from "../api";
 import { auditDomainHash } from "../audit-data";
 import { logsSetupHash } from "../logs-data";
 import { vScrimClose } from "../scrim";
 import { vDialog } from "../dialog";
 import { live } from "../live";
+import { serveHash, setupPageHash } from "../router";
+import CleanupDrawer from "./CleanupDrawer.vue";
+import LongText from "./LongText.vue";
+import PagerNav from "./PagerNav.vue";
 import { fetchAllModelsNamed, fetchPlacement, placementChip } from "../models";
-import { MAX_SETUP_NODES, type NodeInfo, type PlacementRow, type SetupTransfer, type TransferStage } from "@irori/core";
+import { MAX_CUSTOM_ENV_VARS, MAX_SETUP_NODES, type NodeInfo, type PlacementRow, type SetupTransfer, type TransferStage } from "@irori/core";
 import {
   applySetupStates,
   cancelTransfer,
@@ -46,6 +50,11 @@ import {
   apiKeyError,
   apiKeyPayload,
   apiKeyReviewText,
+  customEnvPayload,
+  customEnvRow,
+  customEnvRowErrors,
+  pageOf,
+  type CustomEnvRow,
   type RunningEngineRow,
   type SetupCreateInput,
   type SetupInfo,
@@ -163,17 +172,24 @@ function probeNodeIds(): string[] {
 
 const props = defineProps<{ route?: { recipeJob?: string | null } }>();
 
+/** True once the view is gone: opening the setup page changes the address, so
+ *  a reply that lands late must not pull the operator back here. */
+let unmounted = false;
+
 onMounted(async () => {
+  window.addEventListener("hashchange", onSetupHash);
   try {
     nodes.value = await fetchNodes();
   } catch {
     /* registry unavailable — cards still render */
   }
+  if (unmounted) return;
   // IRI-082: "#/serve?recipeJob=<id>" deep-links a settled recipe install —
   // fetch the draft and open the wizard pre-filled (operator confirms).
   if (props.route?.recipeJob) {
     void fetchRecipeDraft(props.route.recipeJob)
       .then((draft) => {
+        if (unmounted) return;
         openWizard();
         const w = wizard.value;
         w.name = draft.name;
@@ -191,8 +207,11 @@ onMounted(async () => {
       })
       .catch(() => {});
   }
+  // IR-370: a reload on the setup page starts a new setup.
+  if (location.hash === setupPageHash() && !wizardOpen.value) openWizard();
   await load();
   await refreshLlm(probeNodeIds());
+  if (unmounted) return;
   pollTimer = setInterval(() => {
     void load();
     void fetchNodes()
@@ -207,6 +226,8 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
+  unmounted = true;
+  window.removeEventListener("hashchange", onSetupHash);
   clearInterval(pollTimer);
   closeLog();
 });
@@ -463,6 +484,8 @@ interface WizardState {
   envExtraArgs: boolean;
   extraArgs: string;
   envModelPath: boolean;
+  /** IR-370: the operator's own variables, one row each. */
+  customEnv: CustomEnvRow[];
   /** M8: route traffic through the agent capture proxy (ADR-0008). */
   capture: boolean;
   /** IR-52: store deduped request/response bodies (needs capture). */
@@ -491,6 +514,7 @@ const wizard = ref<WizardState>({
   envExtraArgs: false,
   extraArgs: "",
   envModelPath: true,
+  customEnv: [],
   capture: false,
   retain: false,
   apiKey: "",
@@ -513,19 +537,67 @@ function nodeName(id: string): string {
   return nodes.value.find((n) => n.id === id)?.name ?? `${id.slice(0, 8)}…`;
 }
 
-/** IRI-051: the env story as value-bearing chips — the exported vars WITH
- *  their values, plus the capture/bodies toggles, instead of one flag-name wall. */
-const envChips = computed(() => {
+/** IRI-051: what Irori itself exports, for the review step — EXTRA_ARGS with
+ *  its value. */
+const iroriEnvText = computed(() => {
   const w = wizard.value;
-  const chips: string[] = [];
-  if (w.envModelName) chips.push("MODEL_NAME");
-  if (w.envPort || w.capture) chips.push("PORT");
-  if (w.envModelPath) chips.push("MODEL_PATH");
-  if (w.envExtraArgs && w.extraArgs.trim() !== "") chips.push(`EXTRA_ARGS=${w.extraArgs.trim()}`);
-  if (w.capture) chips.push("capture on");
-  if (w.capture && w.retain) chips.push("bodies kept");
-  return chips;
+  const names: string[] = [];
+  if (w.envModelName) names.push("MODEL_NAME");
+  if (w.envPort || w.capture) names.push("PORT");
+  if (w.envModelPath) names.push("MODEL_PATH");
+  if (w.envExtraArgs && w.extraArgs.trim() !== "") names.push(`EXTRA_ARGS=${w.extraArgs.trim()}`);
+  return names.join(" · ") || "none";
 });
+
+/* IR-370: long lists on the setup page are paged; nothing there scrolls. The
+ * sizes are what fits at 1280×720 with every hint and error showing and
+ * 64-character node names; `text` allows for double-width characters. */
+const PAGE_SIZE = { workers: 6, models: 6, env: 6, stages: 8, reviewEnv: 10, text: 1500 } as const;
+const pageAt = ref<Record<keyof typeof PAGE_SIZE, number>>({ workers: 0, models: 0, env: 0, stages: 0, reviewEnv: 0, text: 0 });
+
+const workerPage = computed(() =>
+  pageOf(nodes.value.filter((n) => n.id !== wizard.value.headNodeId && n.kind !== "nas"), pageAt.value.workers, PAGE_SIZE.workers),
+);
+const modelPage = computed(() => pageOf(modelChoices.value, pageAt.value.models, PAGE_SIZE.models));
+const stagePage = computed(() => pageOf(activeTransfer.value?.stages ?? [], pageAt.value.stages, PAGE_SIZE.stages));
+
+const envErrors = computed(() => customEnvRowErrors(wizard.value.customEnv));
+const envErrorCount = computed(() => envErrors.value.filter((e) => e !== null).length);
+const envPage = computed(() =>
+  pageOf(wizard.value.customEnv.map((row, i) => ({ row, error: envErrors.value[i] ?? null })), pageAt.value.env, PAGE_SIZE.env),
+);
+const reviewEnvPage = computed(() =>
+  pageOf(Object.entries(customEnvPayload(wizard.value.customEnv)).map(([name, value]) => `${name}=${value}`), pageAt.value.reviewEnv, PAGE_SIZE.reviewEnv),
+);
+
+function addEnvRow(): void {
+  const rows = wizard.value.customEnv;
+  if (rows.length >= MAX_CUSTOM_ENV_VARS) return;
+  const row = customEnvRow();
+  rows.push(row);
+  pageAt.value.env = Math.floor((rows.length - 1) / PAGE_SIZE.env);
+  void nextTick(() => document.getElementById(`env-name-${row.key}`)?.focus());
+}
+
+function removeEnvRow(key: number): void {
+  wizard.value.customEnv = wizard.value.customEnv.filter((row) => row.key !== key);
+}
+
+/** A text too long for its line, shown in full in place of the step. */
+const fullText = ref<string | null>(null);
+const fullTextPage = computed(() => pageOf([...(fullText.value ?? "")], pageAt.value.text, PAGE_SIZE.text));
+const fullTextBack = ref<HTMLElement | null>(null);
+let fullTextOpener: HTMLElement | null = null;
+function showFull(text: string): void {
+  fullTextOpener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  pageAt.value.text = 0;
+  fullText.value = text;
+  void nextTick(() => fullTextBack.value?.focus());
+}
+function closeFull(): void {
+  fullText.value = null;
+  void nextTick(() => fullTextOpener?.focus());
+}
 
 /**
  * Sanitize worker ids against the loaded node inventory (IRI-041). An empty
@@ -536,8 +608,25 @@ function cleanWorkerIds(workerIds: string[], headNodeId: string): string[] {
   return nodes.value.length > 0 ? sanitizeWorkerIds(workerIds, headNodeId, nodes.value) : workerIds;
 }
 
+/** The setup page has its own address, so Back and the menu leave it. */
+function onSetupHash(): void {
+  const onPage = location.hash === setupPageHash();
+  if (onPage && !wizardOpen.value) openWizard();
+  else if (!onPage && wizardOpen.value) wizardOpen.value = false;
+}
+
+const setupTitle = ref<HTMLElement | null>(null);
+
 function openWizard(from?: SetupInfo): void {
   wizardOpen.value = true;
+  if (location.hash !== setupPageHash()) location.hash = setupPageHash();
+  void nextTick(() => {
+    window.scrollTo(0, 0);
+    setupTitle.value?.focus({ preventScroll: true });
+  });
+  pageAt.value = { workers: 0, models: 0, env: 0, stages: 0, reviewEnv: 0, text: 0 };
+  fullText.value = null;
+  draftNotice.value = null;
   step.value = 1;
   maxVisited.value = 1;
   wizardError.value = null;
@@ -570,6 +659,7 @@ function openWizard(from?: SetupInfo): void {
   w.apiKeyNotCopied = false;
   w.startName = formatCommand(split.startName, from?.scriptStartArgs ?? []);
   w.stopName = formatCommand(split.stopName, from?.scriptStopArgs ?? []);
+  w.customEnv = Object.entries(from?.env.custom ?? {}).map(([name, value]) => customEnvRow(name, value));
   if (from) {
     w.envModelName = from.env.modelName;
     w.envPort = from.env.port;
@@ -609,10 +699,16 @@ function closeWizard(): void {
 }
 // IRI-185: a typed token does not outlive the wizard, however it closes.
 watch(wizardOpen, (open) => {
-  if (!open) wizard.value.apiKey = "";
+  if (open) return;
+  wizard.value.apiKey = "";
+  // replace, not push: Back must not reopen a page that was closed.
+  if (location.hash === setupPageHash()) location.replace(serveHash());
 });
 
-const STEPS = ["Type", "Model", "Scripts", "Placement", "Review"];
+const STEPS = ["Type", "Model", "Scripts", "Environment", "Placement", "Review"];
+const ENV_STEP = 4;
+const PLACEMENT_STEP = 5;
+const REVIEW_STEP = 6;
 
 /** IR-152: field-level messages for typed-but-invalid paths (the error
  *  banner alone left the owner guessing which box was wrong). Empty paths are
@@ -635,9 +731,10 @@ const workerCap = MAX_SETUP_NODES - 1;
 function gotoStep(n: number): void {
   if (n < 1 || n > maxVisited.value || n === step.value) return;
   wizardError.value = null;
+  fullText.value = null;
   step.value = n;
   if (n === 2) void loadModelChoices(modelSearch.value);
-  if (n === 4) void loadPlacement();
+  if (n === PLACEMENT_STEP) void loadPlacement();
 }
 
 /** Step 3 gate: rules first, then an automatic head-side `test -x` (IR-152:
@@ -691,20 +788,27 @@ async function nextStep(): Promise<void> {
       }
     }
   }
-  if (step.value < 5) {
+  if (step.value === ENV_STEP && envErrorCount.value > 0) {
+    pageAt.value.env = Math.floor(envErrors.value.findIndex((e) => e !== null) / PAGE_SIZE.env);
+    wizardError.value = envErrorCount.value === 1 ? "fix the marked variable to continue" : `fix the ${envErrorCount.value} marked variables to continue`;
+    return;
+  }
+  if (step.value < REVIEW_STEP) {
+    fullText.value = null;
     step.value += 1;
     maxVisited.value = Math.max(maxVisited.value, step.value);
     if (step.value === 2) void loadModelChoices("");
-    if (step.value === 4) void loadPlacement();
+    if (step.value === PLACEMENT_STEP) void loadPlacement();
   }
 }
 
 function prevStep(): void {
   wizardError.value = null;
+  fullText.value = null;
   if (step.value > 1) step.value -= 1;
 }
 
-/* Step 2 — model search over the NAS catalog (chained HF handled in step 4). */
+/* Step 2 — model search over the NAS catalog (chained HF handled in step 5). */
 
 const modelChoices = ref<Array<{ name: string; runtime: string; repository: string; bytes: number }>>([]);
 const modelSearch = ref("");
@@ -722,6 +826,7 @@ async function loadModelChoices(q: string): Promise<void> {
 
 let searchTimer: ReturnType<typeof setTimeout> | undefined;
 function onModelSearch(): void {
+  pageAt.value.models = 0;
   clearTimeout(searchTimer);
   searchTimer = setTimeout(() => void loadModelChoices(modelSearch.value), 300);
 }
@@ -761,14 +866,15 @@ async function onValidate(): Promise<void> {
   }
 }
 
-/* Step 4 — placement: per-node plan + staged transfers on the created setup. */
+/* Step 5 — placement: per-node plan + staged transfers on the created setup. */
 
 const placementRows = ref<null | PlacementRow[]>(null);
 
 // Placement tie-in (SPEC §11.6): a failed capacity check offers
 // "Clean up disk — est. +N GB" from the node's latest audit.
 const CAPACITY_RE = /needs \d+ bytes, only \d+ free/;
-const capacityRows = computed(() => (placementRows.value ?? []).filter((p) => p.action === "unavailable" && p.reason !== null && CAPACITY_RE.test(p.reason)));
+const isCapacityRow = (p: PlacementRow): boolean => p.action === "unavailable" && p.reason !== null && CAPACITY_RE.test(p.reason);
+const capacityRows = computed(() => (placementRows.value ?? []).filter(isCapacityRow));
 const hygieneOffers = ref<Map<string, number>>(new Map());
 const hygieneNode = ref<{ id: string; name: string } | null>(null);
 /** IR-240: refetch per capacityRows change (no once-per-node guard) and on
@@ -816,6 +922,8 @@ function wizardInput(): SetupCreateInput {
   const w = wizard.value;
   const commandError = startCommand.value.error ?? stopCommand.value.error;
   if (commandError !== null) throw new Error(`fix the ${startCommand.value.error !== null ? "start" : "stop"} command on the Scripts step: ${commandError}`);
+  const envError = envErrors.value.find((e) => e !== null);
+  if (envError != null) throw new Error(`fix this on the Environment step: ${envError}`);
   return {
     name: w.name.trim() || w.model,
     kind: w.kind,
@@ -832,6 +940,7 @@ function wizardInput(): SetupCreateInput {
       port: w.envPort,
       extraArgs: w.envExtraArgs ? w.extraArgs : "",
       modelPath: w.envModelPath,
+      custom: customEnvPayload(w.customEnv),
     },
     captureProxy: w.capture,
     bodyRetention: w.retain,
@@ -956,7 +1065,7 @@ async function refreshWizardTransfer(): Promise<void> {
   }
 }
 
-/* Step 5 — create (if the placement step was skipped) and start. */
+/* Step 6 — create (if the placement step was skipped) and start. */
 
 async function onFinish(): Promise<void> {
   busy.value = true;
@@ -985,7 +1094,7 @@ async function onFinish(): Promise<void> {
   }
 }
 
-/** Step 5 — persist a new config without launching it (IR-76). */
+/** Step 6 — persist a new config without launching it (IR-76). */
 async function onSaveOnly(): Promise<void> {
   busy.value = true;
   wizardError.value = null;
@@ -1007,7 +1116,7 @@ function fmtGiB(bytes: number | null): string {
 </script>
 
 <template>
-  <div class="page">
+  <div v-if="!wizardOpen" class="page">
     <header class="pagehead">
       <div>
         <h1>Serve</h1>
@@ -1200,6 +1309,10 @@ function fmtGiB(bytes: number | null): string {
             <dt>scripts</dt><dd class="mono" style="overflow-wrap: anywhere;">{{ formatCommand(selected.scriptStart, selected.scriptStartArgs) }} <span class="faint">start</span> · {{ formatCommand(selected.scriptStop, selected.scriptStopArgs) }} <span class="faint">stop</span></dd>
             <dt>bearer token</dt><dd>{{ selected.apiKeySet ? "set" : "none" }} <span class="faint">· for Irori’s probe and benchmarks</span></dd>
             <dt>env</dt><dd>{{ [selected.env.modelName ? "MODEL_NAME" : null, selected.env.port && !selected.captureProxy ? "PORT" : null, selected.env.extraArgs !== "" ? "EXTRA_ARGS" : null, selected.env.modelPath ? "MODEL_PATH" : null].filter(Boolean).join(" · ") || "none" }}{{ selected.captureProxy ? " · capture on" : "" }}{{ selected.bodyRetention ? " · bodies kept" : "" }}</dd>
+            <template v-if="Object.keys(selected.env.custom).length > 0">
+              <dt>variables</dt>
+              <dd class="mono" style="overflow-wrap: anywhere;"><div v-for="(value, name) in selected.env.custom" :key="name">{{ name }}={{ value }}</div></dd>
+            </template>
           </dl>
 
           <!-- IR-152: the label says what it is (frames stream into telemetry
@@ -1234,240 +1347,271 @@ function fmtGiB(bytes: number | null): string {
         </div>
       </aside>
     </div>
+  </div>
 
-    <!-- Setup wizard: type → model → scripts → placement → review -->
-    <div v-if="wizardOpen" class="drawer-scrim" v-scrim-close="closeWizard">
-      <div class="wizard" role="dialog" aria-modal="true" aria-label="New setup wizard" v-dialog="closeWizard">
-        <div class="card__head wizard__head">
-          <div class="row"><h3>{{ wizard.editId !== null ? "Edit setup" : "New setup" }}</h3><span class="mono faint">nothing runs until you launch</span></div>
-          <button class="iconbtn" aria-label="Close wizard" @click="closeWizard">✕</button>
+  <!-- IR-370: the setup wizard is a page, not a modal: type → model → scripts →
+       environment → placement → review. No step scrolls at 1280×720. -->
+  <div v-else class="setup-page">
+    <header class="setup-page__head">
+      <h1 ref="setupTitle" tabindex="-1">{{ wizard.editId !== null ? "Edit setup" : "New setup" }}</h1>
+      <!-- IR-152: dots navigate back to visited steps. -->
+      <nav class="steps" aria-label="Setup steps">
+        <button
+          v-for="(label, i) in STEPS"
+          :key="label"
+          type="button"
+          class="step-dot step-dot--btn"
+          :class="{ 'is-done': i + 1 < step, 'is-cur': i + 1 === step, 'is-locked': i + 1 > maxVisited }"
+          :aria-current="i + 1 === step ? 'step' : undefined"
+          :disabled="i + 1 > maxVisited"
+          @click="gotoStep(i + 1)"
+        ><i></i>{{ label }}</button>
+      </nav>
+      <button class="btn btn--ghost btn--sm" type="button" @click="closeWizard">Cancel</button>
+    </header>
+
+    <div class="setup-page__body">
+      <section v-if="fullText !== null">
+        <div class="sec">
+          <button ref="fullTextBack" class="btn btn--secondary btn--sm" type="button" @click="closeFull">Back to {{ STEPS[step - 1] }}</button>
+          <PagerNav v-if="fullTextPage.pages > 1" :view="fullTextPage" label="characters" @go="pageAt.text = $event" />
         </div>
-        <!-- IR-152: dots navigate back to visited steps. -->
-        <div class="steps" aria-label="Wizard progress">
-          <button
-            v-for="(label, i) in STEPS"
-            :key="label"
-            type="button"
-            class="step-dot step-dot--btn"
-            :class="{ 'is-done': i + 1 < step, 'is-cur': i + 1 === step, 'is-locked': i + 1 > maxVisited }"
-            :disabled="i + 1 > maxVisited"
-            @click="gotoStep(i + 1)"
-          ><i></i>{{ label }}</button>
+        <p class="mono full-text">{{ fullTextPage.rows.join("") }}</p>
+      </section>
+
+      <section v-show="step === 1 && fullText === null" class="step-cols">
+        <div class="stack">
+          <div class="bs-field">
+            <label class="bs-field__label" for="setup-name">Config name (optional — defaults to the model name)</label>
+            <div class="bs-field__box"><input id="setup-name" v-model="wizard.name" class="bs-field__input" type="text" placeholder="(model name)" /></div>
+          </div>
+          <label class="pick" :class="{ 'is-on': wizard.kind === 'single' }"><input v-model="wizard.kind" type="radio" value="single" name="wtype" /> <strong>Single node</strong><span class="pick__sub">one node serves; the usual case</span></label>
+          <label class="pick" :class="{ 'is-on': wizard.kind === 'cluster' }"><input v-model="wizard.kind" type="radio" value="cluster" name="wtype" /> <strong>Cluster (head + workers)</strong><span class="pick__sub">sharded / multi-node serving · up to 8 nodes</span></label>
+          <div class="bs-field">
+            <label class="bs-field__label" for="setup-head">Head node</label>
+            <select id="setup-head" v-model="wizard.headNodeId" class="select">
+              <option v-for="n in nodes" :key="n.id" :value="n.id">{{ n.name }} · {{ n.kind }}{{ n.online ? "" : " (offline)" }}</option>
+            </select>
+          </div>
         </div>
-
-        <section v-show="step === 1" class="step card__body">
-          <div class="stack">
-            <div class="bs-field">
-              <label class="bs-field__label">Config name (optional — defaults to the model name)</label>
-              <div class="bs-field__box"><input v-model="wizard.name" class="bs-field__input" type="text" placeholder="(model name)" /></div>
-            </div>
-            <div class="stack" style="gap: 8px">
-              <label class="pick" :class="{ 'is-on': wizard.kind === 'single' }"><input v-model="wizard.kind" type="radio" value="single" name="wtype" /> <strong>Single node</strong><div class="stat__sub">one node serves; the usual case</div></label>
-              <label class="pick" :class="{ 'is-on': wizard.kind === 'cluster' }"><input v-model="wizard.kind" type="radio" value="cluster" name="wtype" /> <strong>Cluster (head + workers)</strong><div class="stat__sub">sharded / multi-node serving · up to 8 nodes</div></label>
-            </div>
-            <div class="bs-field">
-              <label class="bs-field__label">Head node</label>
-              <select v-model="wizard.headNodeId" class="select">
-                <option v-for="n in nodes" :key="n.id" :value="n.id">{{ n.name }} · {{ n.kind }}{{ n.online ? "" : " (offline)" }}</option>
-              </select>
-            </div>
-            <div v-if="wizard.kind === 'cluster'" class="bs-field"><label class="bs-field__label">Workers</label>
-              <div class="stack" style="gap: 6px">
-                <label v-for="n in nodes.filter((x) => x.id !== wizard.headNodeId && x.kind !== 'nas')" :key="n.id" class="pick" :class="{ 'is-on': wizard.workerIds.includes(n.id), 'is-capped': !wizard.workerIds.includes(n.id) && wizard.workerIds.length >= workerCap }">
-                  <input type="checkbox" :checked="wizard.workerIds.includes(n.id)" :disabled="!wizard.workerIds.includes(n.id) && wizard.workerIds.length >= workerCap" @change="wizard.workerIds.includes(n.id) ? (wizard.workerIds = wizard.workerIds.filter((x) => x !== n.id)) : wizard.workerIds.length < workerCap && wizard.workerIds.push(n.id)" />
-                  {{ n.name }} · {{ n.kind }}{{ n.online ? "" : " (offline)" }}
-                </label>
-              </div>
-              <!-- IR-152: the 8th click used to be silently ignored. -->
-              <p v-if="workerHint !== null" class="stat__sub">{{ workerHint }}</p>
-            </div>
+        <div v-if="wizard.kind === 'cluster'">
+          <div class="sec"><h2>Workers <span class="faint">· {{ wizard.workerIds.length }} chosen</span></h2><PagerNav :view="workerPage" label="nodes" @go="pageAt.workers = $event" /></div>
+          <div class="pick-grid">
+            <label v-for="n in workerPage.rows" :key="n.id" class="pick" :class="{ 'is-on': wizard.workerIds.includes(n.id), 'is-capped': !wizard.workerIds.includes(n.id) && wizard.workerIds.length >= workerCap }">
+              <input type="checkbox" :checked="wizard.workerIds.includes(n.id)" :disabled="!wizard.workerIds.includes(n.id) && wizard.workerIds.length >= workerCap" @change="wizard.workerIds.includes(n.id) ? (wizard.workerIds = wizard.workerIds.filter((x) => x !== n.id)) : wizard.workerIds.length < workerCap && wizard.workerIds.push(n.id)" />
+              <span class="pick__text pick__text--node">{{ n.name }} · {{ n.kind }}{{ n.online ? "" : " (offline)" }}</span>
+            </label>
           </div>
-        </section>
+          <!-- IR-152: the 8th click used to be silently ignored. -->
+          <p v-if="workerHint !== null" class="bs-field__hint hint">{{ workerHint }}</p>
+        </div>
+      </section>
 
-        <section v-show="step === 2" class="step card__body">
-          <div class="stack">
-            <div class="bs-field bs-field--mono">
-              <div class="bs-field__box"><input v-model="modelSearch" class="bs-field__input" type="search" placeholder="Search the NAS catalog…" @input="onModelSearch" /></div>
-            </div>
-            <div class="pick-grid" style="max-height: 340px; overflow-y: auto">
-              <label v-for="m in modelChoices" :key="m.name" class="pick" :class="{ 'is-on': wizard.model === m.name }">
-                <input type="radio" name="wmodel" :checked="wizard.model === m.name" @change="onPickModel(m.name)" />
-                <span style="flex: 1; min-width: 0;">
-                  <strong>{{ m.name }}</strong> <span class="chip">{{ m.runtime }}</span> <span class="chip">{{ fmtGiB(m.bytes) }}</span>
-                  <span class="stat__sub mono" style="display: block; overflow-wrap: anywhere;">{{ m.repository }}</span>
-                </span>
-              </label>
-              <p v-if="modelChoices.length === 0" class="faint">no catalog matches — the exact HF repo id can be typed below for a chained download</p>
-            </div>
-            <div class="bs-field bs-field--mono">
-              <label class="bs-field__label">Model (catalog name or HF repo id)</label>
-              <div class="bs-field__box"><input v-model="wizard.model" class="bs-field__input" /></div>
-            </div>
-            <div class="bs-field bs-field--mono">
-              <label class="bs-field__label">Serving port (script-defined; probed for health)</label>
-              <div class="bs-field__box"><input v-model.number="wizardPort" class="bs-field__input" type="number" min="1" max="65535" /></div>
-              <!-- IRI-186: a note, not an error — saving is never port-blocked; only Start is. -->
-              <p v-if="portClash !== null" class="bs-field__hint">{{ portClash }}</p>
-            </div>
+      <section v-show="step === 2 && fullText === null" class="step-cols step-cols--model">
+        <div>
+          <div class="sec">
+            <input v-model="modelSearch" class="input model-search" type="search" placeholder="Search the NAS catalog…" aria-label="Search the NAS catalog" @input="onModelSearch" />
+            <PagerNav :view="modelPage" label="models" @go="pageAt.models = $event" />
           </div>
-        </section>
-
-        <section v-show="step === 3" class="step card__body">
-          <div class="stack">
-            <!-- IR-152: the old placeholder suggested ~ paths the head resolves
-                 literally; tilde is rejected with an actionable message. -->
-            <div class="bs-field bs-field--mono">
-              <label class="bs-field__label">Scripts folder — absolute path on the head</label>
-              <div class="bs-field__box" :class="{ 'is-invalid': folderPathError !== null }"><input v-model="wizard.recipeFolder" class="bs-field__input" placeholder="/home/you/developer/recipes/GLM-5.3-Flash-EXL3" /></div>
-              <p v-if="folderPathError !== null" class="bs-field__hint field-error">{{ folderPathError }}</p>
-            </div>
-            <div class="cols cols-2" style="gap: 10px">
-              <div class="bs-field bs-field--mono">
-                <label class="bs-field__label">Start command</label>
-                <div class="bs-field__box" :class="{ 'is-invalid': startPathError !== null }"><input v-model="wizard.startName" class="bs-field__input" placeholder="start.sh · or · engine/server/service.sh start" /></div>
-                <p v-if="startPathError !== null" class="bs-field__hint field-error">{{ startPathError }}</p>
-              </div>
-              <div class="bs-field bs-field--mono">
-                <label class="bs-field__label">Stop command — required</label>
-                <div class="bs-field__box" :class="{ 'is-invalid': stopPathError !== null }"><input v-model="wizard.stopName" class="bs-field__input" placeholder="stop.sh · or · engine/server/service.sh stop" /></div>
-                <p v-if="stopPathError !== null" class="bs-field__hint field-error">{{ stopPathError }}</p>
-              </div>
-            </div>
-            <div class="row">
-              <!-- IR-152: Next already validates on the head (test -x) before
-                   saving; this re-checks without moving. -->
-              <button class="btn btn--secondary btn--sm" :disabled="validating" @click="onValidate">{{ validating ? "validating…" : "Re-check scripts on head" }}</button>
-              <template v-if="validation !== null">
-                <span v-for="v in validation" :key="v.script" class="chip" :class="v.ok ? 'chip--ok' : 'chip--warn'">
-                  <span class="dot" :class="v.ok ? 'dot--ok' : 'dot--warn'" aria-hidden="true"></span>
-                  {{ v.ok ? "exists & executable" : v.error }}
-                </span>
-              </template>
-            </div>
-            <div class="bs-field"><label class="bs-field__label">Optional env exports for the scripts</label>
-              <div class="env-grid">
-                <label class="pick" :class="{ 'is-on': wizard.envModelName }"><input v-model="wizard.envModelName" type="checkbox" /> MODEL_NAME</label>
-                <label class="pick" :class="{ 'is-on': wizard.envPort }"><input v-model="wizard.envPort" type="checkbox" /> PORT</label>
-                <label class="pick" :class="{ 'is-on': wizard.envModelPath }"><input v-model="wizard.envModelPath" type="checkbox" /> MODEL_PATH <span class="stat__sub">via modelctl path --local</span></label>
-                <label class="pick" :class="{ 'is-on': wizard.envExtraArgs }"><input v-model="wizard.envExtraArgs" type="checkbox" /> EXTRA_ARGS</label>
-              </div>
-              <div v-if="wizard.envExtraArgs" class="bs-field bs-field--mono" style="margin-top: 6px">
-                <div class="bs-field__box"><input v-model="wizard.extraArgs" class="bs-field__input" placeholder="--thinking --vision …" /></div>
-              </div>
-              <label class="pick" :class="{ 'is-on': wizard.capture }" style="margin-top: 6px"><input v-model="wizard.capture" type="checkbox" @change="onCaptureToggle" /> Capture usage <span class="stat__sub">agent proxies the LAN port, records per-request usage; the start script must honor $PORT.</span></label>
-              <label v-if="wizard.capture" class="pick" :class="{ 'is-on': wizard.retain }" style="margin-top: 6px"><input v-model="wizard.retain" type="checkbox" /> Keep bodies <span class="stat__sub">stores deduped request/response bodies for chat reconstruction (capped).</span></label>
-            </div>
-            <!-- IRI-185 (ADR-0026): write-only. The field is never prefilled;
-                 a stored token is only reported as present. -->
-            <div class="bs-field bs-field--mono">
-              <label class="bs-field__label" for="wizard-api-key">API bearer token — optional</label>
-              <div class="bs-field__box" :class="{ 'is-invalid': apiKeyFieldError !== null }"><input id="wizard-api-key" v-model="wizard.apiKey" class="bs-field__input" type="password" autocomplete="new-password" spellcheck="false" :placeholder="wizard.apiKeyStored ? 'a token is stored — type a new one to replace it' : 'only if the engine’s API requires one'" /></div>
-              <p v-if="apiKeyFieldError !== null" class="bs-field__hint field-error">{{ apiKeyFieldError }}</p>
-              <p v-else class="bs-field__hint">Irori sends it as <span class="mono">Authorization: Bearer …</span> on its own calls to this engine: the health probe and benchmarks. Stored encrypted and never shown again. It is not passed to the scripts, and your own clients still send theirs.</p>
-              <p v-if="wizard.apiKeyNotCopied" class="bs-field__hint">The original setup’s token is not copied — enter it again if this copy needs one.</p>
-              <label v-if="wizard.apiKeyStored && wizard.apiKey.trim() === ''" class="pick" :class="{ 'is-on': wizard.apiKeyClear }" style="margin-top: 6px"><input v-model="wizard.apiKeyClear" type="checkbox" /> Remove the stored token</label>
-            </div>
+          <div class="pick-grid">
+            <label v-for="m in modelPage.rows" :key="m.name" class="pick pick--model" :class="{ 'is-on': wizard.model === m.name }">
+              <input type="radio" name="wmodel" :checked="wizard.model === m.name" @change="onPickModel(m.name)" />
+              <span class="pick__text">
+                <strong>{{ m.name }}</strong>
+                <span class="pick__sub">{{ m.repository }}</span>
+                <span class="pick__sub">{{ m.runtime }} · {{ fmtGiB(m.bytes) }}</span>
+              </span>
+            </label>
           </div>
-        </section>
-
-        <section v-show="step === 4" class="step card__body">
-          <div class="stack">
-            <!-- IR-152: state-shaped vocabulary shared with the Models page
-                 (placementChip) — raw verbs read as two meanings of one concept. -->
-            <dl v-if="placementRows !== null" class="kv">
-              <template v-for="row in placementRows" :key="row.node.id">
-                <dt>{{ row.node.name }} · {{ row.node.role }}</dt>
-                <dd>
-                  <span class="chip" :class="placementChip(row.action).cls">{{ placementChip(row.action).label }}</span>
-                  <template v-if="row.reason !== null"> {{ row.reason }}</template>
-                  <template v-if="row.bytes !== null"> · {{ fmtGiB(row.bytes) }}</template>
-                </dd>
-              </template>
-            </dl>
-            <p v-else class="stat__sub">{{ wizard.model }} is absent from the NAS catalog — staging will chain the HF download (NAS first, then the cluster).</p>
-            <div v-for="row in capacityRows" :key="row.node.id" class="row row--between" style="margin-top: 6px">
-              <span class="stat__sub">{{ row.node.name }}: {{ row.reason }}</span>
-              <button class="btn btn--secondary btn--sm" @click="openHygiene(row.node.id, row.node.name)">
-                Clean up disk<template v-if="(hygieneOffers.get(row.node.id) ?? 0) > 0"> — est. +{{ fmtGiB(hygieneOffers.get(row.node.id) ?? 0) }}</template>
-              </button>
-            </div>
-            <div class="row row--between">
-              <span class="stat__sub">missing models are copied to the nodes in staged progress — Start runs whenever you launch it.</span>
-              <button class="btn btn--secondary btn--sm" :disabled="staging" @click="onStageTransfers">{{ staging ? "staging…" : "Stage transfers" }}</button>
-            </div>
-            <div v-if="activeTransfer !== null" class="stack">
-              <div v-for="(stage, i) in activeTransfer.stages" :key="i" class="stage">
-                <span>{{ stage.label }}</span>
-                <div class="bar"><div class="bar__fill" :style="{ width: `${stagePercent(stage)}%` }"></div></div>
-                <span class="val">{{ stageVal(stage) }}</span>
-              </div>
-              <div class="row row--between">
-                <span class="stat__sub">transfer {{ activeTransfer.status }}</span>
-                <button v-if="activeTransfer.status === 'running'" class="bs-link bs-link--thread" @click="onCancelTransfer">Cancel transfer</button>
-              </div>
-            </div>
+          <p v-if="modelChoices.length === 0" class="faint">no catalog matches — type the exact HF repo id for a chained download</p>
+        </div>
+        <div class="stack">
+          <div class="bs-field bs-field--mono">
+            <label class="bs-field__label" for="setup-model">Model (catalog name or HF repo id)</label>
+            <div class="bs-field__box"><input id="setup-model" v-model="wizard.model" class="bs-field__input" /></div>
           </div>
-        </section>
-
-        <section v-show="step === 5" class="step card__body">
-          <div class="stack" style="gap: 14px">
-            <div>
-              <!-- IR-152: this is a configuration summary, not what runs now. -->
-              <p class="stat__sub" style="margin: 0 0 4px"><strong>Configuration</strong></p>
-              <dl class="kv">
-                <dt>name</dt><dd>{{ wizard.name.trim() || wizard.model }}</dd>
-                <dt>model</dt><dd class="mono">{{ wizard.model }}</dd>
-                <dt>type</dt><dd>{{ wizard.kind === "cluster" ? "cluster" : "single node" }}</dd>
-                <template v-if="wizard.kind === 'cluster'">
-                  <dt>head</dt><dd><span class="chip">{{ nodeName(wizard.headNodeId) }}</span></dd>
-                  <dt>workers</dt><dd><span v-for="id in wizard.workerIds" :key="id" class="chip" style="margin-right: 4px">{{ nodeName(id) }}</span><span v-if="wizard.workerIds.length === 0" class="faint">none</span></dd>
-                </template>
-                <template v-else>
-                  <dt>node</dt><dd><span class="chip">{{ nodeName(wizard.headNodeId) }}</span></dd>
-                </template>
-              </dl>
-            </div>
-            <div>
-              <p class="stat__sub" style="margin: 0 0 4px"><strong>Port and health</strong></p>
-              <dl class="kv">
-                <dt>port</dt><dd>{{ wizardPort }} <span class="faint">· probed for health</span></dd>
-                <dt>bearer token</dt><dd>{{ apiKeyReviewText(apiKeyDraft) }}</dd>
-              </dl>
-              <p v-if="portClash !== null" class="stat__sub faint" style="margin: 4px 0 0">{{ portClash }}</p>
-            </div>
-            <div>
-              <p class="stat__sub" style="margin: 0 0 4px"><strong>Scripts</strong></p>
-              <dl class="kv">
-                <dt>start</dt><dd class="mono" style="overflow-wrap: anywhere;">{{ composedStart }}<template v-if="startCommand.args.length > 0"> <span class="faint">with {{ startCommand.args.length === 1 ? "argument" : "arguments" }}</span> <span v-for="(arg, i) in startCommand.args" :key="i" class="chip">{{ arg }}</span></template></dd>
-                <dt>stop</dt><dd class="mono" style="overflow-wrap: anywhere;">{{ composedStop }}<template v-if="stopCommand.args.length > 0"> <span class="faint">with {{ stopCommand.args.length === 1 ? "argument" : "arguments" }}</span> <span v-for="(arg, i) in stopCommand.args" :key="i" class="chip">{{ arg }}</span></template> <span class="faint">(re-checked at every start)</span></dd>
-              </dl>
-            </div>
-            <div>
-              <p class="stat__sub" style="margin: 0 0 4px"><strong>Environment</strong></p>
-              <p style="margin: 0">
-                <template v-if="envChips.length === 0"><span class="faint">no env exports, no capture</span></template>
-                <span v-for="c in envChips" :key="c" class="chip mono" style="margin: 0 4px 4px 0">{{ c }}</span>
-              </p>
-            </div>
+          <div class="bs-field bs-field--mono">
+            <label class="bs-field__label" for="setup-port">Serving port</label>
+            <div class="bs-field__box"><input id="setup-port" v-model.number="wizardPort" class="bs-field__input" type="number" min="1" max="65535" /></div>
+            <p class="bs-field__hint hint">Set by the script; Irori probes it for health.</p>
+            <!-- IRI-186: a note, not an error — saving is never port-blocked; only Start is. -->
+            <p v-if="portClash !== null" class="bs-field__hint hint">{{ portClash }}</p>
           </div>
-        </section>
+        </div>
+      </section>
 
-        <!-- IR-152: the error sits above the footer, next to the fields it
-             refers to (it used to render below the sticky footer, far away). -->
-        <p v-if="draftNotice" class="banner" style="margin: 0 16px 10px">{{ draftNotice }}</p>
-        <p v-if="wizardError" class="banner banner--warn" style="margin: 0 16px 10px">{{ wizardError }}</p>
+      <section v-show="step === 3 && fullText === null" class="step-cols">
+        <div class="stack">
+          <div class="sec sec--flush"><h2>Commands</h2></div>
+          <!-- IR-152: the old placeholder suggested ~ paths the head resolves
+               literally; tilde is rejected with an actionable message. -->
+          <div class="bs-field bs-field--mono">
+            <label class="bs-field__label" for="setup-folder">Scripts folder — absolute path on the head</label>
+            <div class="bs-field__box" :class="{ 'is-invalid': folderPathError !== null }"><input id="setup-folder" v-model="wizard.recipeFolder" class="bs-field__input" placeholder="/home/you/recipes/GLM-5.3-Flash-EXL3" /></div>
+            <p v-if="folderPathError !== null" class="bs-field__hint field-error">{{ folderPathError }}</p>
+          </div>
+          <div class="bs-field bs-field--mono">
+            <label class="bs-field__label" for="setup-start">Start command</label>
+            <div class="bs-field__box" :class="{ 'is-invalid': startPathError !== null }"><input id="setup-start" v-model="wizard.startName" class="bs-field__input" placeholder="start.sh or service.sh start" /></div>
+            <p v-if="startPathError !== null" class="bs-field__hint field-error">{{ startPathError }}</p>
+          </div>
+          <div class="bs-field bs-field--mono">
+            <label class="bs-field__label" for="setup-stop">Stop command — required</label>
+            <div class="bs-field__box" :class="{ 'is-invalid': stopPathError !== null }"><input id="setup-stop" v-model="wizard.stopName" class="bs-field__input" placeholder="stop.sh or service.sh stop" /></div>
+            <p v-if="stopPathError !== null" class="bs-field__hint field-error">{{ stopPathError }}</p>
+          </div>
+          <div class="row row--wrap">
+            <!-- IR-152: Next already validates on the head (test -x) before
+                 saving; this re-checks without moving. -->
+            <button class="btn btn--secondary btn--sm" type="button" :disabled="validating" @click="onValidate">{{ validating ? "validating…" : "Re-check scripts on head" }}</button>
+            <template v-if="validation !== null">
+              <span v-for="(v, i) in validation" :key="i" class="chip" :class="v.ok ? 'chip--ok' : 'chip--warn'">
+                <span class="dot" :class="v.ok ? 'dot--ok' : 'dot--warn'" aria-hidden="true"></span>
+                {{ i === 0 ? "start" : "stop" }}: {{ v.ok ? "executable" : v.error }}
+              </span>
+            </template>
+          </div>
+        </div>
+        <div class="stack stack--tight">
+          <div class="sec sec--flush"><h2>Engine access</h2></div>
+          <label class="pick" :class="{ 'is-on': wizard.capture }"><input v-model="wizard.capture" type="checkbox" @change="onCaptureToggle" /> Capture usage <span class="pick__sub">The agent proxies the LAN port and records per-request usage; the start script must honor $PORT.</span></label>
+          <label v-if="wizard.capture" class="pick" :class="{ 'is-on': wizard.retain }"><input v-model="wizard.retain" type="checkbox" /> Keep bodies <span class="pick__sub">Stores deduped request/response bodies for chat reconstruction (capped).</span></label>
+          <!-- IRI-185 (ADR-0026): write-only. The field is never prefilled;
+               a stored token is only reported as present. -->
+          <div class="bs-field bs-field--mono">
+            <label class="bs-field__label" for="wizard-api-key">API bearer token — optional</label>
+            <div class="bs-field__box" :class="{ 'is-invalid': apiKeyFieldError !== null }"><input id="wizard-api-key" v-model="wizard.apiKey" class="bs-field__input" type="password" autocomplete="new-password" spellcheck="false" :placeholder="wizard.apiKeyStored ? 'stored — type to replace it' : 'only if the engine requires one'" /></div>
+            <p v-if="apiKeyFieldError !== null" class="bs-field__hint field-error">{{ apiKeyFieldError }}</p>
+            <p class="bs-field__hint hint">Irori sends it on its own calls to this engine: the health probe and benchmarks. Stored encrypted and never shown again. It is not passed to the scripts, and your own clients still send theirs.</p>
+            <p v-if="wizard.apiKeyNotCopied" class="bs-field__hint hint">The original setup’s token is not copied — enter it again if this copy needs one.</p>
+          </div>
+          <label v-if="wizard.apiKeyStored && wizard.apiKey.trim() === ''" class="pick" :class="{ 'is-on': wizard.apiKeyClear }"><input v-model="wizard.apiKeyClear" type="checkbox" /> Remove the stored token</label>
+        </div>
+      </section>
 
-        <div class="card__head wizard__foot">
-          <span class="stat__sub">step {{ step }} of 5</span>
+      <section v-show="step === ENV_STEP && fullText === null" class="step-cols step-cols--env">
+        <div class="stack stack--tight">
+          <div class="sec sec--flush"><h2>Set by Irori</h2></div>
+          <label class="pick" :class="{ 'is-on': wizard.envModelName }"><input v-model="wizard.envModelName" type="checkbox" /> MODEL_NAME</label>
+          <label class="pick" :class="{ 'is-on': wizard.envPort }"><input v-model="wizard.envPort" type="checkbox" /> PORT</label>
+          <label class="pick" :class="{ 'is-on': wizard.envModelPath }"><input v-model="wizard.envModelPath" type="checkbox" /> MODEL_PATH <span class="faint">via modelctl path --local</span></label>
+          <label class="pick" :class="{ 'is-on': wizard.envExtraArgs }"><input v-model="wizard.envExtraArgs" type="checkbox" /> EXTRA_ARGS</label>
+          <input v-if="wizard.envExtraArgs" v-model="wizard.extraArgs" class="input mono" placeholder="--thinking --vision …" aria-label="EXTRA_ARGS value" />
+          <ul class="env-hints">
+            <li>Values are plain text: no secrets.</li>
+            <li>Passed as typed; <span class="mono">$VAR</span> is not expanded.</li>
+            <li>A script that uses Docker must forward them (<span class="mono">-e NAME</span>).</li>
+            <li>Scripts run on the head only.</li>
+            <li>Changes apply at the next start.</li>
+          </ul>
+        </div>
+        <div>
+          <div class="sec">
+            <h2>Your variables</h2>
+            <span class="row"><span v-if="envErrorCount > 0" class="env-bad">{{ envErrorCount }} to fix</span><PagerNav :view="envPage" label="variables" @go="pageAt.env = $event" /></span>
+          </div>
+          <p v-if="envPage.total === 0" class="faint">None yet. Add one to pass it to the start and stop scripts.</p>
+          <div v-for="{ row, error: rowError } in envPage.rows" :key="row.key" class="env-row">
+            <input :id="`env-name-${row.key}`" v-model="row.name" class="input mono" :class="{ 'is-bad': rowError !== null }" placeholder="NAME" aria-label="Variable name" autocapitalize="off" autocomplete="off" spellcheck="false" :aria-invalid="rowError !== null" :aria-describedby="rowError !== null ? `env-error-${row.key}` : undefined" />
+            <input v-model="row.value" class="input mono" :class="{ 'is-bad': rowError !== null }" placeholder="value" :aria-label="`Value of ${row.name || 'the variable'}`" autocapitalize="off" autocomplete="off" spellcheck="false" :aria-invalid="rowError !== null" :aria-describedby="rowError !== null ? `env-error-${row.key}` : undefined" />
+            <button class="iconbtn" type="button" :aria-label="`Remove ${row.name || 'variable'}`" @click="removeEnvRow(row.key)">✕</button>
+            <p v-if="rowError !== null" :id="`env-error-${row.key}`" class="field-error">{{ rowError }}</p>
+          </div>
           <div class="row">
-            <button v-if="step > 1" class="btn btn--secondary btn--sm" @click="prevStep">Back</button>
-            <button v-if="step === 5 && wizard.editId === null" class="btn btn--secondary btn--sm" :disabled="busy" @click="onSaveOnly">{{ busy ? "working…" : "Save without starting" }}</button>
-            <button v-if="step < 5" class="btn btn--primary btn--sm" :disabled="validating" @click="nextStep">{{ validating && step === 3 ? "checking…" : `Next · ${STEPS[step]}` }}</button>
-            <button v-else class="btn btn--primary btn--sm" :disabled="busy" @click="onFinish">{{ busy ? "working…" : wizard.editId !== null ? "Save" : "Create & start" }}</button>
+            <button class="btn btn--secondary btn--sm" type="button" :disabled="wizard.customEnv.length >= MAX_CUSTOM_ENV_VARS" @click="addEnvRow">Add variable</button>
+            <span v-if="wizard.customEnv.length >= MAX_CUSTOM_ENV_VARS" class="bs-field__hint">{{ MAX_CUSTOM_ENV_VARS }} of {{ MAX_CUSTOM_ENV_VARS }} used</span>
           </div>
         </div>
-      </div>
+      </section>
+
+      <section v-show="step === PLACEMENT_STEP && fullText === null" class="step-cols">
+        <div>
+          <div class="sec"><h2>Model on each node</h2></div>
+          <!-- IR-152: state-shaped vocabulary shared with the Models page
+               (placementChip) — raw verbs read as two meanings of one concept. -->
+          <template v-if="placementRows !== null">
+            <div v-for="row in placementRows" :key="row.node.id" class="place-row">
+              <span class="place-row__node"><LongText :text="row.node.name" :limit="8" compact @show="showFull" /><span class="faint">{{ row.node.role }}</span></span>
+              <LongText v-if="row.reason !== null" class="place-row__why" :text="row.reason" :limit="70" @show="showFull" />
+              <span v-else class="place-row__why">{{ row.bytes !== null ? fmtGiB(row.bytes) : "" }}</span>
+              <button v-if="isCapacityRow(row)" class="btn btn--secondary btn--sm" type="button" @click="openHygiene(row.node.id, row.node.name)">
+                Clean up<template v-if="(hygieneOffers.get(row.node.id) ?? 0) > 0"> · +{{ fmtGiB(hygieneOffers.get(row.node.id) ?? 0) }}</template>
+              </button>
+              <span v-else class="chip" :class="placementChip(row.action).cls">{{ placementChip(row.action).label }}</span>
+            </div>
+          </template>
+          <p v-else class="bs-field__hint hint full-text">{{ wizard.model }} is absent from the NAS catalog — staging will chain the HF download (NAS first, then the cluster).</p>
+        </div>
+        <div>
+          <div class="sec"><h2>Transfers</h2><PagerNav :view="stagePage" label="transfers" @go="pageAt.stages = $event" /></div>
+          <div v-for="stage in stagePage.rows" :key="`${stage.label}-${stage.nodeId}`" class="stage-row">
+            <LongText class="stage-row__label" :text="stage.label" :limit="36" compact @show="showFull" />
+            <LongText v-if="stage.status === 'failed'" class="stage-row__error" :text="stageVal(stage)" :limit="50" @show="showFull" />
+            <template v-else>
+              <div class="bar"><div class="bar__fill" :style="{ width: `${stagePercent(stage)}%` }"></div></div>
+              <span class="stage-row__val">{{ stageVal(stage) }}</span>
+            </template>
+          </div>
+          <div v-if="activeTransfer !== null" class="row row--between stage-foot">
+            <span class="bs-field__hint">transfer {{ activeTransfer.status }}</span>
+            <button v-if="activeTransfer.status === 'running'" class="bs-link bs-link--thread" type="button" @click="onCancelTransfer">Cancel transfer</button>
+          </div>
+          <div v-if="activeTransfer?.status !== 'running'" class="stack stack--tight">
+            <p class="bs-field__hint hint">Missing models are copied to the nodes. Start runs whenever you launch it.</p>
+            <div><button class="btn btn--secondary btn--sm" type="button" :disabled="staging" @click="onStageTransfers">{{ staging ? "staging…" : "Stage transfers" }}</button></div>
+          </div>
+        </div>
+      </section>
+
+      <section v-show="step === REVIEW_STEP && fullText === null" class="step-cols">
+        <div>
+          <!-- IR-152: this is a configuration summary, not what runs now. -->
+          <div class="sec"><h2>Configuration</h2></div>
+          <dl class="review">
+            <dt>name</dt><dd><LongText :text="wizard.name.trim() || wizard.model" @show="showFull" /></dd>
+            <dt>model</dt><dd><LongText :text="wizard.model" @show="showFull" /></dd>
+            <dt>type</dt><dd>{{ wizard.kind === "cluster" ? "cluster" : "single node" }}</dd>
+            <dt>{{ wizard.kind === "cluster" ? "head" : "node" }}</dt><dd>{{ nodeName(wizard.headNodeId) }}</dd>
+            <template v-if="wizard.kind === 'cluster'">
+              <dt>workers</dt><dd><LongText :text="wizard.workerIds.map(nodeName).join(' · ') || 'none'" :limit="160" @show="showFull" /></dd>
+            </template>
+            <dt>port</dt><dd>{{ wizardPort }} <span class="faint">· probed for health</span></dd>
+            <dt>token</dt><dd>{{ apiKeyReviewText(apiKeyDraft) }}</dd>
+          </dl>
+          <p v-if="portClash !== null" class="bs-field__hint hint review-note"><LongText :text="portClash" :limit="160" @show="showFull" /></p>
+          <div class="sec"><h2>Scripts</h2><span class="bs-field__hint">re-checked at every start</span></div>
+          <dl class="review">
+            <dt>start</dt><dd><LongText :text="formatCommand(composedStart, startCommand.args)" @show="showFull" /></dd>
+            <dt>stop</dt><dd><LongText :text="formatCommand(composedStop, stopCommand.args)" @show="showFull" /></dd>
+          </dl>
+        </div>
+        <div>
+          <div class="sec"><h2>Environment</h2></div>
+          <dl class="review">
+            <dt>by Irori</dt><dd><LongText :text="iroriEnvText" @show="showFull" /></dd>
+            <dt>capture</dt><dd>{{ wizard.capture ? (wizard.retain ? "on · bodies kept" : "on") : "off" }}</dd>
+          </dl>
+          <div class="sec"><h2>Your variables</h2><PagerNav :view="reviewEnvPage" label="variables" @go="pageAt.reviewEnv = $event" /></div>
+          <p v-if="reviewEnvPage.total === 0" class="faint">none</p>
+          <div v-for="line in reviewEnvPage.rows" :key="line" class="review-env mono"><LongText :text="line" :limit="55" @show="showFull" /></div>
+        </div>
+      </section>
     </div>
+
+    <!-- IR-152: the error sits beside the buttons that raised it. -->
+    <footer class="setup-page__foot">
+      <div class="setup-page__msg" role="status">
+        <LongText v-if="wizardError" class="field-error" :text="wizardError" :limit="160" @show="showFull" />
+        <LongText v-else-if="draftNotice" :text="draftNotice" :limit="160" @show="showFull" />
+        <template v-else>nothing runs until you launch</template>
+      </div>
+      <div class="row">
+        <button v-if="step > 1" class="btn btn--secondary btn--sm" type="button" @click="prevStep">Back</button>
+        <button v-if="step === REVIEW_STEP && wizard.editId === null" class="btn btn--secondary btn--sm" type="button" :disabled="busy" @click="onSaveOnly">{{ busy ? "working…" : "Save without starting" }}</button>
+        <button v-if="step < REVIEW_STEP" class="btn btn--primary btn--sm" type="button" :disabled="validating" @click="nextStep">{{ validating && step === 3 ? "checking…" : `Next · ${STEPS[step]}` }}</button>
+        <button v-else class="btn btn--primary btn--sm" type="button" :disabled="busy" @click="onFinish">{{ busy ? "working…" : wizard.editId !== null ? "Save" : "Create & start" }}</button>
+      </div>
+    </footer>
   </div>
 
   <CleanupDrawer v-if="hygieneNode !== null" :node-id="hygieneNode.id" :node-name="hygieneNode.name" @close="closeHygiene" />
@@ -1651,35 +1795,268 @@ function fmtGiB(bytes: number | null): string {
   min-height: 44px;
 }
 
-.wizard {
-  width: min(720px, 100%);
-  max-height: 92vh;
-  overflow: auto;
-  background: var(--surface);
-  border: 1px solid var(--rule-2);
-  border-radius: var(--radius-panel);
-  padding-bottom: 4px;
+/* IR-370: the setup page — head, step, buttons. The shell rule in irori.css
+   stretches it to the viewport; the step takes what is left. */
+.setup-page {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
 }
-/* IRI-042: the wizard chrome stays pinned while the step body scrolls. */
-.wizard__head {
-  position: sticky;
-  top: 0;
-  z-index: 2;
-  background: var(--surface);
+.setup-page__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--rule);
 }
-.wizard__foot {
-  position: sticky;
-  bottom: 0;
-  z-index: 2;
-  background: var(--surface);
+.setup-page__head h1 {
+  font-size: var(--fs-h3);
+  white-space: nowrap;
+}
+.setup-page__head h1:focus {
+  outline: none;
+}
+.setup-page__foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding-top: 12px;
   border-top: 1px solid var(--rule);
-  border-bottom: 0;
+}
+.setup-page__foot > .row {
+  flex: none;
+}
+.setup-page__msg {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--fs-small);
+  line-height: 1.35;
+  color: var(--ink-2);
+}
+.step-cols {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 24px 32px;
+  align-items: start;
+}
+.step-cols--model {
+  grid-template-columns: minmax(0, 1fr) 300px;
+}
+.step-cols--env {
+  grid-template-columns: 270px minmax(0, 1fr);
+}
+.step-cols > * {
+  min-width: 0;
+}
+.stack--tight {
+  gap: 10px;
+}
+.sec {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 28px;
+  margin-bottom: 8px;
+}
+.sec--flush {
+  margin-bottom: 0;
+}
+.sec h2 {
+  font-size: var(--fs-nav);
+}
+.hint {
+  margin: 0;
+}
+.setup-page .bs-field__hint {
+  overflow-wrap: anywhere;
+}
+.model-search {
+  max-width: 320px;
+}
+.pick-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  align-content: start;
+}
+.pick-grid + .hint {
+  margin-top: 8px;
+}
+.setup-page .pick {
+  padding: 8px 10px;
+  font-size: var(--fs-ui);
+  overflow-wrap: anywhere;
+}
+.setup-page .pick-grid .pick {
+  flex-wrap: nowrap;
+}
+.pick__text {
+  min-width: 0;
+}
+.pick__text--node {
+  line-height: 1.25;
+}
+.pick__sub {
+  display: block;
+  flex-basis: 100%;
+  font-size: var(--fs-small);
+  line-height: 1.4;
+  color: var(--ink-2);
+}
+.env-hints {
+  margin: 0;
+  padding-left: 16px;
+  font-size: var(--fs-small);
+  line-height: 1.45;
+  color: var(--ink-2);
+}
+.env-hints li + li {
+  margin-top: 4px;
+}
+.env-bad {
+  font: 500 var(--fs-data-sm) / 1 var(--font-mono);
+  color: var(--thread-ink);
+}
+/* The error line's room is always reserved, so typing never moves the rows. */
+.env-row {
+  display: grid;
+  grid-template-columns: 250px minmax(0, 1fr) 36px;
+  grid-template-rows: 36px minmax(18px, auto);
+  gap: 2px 10px;
+  margin-bottom: 4px;
+}
+.env-row .is-bad {
+  box-shadow: inset 0 0 0 1.5px var(--thread);
+}
+.env-row .field-error {
+  grid-column: 1 / -1;
+  line-height: 18px;
+}
+/* Both lists keep one row height whatever the names are: long text takes one
+   line and opens in full. */
+.place-row,
+.stage-row {
+  display: grid;
+  gap: 2px 10px;
+  align-items: center;
+  align-content: center;
+  height: 41px;
+  border-top: 1px solid var(--rule);
+  font-size: var(--fs-small);
+  line-height: 1.3;
+}
+.place-row {
+  grid-template-columns: 104px minmax(0, 1fr) auto;
+}
+.place-row__node {
+  min-width: 0;
+}
+.place-row__node > .faint {
+  display: block;
+}
+.place-row__why {
+  color: var(--ink-2);
+}
+.stage-row {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+.stage-row__label,
+.stage-row__error {
+  grid-column: 1 / -1;
+  min-width: 0;
+}
+.stage-row__val,
+.stage-row__error {
+  font: 400 var(--fs-data-sm) / 1.3 var(--font-mono);
+  color: var(--ink-2);
+}
+.stage-row__error {
+  color: var(--thread-ink);
+}
+.stage-foot {
+  margin: 8px 0;
+}
+.review {
+  display: grid;
+  grid-template-columns: 72px minmax(0, 1fr);
+  gap: 5px 12px;
+  margin: 0 0 14px;
+  font: 400 var(--fs-data-sm) / 1.45 var(--font-mono);
+}
+.review dt {
+  color: var(--ink-3);
+}
+.review dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.review-note {
+  margin-bottom: 14px;
+}
+.review-env {
+  padding: 6px 0;
+  border-top: 1px solid var(--rule);
+  font-size: var(--fs-data-sm);
+  line-height: 1.4;
+}
+.full-text {
+  margin: 0;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+/* Below the no-scroll floor (1280px) the page may scroll: rows grow with their
+   text, and at 1100px the columns stack. */
+@media (max-width: 1279px) {
+  .place-row,
+  .stage-row {
+    height: auto;
+    min-height: 41px;
+    padding: 4px 0;
+  }
+}
+@media (max-width: 1100px) {
+  .step-cols,
+  .step-cols--model,
+  .step-cols--env {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .setup-page__head,
+  .setup-page__foot {
+    flex-wrap: wrap;
+  }
+}
+@media (max-width: 720px) {
+  .pick-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .place-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .place-row__why {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+  .env-row {
+    grid-template-columns: minmax(0, 1fr) 44px;
+    grid-template-rows: none;
+    gap: 6px;
+    margin-bottom: 14px;
+  }
+  .env-row > :nth-child(2) {
+    grid-column: 1;
+    grid-row: 2;
+  }
 }
 .steps {
   display: flex;
-  gap: var(--space-2);
-  padding: 12px 16px;
-  border-bottom: 1px solid var(--rule);
+  flex-wrap: wrap;
+  gap: 4px 18px;
   align-items: center;
 }
 .step-dot {
@@ -1709,11 +2086,6 @@ function fmtGiB(bytes: number | null): string {
 .step-dot.is-cur i {
   border-color: var(--ink);
 }
-.step-dot + .step-dot::before {
-  content: "—";
-  color: var(--rule-2);
-  margin: 0 6px;
-}
 /* IR-152: dots became navigation buttons — keep the span's look, drop the
  * chrome, and grey the not-yet-visited ones. */
 .step-dot--btn {
@@ -1731,29 +2103,5 @@ function fmtGiB(bytes: number | null): string {
 .pick.is-capped {
   opacity: 0.55;
   cursor: not-allowed;
-}
-/* IRI-051: the model picker scans two columns at a glance instead of one
- * tall radio card per model; rows keep the .pick chrome. */
-.pick-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
-  align-content: start;
-}
-.pick-grid .pick {
-  align-items: flex-start;
-}
-/* IRI-051: env exports as a compact two-column checkbox grid. */
-.env-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 6px;
-  align-content: start;
-}
-@media (max-width: 720px) {
-  .pick-grid,
-  .env-grid {
-    grid-template-columns: 1fr;
-  }
 }
 </style>

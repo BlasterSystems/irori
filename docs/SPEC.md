@@ -404,9 +404,12 @@ never drawn or measured.
   ≤ 8 — most fleets are 1 head + 1 worker), and **one start/stop script pair
   on the head node** — the scripts orchestrate workers and define ports and
   engine config. Created through a **wizard**: type → model (NAS catalog
-  search, or HF download chained) → per-node existence check → script paths
-  **validated on the head** (`test -x` at create time, re-checked at every
-  start) → placement plan → launch. Irori never edits the scripts.
+  search, or HF download chained) → script paths **validated on the head**
+  (`test -x` at create time, re-checked at every start) → environment →
+  placement plan with a per-node existence check → review and launch. Irori
+  never edits the scripts. The wizard is a page (`#/serve/setup`), and no step
+  of it scrolls at 1280×720 and above: long lists are paged, and a text too
+  long for its line opens in full (IR-370).
 - **Command arguments** (IRI-184): each script may take an ordered list of
   arguments, so one script can serve both commands (`service.sh start` /
   `service.sh stop`). The wizard splits the command text on whitespace, with
@@ -421,6 +424,12 @@ never drawn or measured.
   may define their own ports/config and ignore it. A **stop script is
   required** — armed stop is a core promise (fallback: kill the recorded
   process group).
+- **Custom variables** (IR-370): a setup may also carry up to 32 of the
+  operator's own variables, passed literally to the start script and to the
+  stop script of the same run. Irori's own always win. Names that Irori sets,
+  that steer the root launcher, or that look like secrets are refused: values
+  are plain text. Scripts run on the head only, and a script that starts Docker
+  must forward them (`-e NAME`). Rules: `docs/API.md`.
 - **Bearer token** (IRI-185, ADR-0026): a setup may hold the token its
   engine's API requires. Irori presents it on its own calls only (health
   probe, benchmarks). It is write-only, encrypted at rest, not passed to the

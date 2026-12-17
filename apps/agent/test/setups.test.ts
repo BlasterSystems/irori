@@ -409,6 +409,18 @@ describe("SetupDriver", () => {
     expect(existsSync(join(dir, "pwned"))).toBe(false);
   });
 
+  it("hands custom variables to both scripts verbatim (IR-370)", async () => {
+    const dir = makeDir();
+    const seen = join(dir, "env.log");
+    const value = "a b \"c\" 'd' x=y $HOME; touch pwned";
+    const start = script(dir, "start.sh", `printf 'start|%s|%s\\n' "$DS_FEATURE" "\${EMPTY-UNSET}" >> "${seen}"; echo engine up; sleep 60`);
+    const stop = script(dir, "stop.sh", `printf 'stop|%s|%s\\n' "$DS_FEATURE" "\${EMPTY-UNSET}" >> "${seen}"`);
+    expect((await h.driver.start(ID, RUN, start, stop, { DS_FEATURE: value, EMPTY: "" }, null)).ok).toBe(true);
+    await waitFor(() => h.logs.some((l) => l.line.includes("engine up")));
+    expect((await h.driver.stop(ID, 5000)).ok).toBe(true);
+    expect(readFileSync(seen, "utf8").trim().split("\n")).toEqual([`start|${value}|`, `stop|${value}|`]);
+  });
+
   it("adopts an engine started outside Irori: no spawn, its listener recorded, Stop runs the stop script (IRI-191)", async () => {
     const { driver, dir } = makeHarness();
     const stopped = join(dir, "stopped");
@@ -610,8 +622,8 @@ describe("SetupDriver", () => {
     const events: RecordedEvent[] = [];
     const logs: RecordedLog[] = [];
     try {
-      const start = script(dir, "start.sh", 'echo "start HOME=$HOME USER=$USER LOGNAME=$LOGNAME"; echo "HF_HOME=${HF_HOME-UNSET}"; sleep 60');
-      const stop = script(dir, "stop.sh", 'echo "stop HOME=$HOME USER=$USER"');
+      const start = script(dir, "start.sh", 'echo "start HOME=$HOME USER=$USER LOGNAME=$LOGNAME"; echo "HF_HOME=${HF_HOME-UNSET}"; echo "start FLAG=[$DS_FEATURE]"; sleep 60');
+      const stop = script(dir, "stop.sh", 'echo "stop HOME=$HOME USER=$USER"; echo "stop FLAG=[$DS_FEATURE]"');
       const driver = new SetupDriver({
     scope: noScope,
         stateDir: dir,
@@ -622,7 +634,7 @@ describe("SetupDriver", () => {
         events: { onEvent: (setupId, event) => events.push({ setupId, ...event }), onLog: (s, seq, line, ts) => logs.push({ setupId: s, seq, line, ts }) },
       });
       driver.init();
-      const result = await driver.start(ID, RUN, start, stop, {}, null);
+      const result = await driver.start(ID, RUN, start, stop, { DS_FEATURE: "a $HOME; b" }, null);
       expect(result.ok).toBe(true);
       expect(logs.some((l) => l.line.includes("driver: serving as cache user operator (HOME=/home/operator)"))).toBe(true);
       await waitFor(() => logs.some((l) => l.line.includes("start HOME=/home/operator USER=operator LOGNAME=operator")));
@@ -636,6 +648,8 @@ describe("SetupDriver", () => {
       expect(stopped.ok).toBe(true);
       await waitFor(() => events.some((e) => e.state === "stopped"));
       expect(logs.some((l) => l.line.includes("stop HOME=/home/operator USER=operator"))).toBe(true);
+      // IR-370: a custom variable crosses the wrap into both scripts.
+      for (const phase of ["start", "stop"]) expect(logs.some((l) => l.line.includes(`${phase} FLAG=[a $HOME; b]`))).toBe(true);
     } finally {
       if (oldPath !== undefined) process.env.PATH = oldPath;
       else delete process.env.PATH;

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { isAuditRedactedKey } from "./audit.js";
 import { engineApiKeySchema } from "./llm.js";
 
 /**
@@ -18,17 +19,113 @@ export type SetupStatus = z.infer<typeof setupStatusSchema>;
 export const setupHealthSchema = z.enum(["starting", "healthy", "foreign", "timeout"]);
 export type SetupHealth = z.infer<typeof setupHealthSchema>;
 
+/** C0, C1 and the Unicode line separators: what a viewer breaks lines on,
+ *  plus the NUL neither an argv nor an environment can carry. */
+const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
+
+export const MAX_CUSTOM_ENV_VARS = 32;
+export const MAX_CUSTOM_ENV_NAME_LENGTH = 128;
+export const MAX_CUSTOM_ENV_VALUE_LENGTH = 1024;
+
+/** Names Irori sets or clears itself: a custom value would fight it or be
+ *  silently lost in the cache-user wrap (ADR-0011). */
+const IRORI_ENV_NAMES: ReadonlySet<string> = new Set([
+  "PORT",
+  "MODEL_NAME",
+  "MODEL_PATH",
+  "EXTRA_ARGS",
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "PATH",
+  "HF_HOME",
+  "HF_HUB_CACHE",
+  "XDG_STATE_HOME",
+]);
+/** The agent hands this env to `systemd-run`/`runuser` while still root, so
+ *  names that steer the loader, libc or systemd act on root's process. */
+const LAUNCHER_ENV_NAME = /^(?:LD_|GLIBC_|SYSTEMD_|DBUS_)|^GCONV_PATH$/;
+const SECRET_ENV_NAME = /_(?:TOKEN|API_KEY|SECRET|PASSWORD)$/i;
+
+/** A name as error text shows it: one long enough to wrap is cut. */
+const shownName = (name: string): string => (name.length > 32 ? `${name.slice(0, 32)}…` : name);
+
+/**
+ * IR-370: why a custom variable's name is refused, or null when it is usable.
+ * The one rule set behind the API's 400 and the wizard's field errors.
+ */
+export function customEnvNameError(name: string): string | null {
+  const shown = shownName(name);
+  if (name === "") return "a variable needs a name";
+  if (name.length > MAX_CUSTOM_ENV_NAME_LENGTH) {
+    return `${shown}: names are at most ${MAX_CUSTOM_ENV_NAME_LENGTH} characters`;
+  }
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+    return `${JSON.stringify(shown)}: names use letters, digits and _ only, and cannot start with a digit`;
+  }
+  if (name === "__proto__") return `${shown}: this name is reserved`;
+  if (IRORI_ENV_NAMES.has(name) || name.startsWith("IRORI_")) return `${shown}: Irori sets or clears this variable itself`;
+  if (LAUNCHER_ENV_NAME.test(name)) return `${shown}: this variable would also change the launcher that runs the script`;
+  if (isAuditRedactedKey(name) || SECRET_ENV_NAME.test(name)) {
+    return `${shown}: looks like a secret, and values are plain text — keep it in a file`;
+  }
+  return null;
+}
+
+/** IR-370: why a custom variable's value is refused, or null. Names the
+ *  variable and never quotes the value. */
+export function customEnvValueError(name: string, value: unknown): string | null {
+  const shown = shownName(name);
+  if (typeof value !== "string") return `${shown}: the value must be text`;
+  if (value.length > MAX_CUSTOM_ENV_VALUE_LENGTH) return `${shown}: values are at most ${MAX_CUSTOM_ENV_VALUE_LENGTH} characters`;
+  if (CONTROL_CHARS.test(value)) return `${shown}: the value cannot contain control characters or line breaks`;
+  // An unpaired surrogate has no UTF-8 form: Postgres refuses it.
+  if (/\p{Surrogate}/u.test(value)) return `${shown}: the value contains an invalid character`;
+  return null;
+}
+
+/**
+ * IR-370: custom variables as accepted on input. Checked entry by entry so
+ * every refusal names its variable. A name→value map, not a list: the audit
+ * redaction works on keys.
+ */
+export const customEnvSchema = z.custom<Record<string, string>>().superRefine((raw: unknown, ctx) => {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    ctx.addIssue({ code: "custom", message: "custom variables must be an object of name: value" });
+    return;
+  }
+  const entries = Object.entries(raw);
+  if (entries.length > MAX_CUSTOM_ENV_VARS) {
+    ctx.addIssue({ code: "custom", message: `at most ${MAX_CUSTOM_ENV_VARS} custom variables (got ${entries.length})` });
+    return;
+  }
+  for (const [name, value] of entries) {
+    const message = customEnvNameError(name) ?? customEnvValueError(name, value);
+    if (message !== null) ctx.addIssue({ code: "custom", path: [name.slice(0, MAX_CUSTOM_ENV_NAME_LENGTH)], message });
+  }
+});
+
 /**
  * Optional env exports for scripts that want them (SPEC §7). modelName/port/
- * modelPath are opt-in flags; extraArgs is exported when non-empty.
+ * modelPath are opt-in flags; extraArgs is exported when non-empty; custom
+ * (IR-370) holds the operator's own variables, passed literally. This is the
+ * stored/read shape: `custom` is not re-judged here, so a rule added later can
+ * never make a saved setup unreadable — the hub checks it again at start.
  */
 export const envExportsSchema = z.object({
   modelName: z.boolean().default(false),
   port: z.boolean().default(false),
   extraArgs: z.string().default(""),
   modelPath: z.boolean().default(false),
+  custom: z.record(z.string(), z.string()).default({}),
 });
 export type EnvExports = z.infer<typeof envExportsSchema>;
+
+/** Env as accepted on create: absent `custom` means none. */
+const envCreateSchema = envExportsSchema.extend({ custom: customEnvSchema.default({}) });
+/** Env as accepted on patch: absent `custom` keeps the stored variables, so a
+ *  client that does not know the field cannot erase them. */
+const envPatchSchema = envExportsSchema.extend({ custom: customEnvSchema.optional() });
 
 /** Cluster membership beyond the head (head is a column of its own). */
 export const setupNodeSchema = z.object({
@@ -55,7 +152,7 @@ export const scriptArgsSchema = z
       .string()
       .min(1)
       .max(MAX_SCRIPT_ARG_LENGTH)
-      .refine((arg) => !/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(arg), "arguments cannot contain control characters"),
+      .refine((arg) => !CONTROL_CHARS.test(arg), "arguments cannot contain control characters"),
   )
   .max(MAX_SCRIPT_ARGS);
 
@@ -76,7 +173,7 @@ export const setupInfoSchema = z.object({
   /** IRI-184: argv entries passed after each script path. */
   scriptStartArgs: scriptArgsSchema.default([]),
   scriptStopArgs: scriptArgsSchema.default([]),
-  env: envExportsSchema.default({ modelName: false, port: false, extraArgs: "", modelPath: false }),
+  env: envExportsSchema.default({ modelName: false, port: false, extraArgs: "", modelPath: false, custom: {} }),
   /** IRI-185: whether a bearer token is stored for this setup. The token
    *  itself is write-only and never part of any read. */
   apiKeySet: z.boolean().default(false),
@@ -109,7 +206,7 @@ export const setupCreateSchema = z.object({
   scriptStop: z.string().min(1).max(1024),
   scriptStartArgs: scriptArgsSchema.default([]),
   scriptStopArgs: scriptArgsSchema.default([]),
-  env: envExportsSchema.default({ modelName: false, port: false, extraArgs: "", modelPath: false }),
+  env: envCreateSchema.default({ modelName: false, port: false, extraArgs: "", modelPath: false, custom: {} }),
   /** IRI-185: bearer token Irori presents to this setup's engine (probe,
    *  benchmarks). Write-only; null or absent = none. */
   apiKey: engineApiKeySchema.nullable().optional(),
@@ -130,7 +227,7 @@ export const setupPatchSchema = z.object({
   scriptStopArgs: scriptArgsSchema.optional(),
   /** IRI-185: a string replaces the token, null clears it, absent keeps it. */
   apiKey: engineApiKeySchema.nullable().optional(),
-  env: envExportsSchema.optional(),
+  env: envPatchSchema.optional(),
   captureProxy: z.boolean().optional(),
   bodyRetention: z.boolean().optional(),
 });

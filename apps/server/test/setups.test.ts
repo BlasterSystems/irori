@@ -200,7 +200,7 @@ d("setups service", () => {
       nodes: [{ nodeId: ids.worker, role: "worker" }],
       scriptStart: "/home/me/glm/start.sh",
       scriptStop: "/home/me/glm/stop.sh",
-      env: { modelName: true, port: true, extraArgs: "--thinking", modelPath: true },
+      env: { modelName: true, port: true, extraArgs: "--thinking", modelPath: true, custom: {} },
     });
     expect(setup.status).toBe("stopped");
     expect(setup.startupTimeoutMs).toBe(15 * 60_000);
@@ -218,7 +218,7 @@ d("setups service", () => {
       headNodeId: ids.head,
       scriptStart: "/s/start.sh",
       scriptStop: "/s/stop.sh",
-      env: { modelName: false, port: false, extraArgs: "", modelPath: false },
+      env: { modelName: false, port: false, extraArgs: "", modelPath: false, custom: {} },
     };
     await expect(
       ctx.service.create({ ...base, nodes: [{ nodeId: ids.worker, role: "worker" }, { nodeId: ids.worker, role: "worker" }] }),
@@ -250,7 +250,7 @@ d("setups service", () => {
       nodes: [],
       scriptStart: "/s/start.sh",
       scriptStop: "/s/stop.sh",
-      env: { modelName: false, port: false, extraArgs: "", modelPath: true },
+      env: { modelName: false, port: false, extraArgs: "", modelPath: true, custom: {} },
     });
     ctx.holders.set("Only-On-NAS", new Set([ids.nas]));
     await expect(ctx.service.start(setup.id)).rejects.toBeInstanceOf(SetupStartError);
@@ -270,7 +270,7 @@ d("setups service", () => {
       nodes: [],
       scriptStart: "/s/start.sh",
       scriptStop: "/s/stop.sh",
-      env: { modelName: false, port: false, extraArgs: "", modelPath: false },
+      env: { modelName: false, port: false, extraArgs: "", modelPath: false, custom: {} },
     });
     const sendSpy = vi.spyOn(sse, "send");
     const evt = { type: "setup-event" as const, setupId: setup.id, runId: null, state: "stopped" as const, exitCode: null, pid: null, pgid: null, error: "MODEL_PATH resolution failed" };
@@ -315,7 +315,7 @@ d("setups service", () => {
       nodes: [],
       scriptStart: "/s/start.sh",
       scriptStop: "/s/stop.sh",
-      env: { modelName: false, port: false, extraArgs: "", modelPath: false },
+      env: { modelName: false, port: false, extraArgs: "", modelPath: false, custom: {} },
     });
     ctx.online.delete(ids.head);
     await expect(ctx.service.start(setup.id)).rejects.toBeInstanceOf(SetupOfflineError);
@@ -339,7 +339,7 @@ d("setups service", () => {
       nodes: [],
       scriptStart: service,
       scriptStop: service,
-      env: { modelName: false, port: false, extraArgs: "", modelPath: false },
+      env: { modelName: false, port: false, extraArgs: "", modelPath: false, custom: {} },
     };
     const setup = await ctx.service.create({ ...base, name: "args", port: 9031, scriptStartArgs: ["start", "two words"], scriptStopArgs: ["stop"] });
     expect(setup.scriptStartArgs).toEqual(["start", "two words"]);
@@ -390,6 +390,58 @@ d("setups service", () => {
     }
   });
 
+  it("custom environment variables reach the script under Irori's own, and survive patches that omit them (IR-370)", async () => {
+    const custom = { DS_FEATURE: "on", TRICKY: "a b \"c\" 'd' x=y $HOME; id", EMPTY: "" };
+    const base = {
+      kind: "single" as const,
+      model: "m-env",
+      headNodeId: ids.head,
+      nodes: [],
+      scriptStart: "/r/start.sh",
+      scriptStop: "/r/stop.sh",
+      scriptStartArgs: [],
+      scriptStopArgs: [],
+    };
+    const framesOf = (id: string) => ctx.sent.filter((s) => s.msg.type === "setup-start" && s.msg.setupId === id);
+    const startEnv = async (id: string): Promise<unknown> => {
+      const n = framesOf(id).length;
+      const starting = ctx.service.start(id);
+      starting.catch(() => {});
+      await waitFor(() => framesOf(id).length > n);
+      ctx.service.onDriverAck({ type: "setup-ack", setupId: id, ok: true, error: null }, ids.head);
+      await starting;
+      await h.db.update(setups).set({ status: "stopped" }).where(eq(setups.id, id));
+      return framesOf(id).at(-1)!.msg.env;
+    };
+    const flags = { modelName: true, port: true, extraArgs: "--x", modelPath: false };
+    const setup = await ctx.service.create({ ...base, name: "env", port: 9041, env: { ...flags, custom } });
+    expect(setup.env.custom).toEqual(custom);
+    expect(await startEnv(setup.id)).toEqual({ ...custom, MODEL_NAME: "m-env", PORT: "9041", EXTRA_ARGS: "--x" });
+
+    // Usage capture: the agent picks PORT, so the hub still omits it.
+    await ctx.service.patch(setup.id, { captureProxy: true });
+    expect(await startEnv(setup.id)).toEqual({ ...custom, MODEL_NAME: "m-env", EXTRA_ARGS: "--x" });
+    await ctx.service.patch(setup.id, { captureProxy: false });
+
+    // No env, or an env without `custom`, keeps them; `{}` clears them.
+    expect((await ctx.service.patch(setup.id, { name: "env2" })).env.custom).toEqual(custom);
+    const kept = await ctx.service.patch(setup.id, { env: { ...flags, port: false } });
+    expect(kept.env).toEqual({ ...flags, port: false, custom });
+    expect((await ctx.service.patch(setup.id, { env: { ...flags, custom: {} } })).env.custom).toEqual({});
+
+    // A row saved before the field existed reads and starts as before.
+    await h.db.update(setups).set({ env: flags }).where(eq(setups.id, setup.id));
+    expect((await ctx.service.get(setup.id))!.env.custom).toEqual({});
+    expect(await startEnv(setup.id)).toEqual({ MODEL_NAME: "m-env", PORT: "9041", EXTRA_ARGS: "--x" });
+
+    // A refused name that got into the row anyway stays readable, never starts.
+    await h.db.update(setups).set({ env: { ...flags, custom: { LD_PRELOAD: "/x.so" } } }).where(eq(setups.id, setup.id));
+    expect((await ctx.service.get(setup.id))!.env.custom).toEqual({ LD_PRELOAD: "/x.so" });
+    const before = framesOf(setup.id).length;
+    await expect(ctx.service.start(setup.id)).rejects.toThrow(/LD_PRELOAD/);
+    expect(framesOf(setup.id).length).toBe(before);
+  });
+
   describe("engine bearer token (IRI-185)", () => {
     const base = {
       kind: "single" as const,
@@ -399,7 +451,7 @@ d("setups service", () => {
       scriptStop: "/s/stop.sh",
       scriptStartArgs: [],
       scriptStopArgs: [],
-      env: { modelName: false, port: false, extraArgs: "", modelPath: false },
+      env: { modelName: false, port: false, extraArgs: "", modelPath: false, custom: {} },
     };
     const start = async (id: string): Promise<void> => {
       const before = ctx.sent.length;
@@ -671,7 +723,7 @@ d("setups service", () => {
       nodes: [],
       scriptStart: "/home/me/glm/start.sh",
       scriptStop: "/home/me/glm/stop.sh",
-      env: { modelName: true, port: true, extraArgs: "--thinking", modelPath: true },
+      env: { modelName: true, port: true, extraArgs: "--thinking", modelPath: true, custom: {} },
     });
     // MODEL_PATH starts pre-flight against the local-store inventory (IR-82):
     // the head must hold the model or the start refuses before spawning.
@@ -762,7 +814,7 @@ d("setups service", () => {
       nodes: [],
       scriptStart: "/s/start.sh",
       scriptStop: "/s/stop.sh",
-      env: { modelName: false, port: false, extraArgs: "", modelPath: false },
+      env: { modelName: false, port: false, extraArgs: "", modelPath: false, custom: {} },
     });
     // Start, ack, driver running → starting.
     const starting = ctx.service.start(setup.id);
@@ -824,7 +876,7 @@ d("setups service", () => {
       nodes: [],
       scriptStart: "/s/start.sh",
       scriptStop: "/s/stop.sh",
-      env: { modelName: false, port: false, extraArgs: "", modelPath: false },
+      env: { modelName: false, port: false, extraArgs: "", modelPath: false, custom: {} },
     });
     const starting = ctx.service.start(setup.id);
     await waitFor(() => ctx.sent.some((s) => (s.msg as { type?: string }).type === "setup-start" && (s.msg as { setupId?: string }).setupId === setup.id));
@@ -859,7 +911,7 @@ d("setups service", () => {
       nodes: [],
       scriptStart: "/s/start.sh",
       scriptStop: "/s/stop.sh",
-      env: { modelName: false, port: false, extraArgs: "", modelPath: false },
+      env: { modelName: false, port: false, extraArgs: "", modelPath: false, custom: {} },
     });
     // Row never started (status stopped) — stop() used to early-return.
     const before = ctx.sent.length;
@@ -887,7 +939,7 @@ d("setups service", () => {
       nodes: [],
       scriptStart: "/s/start.sh",
       scriptStop: "/s/stop.sh",
-      env: { modelName: false, port: false, extraArgs: "", modelPath: false },
+      env: { modelName: false, port: false, extraArgs: "", modelPath: false, custom: {} },
     };
     const holder = await ctx.service.create({ ...base, name: "clash-holder", model: "Clash-Holder", port: 9160 });
     const starting = ctx.service.start(holder.id);
@@ -923,7 +975,7 @@ d("setups service", () => {
       nodes: [],
       scriptStart: "/s/start.sh",
       scriptStop: "/s/stop.sh",
-      env: { modelName: false, port: false, extraArgs: "", modelPath: false },
+      env: { modelName: false, port: false, extraArgs: "", modelPath: false, custom: {} },
     };
     // GLM ran here before; DeepSeek is saved on the same port and never started.
     const glm = await ctx.service.create({ ...base, name: "GLM-5.3-Flash-EXL3-TP4", model: "GLM-5.3-Flash-EXL3", port: 9180 });
@@ -980,7 +1032,7 @@ d("setups service", () => {
       nodes: [],
       scriptStart: "/s/start.sh",
       scriptStop: "/s/stop.sh",
-      env: { modelName: false, port: false, extraArgs: "", modelPath: false },
+      env: { modelName: false, port: false, extraArgs: "", modelPath: false, custom: {} },
     };
     const loose = await ctx.service.create({ ...base, name: "qwen-loose", model: "Qwen3", port: 9188 });
     const exact = await ctx.service.create({ ...base, name: "qwen-exact", model: "Qwen3-32B", port: 9188 });
@@ -1006,7 +1058,7 @@ d("setups service", () => {
       nodes: [],
       scriptStart: "/s/start.sh",
       scriptStop: "/s/stop.sh",
-      env: { modelName: false, port: false, extraArgs: "", modelPath: false },
+      env: { modelName: false, port: false, extraArgs: "", modelPath: false, custom: {} },
     };
     const listener = { pid: 4242, startTime: 77, inode: 9, scope: null, container: null };
     const poll = (id: string) =>
@@ -1048,7 +1100,7 @@ d("setups service", () => {
       ctx.provenance.add(ids.head);
       try {
         const glm = await ctx.service.create({ ...base, headNodeId: ids.head, name: "ext-glm", model: "GLM-5.3-Flash-EXL3", port: 9192 });
-        const ds = await ctx.service.create({ ...base, headNodeId: ids.head, name: "ext-ds", model: "DeepSeek-V4.1-Flash-1017", port: 9192 });
+        const ds = await ctx.service.create({ ...base, headNodeId: ids.head, name: "ext-ds", model: "DeepSeek-V4.1-Flash-1017", port: 9192, env: { modelName: false, port: true, extraArgs: "", modelPath: false, custom: { DS_FEATURE: "on" } } });
         await startAndAck(glm.id);
         // GLM killed by hand; DeepSeek started by hand: the agent says external.
         const external = () =>
@@ -1077,7 +1129,7 @@ d("setups service", () => {
         const adopting = ctx.service.adopt(ds.id);
         await waitFor(() => ctx.sent.slice(before).some((s) => s.msg.type === "setup-adopt"));
         const frame = ctx.sent.slice(before).find((s) => s.msg.type === "setup-adopt")!;
-        expect(frame.msg).toMatchObject({ setupId: ds.id, servePort: 9192, expect: { pid: 4242, startTime: 77 } });
+        expect(frame.msg).toMatchObject({ setupId: ds.id, servePort: 9192, env: { DS_FEATURE: "on", PORT: "9192" }, expect: { pid: 4242, startTime: 77 } });
         ctx.service.onDriverAck({ type: "setup-ack", setupId: ds.id, ok: true, error: null }, ids.head);
         const adopted = await adopting;
         expect(adopted).toMatchObject({ status: "running", health: "healthy" });
@@ -1403,7 +1455,7 @@ d("setups service", () => {
       nodes: [],
       scriptStart: "/s/start.sh",
       scriptStop: "/s/stop.sh",
-      env: { modelName: false, port: false, extraArgs: "", modelPath: false },
+      env: { modelName: false, port: false, extraArgs: "", modelPath: false, custom: {} },
     };
     const row = await ctx.service.create({ ...base, name: "adopt-me", model: "Adopt-Model", port: 9185 });
     // A probe pass from before a reboot (rings outlive reconnects) is no basis
@@ -1437,7 +1489,7 @@ d("setups service", () => {
       nodes: [],
       scriptStart: "/s/start.sh",
       scriptStop: "/s/stop.sh",
-      env: { modelName: false, port: false, extraArgs: "", modelPath: false },
+      env: { modelName: false, port: false, extraArgs: "", modelPath: false, custom: {} },
     };
     // Both rows exist while stopped (the pre-guard shape the live fleet hit:
     // TP2 and TP3 both declaring DGX-1:8081 + GLM-5.3).
@@ -1486,7 +1538,7 @@ d("setups service", () => {
       nodes: [],
       scriptStart: "/s/start.sh",
       scriptStop: "/s/stop.sh",
-      env: { modelName: false, port: false, extraArgs: "", modelPath: false },
+      env: { modelName: false, port: false, extraArgs: "", modelPath: false, custom: {} },
     };
     const sibling = await ctx.service.create({ ...base, name: "sib-earlier", model: "Own-Port", port: 9162 });
     const owner = await ctx.service.create({ ...base, name: "owner-later", model: "Own-Port", port: 9162 });
@@ -1530,7 +1582,7 @@ d("setups service", () => {
       nodes: [],
       scriptStart: "/s/start.sh",
       scriptStop: "/s/stop.sh",
-      env: { modelName: false, port: false, extraArgs: "", modelPath: false },
+      env: { modelName: false, port: false, extraArgs: "", modelPath: false, custom: {} },
     });
     const first = ctx.service.stop(setup.id);
     await waitFor(() => ctx.sent.some((s) => (s.msg as { type?: string }).type === "setup-stop" && (s.msg as { setupId?: string }).setupId === setup.id));
@@ -1554,7 +1606,7 @@ d("setups service", () => {
       nodes: [],
       scriptStart: "/s/start.sh",
       scriptStop: "/s/stop.sh",
-      env: { modelName: false, port: false, extraArgs: "", modelPath: false },
+      env: { modelName: false, port: false, extraArgs: "", modelPath: false, custom: {} },
     });
     ctx.catalog.set("DeepSeek-V4-Flash", { name: "DeepSeek-V4-Flash", repository: "deepseek-ai/DeepSeek-V4-Flash", runtime: "vllm", bytes: 41.5 * 1024 ** 3 });
     ctx.holders.set("DeepSeek-V4-Flash", new Set([ids.head]));
@@ -1595,7 +1647,7 @@ d("setups service", () => {
       nodes: [],
       scriptStart: "/s/start.sh",
       scriptStop: "/s/stop.sh",
-      env: { modelName: false, port: false, extraArgs: "", modelPath: false },
+      env: { modelName: false, port: false, extraArgs: "", modelPath: false, custom: {} },
     });
     ctx.catalog.set("Progress-Model", { name: "Progress-Model", repository: "org/Progress-Model", runtime: "vllm", bytes: 2048 });
     ctx.holders.set("Progress-Model", new Set([ids.head]));
@@ -1621,7 +1673,7 @@ d("setups service", () => {
       nodes: [],
       scriptStart: "/s/start.sh",
       scriptStop: "/s/stop.sh",
-      env: { modelName: false, port: false, extraArgs: "", modelPath: false },
+      env: { modelName: false, port: false, extraArgs: "", modelPath: false, custom: {} },
     });
     const transfer = await ctx.service.createTransfer(setup.id, [ids.worker]);
     // No catalog entry, no local holder, and the worker mounts no NAS root:
@@ -1642,7 +1694,7 @@ d("setups service", () => {
       nodes: [],
       scriptStart: "/s/start.sh",
       scriptStop: "/s/stop.sh",
-      env: { modelName: false, port: false, extraArgs: "", modelPath: false },
+      env: { modelName: false, port: false, extraArgs: "", modelPath: false, custom: {} },
     });
     ctx.catalog.set("Skip-Model", { name: "Skip-Model", repository: "org/Skip-Model", runtime: "vllm", bytes: 1024 });
     ctx.holders.set("Skip-Model", new Set([ids.head]));
@@ -1690,7 +1742,7 @@ d("setups service", () => {
       nodes: [],
       scriptStart: "/s/start.sh",
       scriptStop: "/s/stop.sh",
-      env: { modelName: false, port: false, extraArgs: "", modelPath: false },
+      env: { modelName: false, port: false, extraArgs: "", modelPath: false, custom: {} },
     });
     ctx.catalog.set("CX7-Model", { name: "CX7-Model", repository: "org/CX7-Model", runtime: "vllm", bytes: 1024 });
     // The model is on the store AND the online head holds it locally: the
@@ -1730,7 +1782,7 @@ d("setups service", () => {
       nodes: [],
       scriptStart: "/s/start.sh",
       scriptStop: "/s/stop.sh",
-      env: { modelName: false, port: false, extraArgs: "", modelPath: false },
+      env: { modelName: false, port: false, extraArgs: "", modelPath: false, custom: {} },
     });
     ctx.catalog.set("CX7-User-Model", { name: "CX7-User-Model", repository: "org/CX7-User-Model", runtime: "vllm", bytes: 1024 });
     ctx.holders.set("CX7-User-Model", new Set([ids.head]));
@@ -1750,7 +1802,7 @@ d("setups service", () => {
       nodes: [],
       scriptStart: "/s/start.sh",
       scriptStop: "/s/stop.sh",
-      env: { modelName: false, port: false, extraArgs: "", modelPath: false },
+      env: { modelName: false, port: false, extraArgs: "", modelPath: false, custom: {} },
     });
     ctx.catalog.set("Repair-Model", { name: "Repair-Model", repository: "org/Repair-Model", runtime: "vllm", bytes: 1024 });
     ctx.holders.set("Repair-Model", new Set([ids.head]));
@@ -1847,7 +1899,7 @@ d("setups service", () => {
       nodes: [],
       scriptStart: "/s/start.sh",
       scriptStop: "/s/stop.sh",
-      env: { modelName: false, port: false, extraArgs: "", modelPath: false },
+      env: { modelName: false, port: false, extraArgs: "", modelPath: false, custom: {} },
     });
     ctx.catalog.set("Ring-Model", { name: "Ring-Model", repository: "org/Ring-Model", runtime: "vllm", bytes: 1024 });
     ctx.holders.set("Ring-Model", new Set([ids.head]));
@@ -1930,7 +1982,7 @@ d("setups service", () => {
       nodes: [],
       scriptStart: "/s/start.sh",
       scriptStop: "/s/stop.sh",
-      env: { modelName: false, port: false, extraArgs: "", modelPath: false },
+      env: { modelName: false, port: false, extraArgs: "", modelPath: false, custom: {} },
     });
     const model = { name: "Link-Model", repository: "org/Link-Model", runtime: "vllm", bytes: 1024 };
     ctx.catalog.set("Link-Model", model);
@@ -1975,7 +2027,7 @@ d("setups service", () => {
       nodes: [],
       scriptStart: "/s/start.sh",
       scriptStop: "/s/stop.sh",
-      env: { modelName: false, port: false, extraArgs: "", modelPath: false },
+      env: { modelName: false, port: false, extraArgs: "", modelPath: false, custom: {} },
     });
     const sendSpy = vi.spyOn(sse, "send");
     const log = (seq: number, line: string) => ctx.service.onDriverLog({ type: "setup-log", setupId: feedSetup.id, seq, line, ts: seq }, ids.head);
@@ -2006,7 +2058,7 @@ d("setups service", () => {
       nodes: [],
       scriptStart: "/s/start.sh",
       scriptStop: "/s/stop.sh",
-      env: { modelName: false, port: false, extraArgs: "", modelPath: false },
+      env: { modelName: false, port: false, extraArgs: "", modelPath: false, custom: {} },
     });
     const sendSpy = vi.spyOn(sse, "send");
     const log = (seq: number, line: string) => ctx.service.onDriverLog({ type: "setup-log", setupId: feedSetup.id, seq, line, ts: seq }, ids.head);
@@ -2080,7 +2132,7 @@ d("setups service", () => {
   const scripts = {
     scriptStart: "/s/start.sh",
     scriptStop: "/s/stop.sh",
-    env: { modelName: false, port: false, extraArgs: "", modelPath: false },
+    env: { modelName: false, port: false, extraArgs: "", modelPath: false, custom: {} },
   } as const;
 
   it("derives roles on create — head → head, workers → worker (IRI-050)", async () => {

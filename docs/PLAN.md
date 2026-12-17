@@ -113,7 +113,8 @@ deploy → 60×2s health gate → auto-rollback).
   validated per start (`test -x`; stop required, fallback: recorded process
   group) → staged placement transfers (HF→NAS→head→workers, %/rate/ETA/
   cancel, capacity math, busy-node warning) → launch. Optional env exports
-  (MODEL_NAME/PORT/EXTRA_ARGS/MODEL_PATH) for scripts that want them.
+  (MODEL_NAME/PORT/EXTRA_ARGS/MODEL_PATH, plus custom variables since IR-370)
+  for scripts that want them.
 - **Setup cards UI** (homelab scale) + detail drawer: streamed engine logs,
   placement history, edit/duplicate/remove; armed stop required (fallback:
   recorded process group).
