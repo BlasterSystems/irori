@@ -6,6 +6,12 @@ All notable changes to Irori are recorded here. Format follows
 
 ## [Unreleased]
 
+## [0.18.2] — 2026-12-17
+
+### Changed
+
+- **Bump prettier from 3.9.10 to 3.10.1** (devDependency).
+
 ## [0.18.1] — 2026-12-17
 
 ### Security
