@@ -6,6 +6,12 @@ All notable changes to Irori are recorded here. Format follows
 
 ## [Unreleased]
 
+## [0.18.3] — 2026-12-17
+
+### Changed
+
+- **Bump `@opentelemetry/core` from 3.0.0 to 3.1.1**.
+
 ## [0.18.2] — 2026-12-17
 
 ### Changed
