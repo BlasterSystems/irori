@@ -6,6 +6,12 @@ All notable changes to Irori are recorded here. Format follows
 
 ## [Unreleased]
 
+## [0.18.5] — 2026-12-17
+
+### Changed
+
+- **Bump vue-tsc from 3.3.13 to 3.4.1** (devDependency).
+
 ## [0.18.4] — 2026-12-17
 
 ### Changed

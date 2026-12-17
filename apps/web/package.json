@@ -1,6 +1,6 @@
 {
   "name": "@irori/web",
-  "version": "0.18.4",
+  "version": "0.18.5",
   "private": true,
   "license": "Apache-2.0",
   "repository": {
@@ -25,6 +25,6 @@
     "typescript": "^5.9.2",
     "vite": "^7.3.8",
     "vitest": "^4.1.12",
-    "vue-tsc": "^3.1.0"
+    "vue-tsc": "^3.4.1"
   }
 }
