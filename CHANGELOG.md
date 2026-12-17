@@ -6,6 +6,30 @@ All notable changes to Irori are recorded here. Format follows
 
 ## [Unreleased]
 
+## [0.18.0] — 2026-12-17
+
+### Added
+
+- **Custom environment variables on serve setups** (IR-370): up to 32 name/value
+  pairs per setup, passed literally to its start and stop scripts
+  (`env.custom` in the API, the Environment step in the UI). Names that Irori
+  sets itself, that steer the root launcher, or that look like secrets are
+  refused with the reason. Works with current agents; only the hub and web
+  change.
+
+### Changed
+
+- **The setup wizard is a full page** (IR-370) at `#/serve/setup`, with an
+  Environment step. No step scrolls at 1280×720 and above: models, workers,
+  variables and transfers are paged. Back and the menu leave it.
+- **A refused setup save says why** (IR-370): the error names the reasons
+  instead of only "invalid request".
+
+### Fixed
+
+- **"Clean up" on the placement step opens the cleanup drawer** (IR-370). The
+  button did nothing: the drawer was never registered on the Serve page.
+
 ## [0.17.1] — 2026-12-15
 
 ### Security

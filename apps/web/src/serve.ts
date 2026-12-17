@@ -1,4 +1,6 @@
 import {
+  customEnvNameError,
+  customEnvValueError,
   MAX_SETUP_NODES,
   MAX_SCRIPT_ARGS,
   MAX_SCRIPT_ARG_LENGTH,
@@ -162,9 +164,67 @@ export async function cancelTransfer(transferId: string): Promise<void> {
 
 function errorMessage(body: unknown): string | null {
   if (typeof body === "object" && body !== null && "error" in body && typeof (body as { error: unknown }).error === "string") {
-    return (body as { error: string }).error;
+    const { error, issues } = body as { error: string; issues?: unknown };
+    // IR-370: a 400 carries the reasons in `issues`; "invalid request" alone
+    // does not say what to fix.
+    const reasons = (Array.isArray(issues) ? issues : [])
+      .map((issue: unknown) => (typeof issue === "object" && issue !== null ? (issue as { message?: unknown }).message : null))
+      .filter((message): message is string => typeof message === "string");
+    return reasons.length > 0 ? `${error}: ${reasons.join(" · ")}` : error;
   }
   return null;
+}
+
+/* ── Setup page: custom variables and paging (IR-370) ────────────────────── */
+
+/** One row of the Environment step. `key` is only Vue's list identity. */
+export interface CustomEnvRow {
+  key: number;
+  name: string;
+  value: string;
+}
+
+let nextEnvKey = 0;
+export function customEnvRow(name = "", value = ""): CustomEnvRow {
+  return { key: nextEnvKey++, name, value };
+}
+
+/** A row nobody has typed in: not an error, and not sent. */
+const isBlankRow = (row: CustomEnvRow): boolean => row.name.trim() === "" && row.value === "";
+
+/** Pure: each row's message (the hub's own wording), or null when usable. */
+export function customEnvRowErrors(rows: readonly CustomEnvRow[]): Array<string | null> {
+  const seen = new Set<string>();
+  return rows.map((row) => {
+    if (isBlankRow(row)) return null;
+    const name = row.name.trim();
+    const error = customEnvNameError(name) ?? (seen.has(name) ? `${name.slice(0, 32)}: set more than once` : customEnvValueError(name, row.value));
+    seen.add(name);
+    return error;
+  });
+}
+
+/** Pure: rows → the payload map. Names are trimmed; values are sent as typed. */
+export function customEnvPayload(rows: readonly CustomEnvRow[]): Record<string, string> {
+  return Object.fromEntries(rows.filter((row) => !isBlankRow(row)).map((row) => [row.name.trim(), row.value]));
+}
+
+export interface PageView<T> {
+  rows: T[];
+  /** Zero-based page actually shown: a list that shrank clamps to its last. */
+  page: number;
+  pages: number;
+  from: number;
+  to: number;
+  total: number;
+}
+
+/** Pure: one page of a list. The setup page pages long lists, never scrolls. */
+export function pageOf<T>(list: readonly T[], page: number, size: number): PageView<T> {
+  const pages = Math.max(1, Math.ceil(list.length / size));
+  const shown = Math.min(Math.max(0, page), pages - 1);
+  const rows = list.slice(shown * size, (shown + 1) * size);
+  return { rows, page: shown, pages, from: rows.length === 0 ? 0 : shown * size + 1, to: shown * size + rows.length, total: list.length };
 }
 
 /* ── Engine log SSE ──────────────────────────────────────────────────────── */

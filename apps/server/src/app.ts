@@ -319,6 +319,9 @@ export function createApp(deps: AppDeps): Express {
   const app = express();
   // IRI-039/IR-116: env-gated request spans — no-op unless OTEL_EXPORTER_OTLP_ENDPOINT is set.
   app.use(otelRequestMiddleware);
+  // IR-370: 32 custom variables at their limits can pass the 100 KB default
+  // (multi-byte values, or a client that \u-escapes them).
+  app.use("/api/v1/setups", express.json({ limit: "512kb" }));
   app.use(express.json());
 
   // Degraded mode (ADR-0002): while the store is absent, store-backed routes

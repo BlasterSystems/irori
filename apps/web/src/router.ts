@@ -28,7 +28,8 @@ export function parseHash(hash: string): Route {
     return { view: "settings", section: parseSettingsSection(h) };
   }
   if (h === "/models") return { view: "models" };
-  if (h === "/serve") return { view: "serve" };
+  // IR-370: the setup wizard is a page of the Serve view (ServeView reads it).
+  if (h === "/serve" || h === "/serve/setup") return { view: "serve" };
   // IRI-082: a settled recipe install deep-links into the wizard pre-filled.
   if (h.startsWith("/serve?")) {
     const m2 = /recipeJob=([^&]+)/.exec(h);
@@ -65,6 +66,11 @@ export function modelsHash(): string {
 
 export function serveHash(): string {
   return "#/serve";
+}
+
+/** IR-370: the full-page setup wizard. */
+export function setupPageHash(): string {
+  return "#/serve/setup";
 }
 
 export function benchmarksHash(): string {

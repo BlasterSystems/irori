@@ -1,9 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
   configUpdateMsgSchema,
+  customEnvNameError,
+  customEnvValueError,
   engineApiKeySchema,
   envExportsSchema,
   helloMsgSchema,
+  MAX_CUSTOM_ENV_VARS,
   MAX_ENGINE_API_KEY_LENGTH,
   MAX_SCRIPT_ARG_LENGTH,
   MAX_SCRIPT_ARGS,
@@ -93,7 +96,7 @@ describe("contracts", () => {
       updatedAt: "2026-10-18T10:00:00.000Z",
     });
     expect(info.startupTimeoutMs).toBe(15 * 60_000);
-    expect(info.env).toEqual({ modelName: false, port: false, extraArgs: "", modelPath: false });
+    expect(info.env).toEqual({ modelName: false, port: false, extraArgs: "", modelPath: false, custom: {} });
     // >8 nodes total is refused at the contract boundary.
     const tooMany = setupInfoSchema.safeParse({
       ...info,
@@ -106,8 +109,72 @@ describe("contracts", () => {
   });
 
   it("defaults env exports and validates them", () => {
-    expect(envExportsSchema.parse({})).toEqual({ modelName: false, port: false, extraArgs: "", modelPath: false });
+    expect(envExportsSchema.parse({})).toEqual({ modelName: false, port: false, extraArgs: "", modelPath: false, custom: {} });
     expect(envExportsSchema.parse({ extraArgs: "--thinking" }).extraArgs).toBe("--thinking");
+  });
+
+  describe("custom environment variables (IR-370)", () => {
+    const base = {
+      name: "s",
+      kind: "single" as const,
+      model: "m",
+      port: 8000,
+      headNodeId: "0b6c1c26-1f1e-4a2f-9c2a-9d6a2f7b1e02",
+      scriptStart: "/a/start.sh",
+      scriptStop: "/a/stop.sh",
+    };
+    const create = (custom: unknown) => setupCreateSchema.safeParse({ ...base, env: { custom } });
+
+    it("accepts literal values unchanged, including empty ones", () => {
+      const custom = { A: "two words", _b1: "\"q\" 'q'", C: "x=y=z", D: "$HOME;`id`", E: "", F: "é 🚀", constructor: "x", path: "x" };
+      const parsed = create(custom);
+      expect(parsed.success && parsed.data.env.custom).toEqual(custom);
+    });
+
+    it.each([
+      "PORT", "MODEL_NAME", "MODEL_PATH", "EXTRA_ARGS", "HOME", "USER", "LOGNAME", "PATH", "HF_HOME", "HF_HUB_CACHE", "XDG_STATE_HOME", "IRORI_X",
+      "LD_PRELOAD", "GLIBC_TUNABLES", "GCONV_PATH", "SYSTEMD_LOG_LEVEL", "DBUS_SYSTEM_BUS_ADDRESS",
+      "HF_TOKEN", "hf_token", "PASSWORD", "OPENAI_API_KEY", "my_secret", "DB_PASSWORD", "WANDB_TOKEN",
+      "__proto__", "1A", "A-B", "A B", "A=B", "A\n", "é", "", "A".repeat(129),
+    ])("refuses the name %j with a message naming it", (name) => {
+      const message = customEnvNameError(name);
+      expect(message).not.toBeNull();
+      // JSON.parse, as the API receives it: `__proto__` arrives as an own key.
+      const parsed = create(JSON.parse(`{${JSON.stringify(name)}: "v"}`));
+      expect(parsed.success).toBe(false);
+      expect(parsed.error!.issues[0]!.message).toBe(message);
+      expect(parsed.error!.issues[0]!.path.slice(0, 2)).toEqual(["env", "custom"]);
+      if (name !== "" && name.length < 129) expect(message).toContain(name.includes("\n") ? "A\\n" : name);
+    });
+
+    it("does not refuse names that only resemble a refused one", () => {
+      for (const name of ["MAX_TOKENS", "PORTS", "TOKENIZER", "VLLM_PORT", "OLD_X", "A".repeat(128)]) expect(customEnvNameError(name)).toBeNull();
+    });
+
+    it("refuses bad values without echoing them", () => {
+      for (const value of ["hush\n", "hush\u0000", "hush\t", "hush\u2028", "hush\ud800", `hush${"x".repeat(1021)}`, 7, null]) {
+        const message = customEnvValueError("FLAG", value);
+        expect(message).toMatch(/^FLAG: /);
+        expect(message).not.toContain("hush");
+        expect(create({ FLAG: value }).error!.issues[0]!.message).toBe(message);
+      }
+      expect(customEnvValueError("FLAG", "x".repeat(1024))).toBeNull();
+    });
+
+    it("caps the count and refuses anything but a map", () => {
+      const vars = (n: number) => Object.fromEntries(Array.from({ length: n }, (_, i) => [`V${i}`, "1"]));
+      expect(create(vars(MAX_CUSTOM_ENV_VARS)).success).toBe(true);
+      expect(create(vars(MAX_CUSTOM_ENV_VARS + 1)).success).toBe(false);
+      for (const bad of [[], "A=1", null, 3]) expect(create(bad).success).toBe(false);
+    });
+
+    it("defaults to none on create and stays absent on patch", () => {
+      expect(setupCreateSchema.parse(base).env.custom).toEqual({});
+      expect(setupCreateSchema.parse({ ...base, env: {} }).env.custom).toEqual({});
+      expect(setupPatchSchema.parse({ env: { port: true } }).env!.custom).toBeUndefined();
+      expect(setupPatchSchema.parse({ env: { custom: {} } }).env!.custom).toEqual({});
+      expect(setupPatchSchema.safeParse({ env: { custom: { PATH: "/x" } } }).success).toBe(false);
+    });
   });
 
   it("round-trips a staged transfer with progress", () => {

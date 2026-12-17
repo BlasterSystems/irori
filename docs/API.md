@@ -884,6 +884,31 @@ costs, and alert webhooks (IR-362). The endpoints below are unchanged.
   that carries arguments, because older code stops (and starts) the bare
   script. Arguments are stored and shown
   in plain text (setup reads, audit trail, run log) — never put a secret in one.
+- **Custom environment variables** (IR-370): `env.custom` on
+  `POST /api/v1/setups` and `PATCH /api/v1/setups/:id` is a name → value object
+  passed to the start script, and to the stop script of the same run. Values are
+  literal: no shell, no `$VAR` expansion. On a patch, `env` without `custom`
+  keeps the stored variables and `custom: {}` clears them. The other `env`
+  fields are not kept: a patch that sends `env` must send all of them, or those
+  left out go back to their defaults (off, empty). Limits: at most 32;
+  names match `[A-Za-z_][A-Za-z0-9_]*`, up to 128 characters; values are 0–1024
+  characters without control characters. Refused names (`400`, with an entry in
+  `issues` naming the variable and the reason):
+  - set or cleared by Irori: `PORT`, `MODEL_NAME`, `MODEL_PATH`, `EXTRA_ARGS`,
+    `HOME`, `USER`, `LOGNAME`, `PATH`, `HF_HOME`, `HF_HUB_CACHE`,
+    `XDG_STATE_HOME`, `IRORI_*`;
+  - read by the root launcher (`systemd-run`, `runuser`) before it drops to the
+    cache user: `LD_*`, `GLIBC_*`, `GCONV_PATH`, `SYSTEMD_*`, `DBUS_*`;
+  - secret-looking: `HF_TOKEN`, `PASSWORD`, `API_KEY` and the other names the
+    audit trail redacts, or any name ending in `_TOKEN`, `_API_KEY`, `_SECRET`
+    or `_PASSWORD`. Values are stored and shown in plain text (setup reads,
+    audit trail, the agent's run state): keep a secret in a file the script
+    reads.
+
+  A change on a running setup applies at its next start; its stop uses the
+  variables it was started with. Works with any agent version. Rolling the hub
+  back below 0.18.0 starts setups without their variables, and saving a setup
+  there erases them.
 - **Engine bearer token** (IRI-185, ADR-0026): `POST /api/v1/setups` accepts
   an optional `apiKey`; `PATCH /api/v1/setups/:id` takes a string to replace
   it, `null` to clear it, and keeps it when the field is absent. Visible ASCII
