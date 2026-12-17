@@ -6,6 +6,12 @@ All notable changes to Irori are recorded here. Format follows
 
 ## [Unreleased]
 
+## [0.18.4] — 2026-12-17
+
+### Changed
+
+- **Bump vue from 3.5.44 to 3.5.47**.
+
 ## [0.18.3] — 2026-12-17
 
 ### Changed
