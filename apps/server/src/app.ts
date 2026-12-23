@@ -2719,7 +2719,7 @@ export function createApp(deps: AppDeps): Express {
     const status = databaseDown ? 503 : e?.type === "entity.parse.failed" ? 400 : (e?.status ?? 500);
     // LAN-trust hub (ADR-0010 §8): a 5xx body carries the message so a fleet
     // operator can diagnose without shell access; stacks stay in the logs.
-    console.error(`[${status}] ${_req.method} ${_req.path}:`, err);
+    console.error("[%s] %s %s:", status, _req.method, _req.path, err);
     if (databaseDown) {
       res.status(503).json({ error: "database unavailable" });
       return;
