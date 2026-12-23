@@ -1,4 +1,5 @@
 import { computed, reactive, ref } from "vue";
+import type { HubStatus } from "@irori/core";
 
 /**
  * IRI-084: complete live-store fake for view mounts — the shape mirrors
@@ -20,6 +21,8 @@ export const liveMock: {
   events: { value: unknown[] };
   usageLatest: { value: unknown[] };
   findings: { value: unknown[] };
+  hubStatus: { value: HubStatus | null };
+  hubReady: { value: boolean };
   lastEventAgeMs: { value: number | null };
   connected: { value: boolean };
   sortedNodes: { value: MockNode[] };
@@ -30,6 +33,9 @@ export const liveMock: {
   refreshNodes: () => Promise<void>;
   refreshJobs: () => Promise<void>;
   refreshFindings: () => Promise<void>;
+  refreshHubStatus: () => Promise<void>;
+  init: () => Promise<void>;
+  stop: () => void;
   on: () => () => void;
   off: () => void;
   send: () => void;
@@ -46,6 +52,8 @@ export const liveMock: {
   events: ref([]),
   usageLatest: ref([]),
   findings: ref([]),
+  hubStatus: ref<HubStatus | null>(null),
+  hubReady: computed(() => liveMock.hubStatus.value === null || liveMock.hubStatus.value.ready),
   lastEventAgeMs: ref(null),
   connected: ref(false),
   sortedNodes: computed(() =>
@@ -73,6 +81,9 @@ export const liveMock: {
   refreshNodes: async () => {},
   refreshJobs: async () => {},
   refreshFindings: async () => {},
+  refreshHubStatus: async () => {},
+  init: async () => {},
+  stop: () => {},
   on: () => () => {},
   off: () => {},
   send: () => {},

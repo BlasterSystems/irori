@@ -3,6 +3,8 @@ import { flushPromises, shallowMount } from "@vue/test-utils";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import SettingsView from "../src/components/SettingsView.vue";
 
+vi.mock("../src/live", async () => ({ live: (await import("./live-mock")).liveMock }));
+
 /** IR-363/IR-364: page title, heading focus, and section mapping. */
 describe("SettingsView", () => {
   beforeEach(() => {

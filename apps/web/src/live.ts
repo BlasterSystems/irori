@@ -6,6 +6,7 @@ import {
   sseEventSchema,
   type HardwareSnapshot,
   type HealthFinding,
+  type HubStatus,
   type LlmLivePort,
   type LlmPortSnapshot,
   type LogUpdateEvent,
@@ -15,7 +16,7 @@ import {
   type SseEvent,
   type UsageEvent,
 } from "@irori/core";
-import { fetchEventsRecent, fetchHealthFindings, fetchNodes } from "./api";
+import { fetchEventsRecent, fetchHealthFindings, fetchHubStatus, fetchNodes } from "./api";
 import { fetchRecentJobs, jobLiveFromSummary, type JobLive } from "./jobs";
 
 /** Cap on the newest-first captured-request ring (M8). */
@@ -62,6 +63,8 @@ export interface LiveStoreOptions {
   fetchRecentJobsFn?: typeof fetchRecentJobs;
   /** IR-203: overridable for tests. */
   fetchHealthFindingsFn?: typeof fetchHealthFindings;
+  /** IR-372: overridable for tests. */
+  fetchHubStatusFn?: typeof fetchHubStatus;
   EventSourceCtor?: typeof EventSource | null;
   now?: () => number;
   /** Interval at which lastEventAgeMs is refreshed. */
@@ -105,6 +108,12 @@ export interface LiveStore {
   findings: Ref<HealthFinding[]>;
   /** IR-203: re-fetch GET /api/v1/health/findings (silent on failure). */
   refreshFindings(): Promise<void>;
+  /** IR-372: latest store-independent readiness from `/readyz`/SSE (null = legacy/unknown). */
+  hubStatus: Ref<HubStatus | null>;
+  /** IR-373: true once readiness is known and the hub is ready (legacy 404 counts as ready). */
+  hubReady: ComputedRef<boolean>;
+  /** IR-372: re-fetch GET /readyz (and refresh store data if it becomes ready). */
+  refreshHubStatus(): Promise<void>;
   /** Latest LLM entry for a node, null when no probe has arrived yet. */
   getLlm(nodeId: string): LlmEntry | null;
   /** IR-331/IR-335: the bounded 30 m probe ring for a node (oldest → newest). */
@@ -165,6 +174,14 @@ export function createLiveStore(options: LiveStoreOptions = {}): LiveStore {
    *  transitions (sweep open+clear) collapses into one extra fetch. */
   let findingsInFlight = false;
   let findingsQueued = false;
+  /** IR-372: store-independent readiness. Unknown until `/readyz` answers
+   *  (or 404 marks a legacy hub); degraded keeps hubReady false. */
+  const hubStatus = ref<HubStatus | null>(null);
+  const hubStatusKnown = ref(false);
+  const hubLegacy = ref(false);
+  const hubReady = computed(
+    () => hubStatusKnown.value && (hubLegacy.value || hubStatus.value?.ready === true),
+  );
   const lastEventAtMs = ref<number | null>(null);
   const lastEventAgeMs = ref<number | null>(null);
   const connected = ref(false);
@@ -178,6 +195,11 @@ export function createLiveStore(options: LiveStoreOptions = {}): LiveStore {
   let eventSource: EventSource | null = null;
   let ageTimer: ReturnType<typeof setInterval> | null = null;
   let stopped = false;
+  let sseOpened = false;
+  let hubStatusEventSeq = 0;
+  let hubStatusFetchSeq = 0;
+  let storeSeedComplete = false;
+  let storeSeedPromise: Promise<boolean> | null = null;
 
   function ingest(raw: string): void {
     let parsed: unknown;
@@ -331,6 +353,22 @@ export function createLiveStore(options: LiveStoreOptions = {}): LiveStore {
       case "health":
         scheduleFindingsRefresh();
         break;
+      // IR-372/373: store-independent readiness transition. Updates the shell
+      // state; becoming ready re-seeds store-backed data and wakes views.
+      case "hub-status": {
+        hubStatusEventSeq += 1;
+        const becameReady = applyHubStatus({
+          ready: event.ready,
+          phase: event.phase,
+          reason: event.reason,
+          attempt: event.attempt,
+          retryInMs: event.retryInMs,
+          version: event.version,
+          tag: event.tag,
+        });
+        if (becameReady) void refreshStoreData();
+        break;
+      }
       case "usage": {
         // Newest-first ring; also rides the feed (bounded by pushEvent).
         usageLatest.value.unshift(event);
@@ -366,7 +404,59 @@ export function createLiveStore(options: LiveStoreOptions = {}): LiveStore {
     pushEvent(event);
   }
 
+  /** Apply a fetched/SSE hub status; returns true when readiness flipped to true. */
+  function applyHubStatus(next: HubStatus | null): boolean {
+    const wasReady = hubReady.value;
+    if (next === null) {
+      hubLegacy.value = true;
+      hubStatus.value = null;
+    } else {
+      hubLegacy.value = false;
+      hubStatus.value = next;
+    }
+    hubStatusKnown.value = true;
+    return !wasReady && hubReady.value;
+  }
+
+  async function fetchAndApplyHubStatus(): Promise<boolean> {
+    const fetchSeq = ++hubStatusFetchSeq;
+    const eventSeq = hubStatusEventSeq;
+    const next = await (options.fetchHubStatusFn ?? fetchHubStatus)();
+    if (stopped) return false;
+    // An SSE hub-status frame or a newer probe supersedes this response.
+    if (fetchSeq !== hubStatusFetchSeq || eventSeq !== hubStatusEventSeq) return false;
+    return applyHubStatus(next);
+  }
+
+  /** Re-seed store-backed state after readiness becomes true; reports whether
+   *  the seed succeeded so the next SSE open can retry a failed boot seed. */
+  function refreshStoreData(): Promise<boolean> {
+    if (!hubReady.value) {
+      storeSeedComplete = false;
+      return Promise.resolve(false);
+    }
+    if (storeSeedPromise !== null) return storeSeedPromise;
+    storeSeedPromise = (async () => {
+      const [nodesOk, findingsOk, jobsOk] = await Promise.all([
+        refreshNodes().then(() => true, () => false),
+        refreshFindings().then(() => true, () => false),
+        fetchJobsIntoStore(),
+      ]);
+      storeSeedComplete = nodesOk && findingsOk && jobsOk;
+      return storeSeedComplete;
+    })().finally(() => {
+      storeSeedPromise = null;
+    });
+    return storeSeedPromise;
+  }
+
+  async function refreshHubStatus(): Promise<void> {
+    const becameReady = await fetchAndApplyHubStatus();
+    if (becameReady) await refreshStoreData();
+  }
+
   async function refreshNodes(): Promise<void> {
+    if (!hubReady.value) return;
     const fetched = await fetchNodesFn();
     if (stopped) return;
     nodes.clear();
@@ -376,12 +466,14 @@ export function createLiveStore(options: LiveStoreOptions = {}): LiveStore {
   /** IR-203: GET /api/v1/health/findings stays the only source; failures keep
    *  the last list (the banner is best-effort) and the next transition retries. */
   async function refreshFindings(): Promise<void> {
+    if (!hubReady.value) return;
     const fetched = await (options.fetchHealthFindingsFn ?? fetchHealthFindings)();
     if (stopped) return;
     findings.value = fetched;
   }
 
   function scheduleFindingsRefresh(): void {
+    if (!hubReady.value) return;
     if (findingsInFlight) {
       findingsQueued = true;
       return;
@@ -399,10 +491,11 @@ export function createLiveStore(options: LiveStoreOptions = {}): LiveStore {
   }
 
   /** Seeds/refreshes the job map (node/kind context for the Telemetry feed). */
-  async function refreshJobs(): Promise<void> {
+  async function fetchJobsIntoStore(): Promise<boolean> {
+    if (!hubReady.value) return false;
     try {
       const fetched = await (options.fetchRecentJobsFn ?? fetchRecentJobs)(20);
-      if (stopped) return;
+      if (stopped) return true;
       for (const summary of fetched) {
         const current = jobs.get(summary.id);
         const next = jobLiveFromSummary(summary);
@@ -415,34 +508,31 @@ export function createLiveStore(options: LiveStoreOptions = {}): LiveStore {
           .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
         for (const job of settled.slice(0, jobs.size - 50)) jobs.delete(job.id);
       }
+      return true;
     } catch {
       // Older hub without the endpoint — SSE still fills the map.
+      return false;
     }
   }
 
+  async function refreshJobs(): Promise<void> {
+    await fetchJobsIntoStore();
+  }
+
   async function init(): Promise<void> {
+    // IR-372: readiness first. While it is unknown/degraded no store-backed
+    // fetch (nodes/findings/jobs) runs; SSE will wake the store on recovery.
+    try {
+      await refreshHubStatus();
+    } catch {
+      // Status unavailable at boot — SSE onopen re-fetches it; views wait.
+    }
     try {
       const recent = await (options.fetchEventsRecentFn ?? fetchEventsRecent)(200);
       if (!stopped) events.value = recent.slice(-EVENT_RING_CAP);
     } catch {
       // Feed history unavailable (older hub) — SSE still populates the ring.
     }
-    try {
-      await refreshNodes();
-    } catch {
-      // Registry unavailable at boot: still open the SSE stream — its onopen
-      // re-fetches, and a hard failure here used to leave the store dead
-      // (no SSE, no retry) rendering a misleading "no nodes" banner.
-    }
-    // IR-203: one boot fetch — the banner must not wait for the first health
-    // transition to learn about findings opened while the tab was closed.
-    try {
-      await refreshFindings();
-    } catch {
-      // Findings unavailable (older hub): the banner stays empty until the
-      // next health transition re-fetches.
-    }
-    void refreshJobs();
     if (stopped) return;
 
     if (EventSourceImpl) {
@@ -450,10 +540,22 @@ export function createLiveStore(options: LiveStoreOptions = {}): LiveStore {
       eventSource = es;
       es.onopen = () => {
         connected.value = true;
-        void refreshNodes().catch(() => {});
-        // IR-240: reconcile findings on reconnect — a health frame lost while
-        // the stream was down would otherwise keep the stale pct until reload.
-        void refreshFindings().catch(() => {});
+        const isReconnect = sseOpened;
+        sseOpened = true;
+        void (async () => {
+          // Always re-probe on open: a transition emitted between the boot
+          // fetch and subscription would otherwise be lost (transitions are
+          // not replayed). A ready transition seeds through refreshStoreData;
+          // a reconnect also reconciles missed frames (IR-240).
+          let becameReady = false;
+          try {
+            becameReady = await fetchAndApplyHubStatus();
+          } catch {
+            // Status unavailable — keep the stream open for the next probe.
+          }
+          if (stopped || !hubReady.value) return;
+          if (becameReady || isReconnect || !storeSeedComplete) await refreshStoreData();
+        })();
       };
       es.onmessage = (msg) => ingest(msg.data);
       es.onerror = () => {
@@ -473,7 +575,16 @@ export function createLiveStore(options: LiveStoreOptions = {}): LiveStore {
   }
 
   function onWindowOnline(): void {
-    void refreshNodes().catch(() => {});
+    void (async () => {
+      try {
+        const becameReady = await fetchAndApplyHubStatus();
+        if (becameReady || !storeSeedComplete) {
+          if (hubReady.value) await refreshStoreData();
+        } else if (hubReady.value) await refreshNodes();
+      } catch {
+        if (hubReady.value) void refreshNodes().catch(() => {});
+      }
+    })();
   }
 
   function getLlm(nodeId: string): LlmEntry | null {
@@ -527,6 +638,9 @@ export function createLiveStore(options: LiveStoreOptions = {}): LiveStore {
     usageLatest,
     logPulse,
     findings,
+    hubStatus,
+    hubReady,
+    refreshHubStatus,
     getLlm,
     getLlmHistory,
     seedLlmHistory,

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { createJob, fetchJob, parsePruneCleanupQuarantineSummary, parseQuarantinePruneSummary, parseStagingTreeReport, type JobDetail, type PruneCleanupQuarantineSummary, type QuarantinePruneSummary, type StagingTreeReport } from "../models";
 import { fetchCleanup, setWeeklySafePass, type CleanupState } from "../api";
 import { fmtBytes } from "../analytics";
@@ -7,6 +7,7 @@ import { thresholds } from "../thresholds";
 import { HYGIENE_CATEGORY_LABELS, HYGIENE_SAFE_CATEGORIES, type HygieneCategory } from "@irori/core";
 import { vScrimClose } from "../scrim";
 import { vDialog } from "../dialog";
+import { live } from "../live";
 
 const props = defineProps<{ nodeId: string; nodeName: string }>();
 const emit = defineEmits<{ close: [] }>();
@@ -33,6 +34,7 @@ let pollTimer: ReturnType<typeof setInterval> | undefined;
 let seq = 0;
 
 async function refresh(): Promise<void> {
+  if (!live.hubReady.value) return;
   try {
     cleanup.value = await fetchCleanup(props.nodeId);
     error.value = null;
@@ -44,6 +46,9 @@ async function refresh(): Promise<void> {
 }
 
 void refresh();
+watch(live.hubReady, (ready, was) => {
+  if (ready && !was) void refresh();
+});
 
 /** Runs a hygiene job to completion, streaming its output lines. */
 async function runJob(kind: "hygiene-audit" | "hygiene-clean" | "hygiene-prevent" | "staging-tree-audit" | "quarantine-prune" | "prune-cleanup-quarantine", params: Record<string, unknown>): Promise<JobDetail> {

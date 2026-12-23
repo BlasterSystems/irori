@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
 import { live } from "../live";
 import {
   armFleetPower,
@@ -29,6 +29,7 @@ const nodes = ref<FleetPowerNode[]>([]);
 const loadError = ref<string | null>(null);
 
 async function load(): Promise<void> {
+  if (!live.hubReady.value) return;
   try {
     nodes.value = await fetchFleetPower();
     loadError.value = null;
@@ -37,6 +38,11 @@ async function load(): Promise<void> {
   }
 }
 onMounted(() => {
+  void load();
+  void loadSchedule();
+});
+watch(live.hubReady, (ready, was) => {
+  if (!ready || was) return;
   void load();
   void loadSchedule();
 });
@@ -53,6 +59,7 @@ function seedDraft(v: ScheduleView): void {
   draft.value = { enabled: v.schedule.enabled, shutdownAt: v.schedule.shutdownAt, wakeAt: v.schedule.wakeAt ?? "", nodeIds: [...v.schedule.nodeIds] };
 }
 async function loadSchedule(): Promise<void> {
+  if (!live.hubReady.value) return;
   try {
     view.value = await fetchPowerSchedule();
     seedDraft(view.value);

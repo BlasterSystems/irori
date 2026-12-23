@@ -164,6 +164,7 @@ function withCaptured(key: string, raw: HeroData): { hero: HeroData; captured: b
 const setups = ref<SetupInfo[]>([]);
 
 async function refreshSetups(): Promise<void> {
+  if (!live.hubReady.value) return;
   try {
     setups.value = await fetchSetups();
   } catch {
@@ -334,6 +335,7 @@ function chartWindowLabel(p: HeroProcess): string {
 /** IR-331/IR-335: seed the 30 m ring from the hub's in-memory ring on load
  *  and on entry to 30m; the SSE stream keeps appending either way. */
 async function seedLiveCharts(): Promise<void> {
+  if (!live.hubReady.value) return;
   const nodeIds = new Set(heroProcesses.value.map((p) => p.nodeId));
   for (const nodeId of nodeIds) {
     try {
@@ -353,6 +355,7 @@ async function seedLiveCharts(): Promise<void> {
 }
 
 async function refreshCharts(): Promise<void> {
+  if (!live.hubReady.value) return;
   const seq = ++chartSeq;
   const perNode = new Map<string, Set<number>>();
   for (const p of heroProcesses.value) {
@@ -568,6 +571,7 @@ const downloadLineText = computed(() => {
 });
 
 async function refreshDownloads(): Promise<void> {
+  if (!live.hubReady.value) return;
   try {
     downloads.value = await fetchDownloadQueue();
   } catch {
@@ -579,6 +583,7 @@ async function refreshDownloads(): Promise<void> {
  *  holds no tokens (otherwise the card shows the ledger). A failed fetch
  *  keeps the last value. */
 async function refreshCapturedTokens(): Promise<void> {
+  if (!live.hubReady.value) return;
   if (ledgerTotals.value !== null && ledgerTotals.value.total > 0) {
     capturedTokenFetch.value = null;
     return;
@@ -606,6 +611,7 @@ async function refreshCapturedTokens(): Promise<void> {
 let capturedHeroSeq = 0;
 let lastCapturedFetchMs = 0;
 async function refreshCapturedHeroes(): Promise<void> {
+  if (!live.hubReady.value) return;
   // The 5 s timer, the cards timer and usage-SSE refreshes can overlap: only
   // the newest call writes, so a slow older call never overwrites a newer one.
   const seq = ++capturedHeroSeq;
@@ -627,6 +633,7 @@ async function refreshCapturedHeroes(): Promise<void> {
 }
 
 async function refreshCards(): Promise<void> {
+  if (!live.hubReady.value) return;
   try {
     // IR-224 S6: the power card is pinned to the 24 h window — energy, cost,
     // hourly chart and window avg never shrink with the menu range.
@@ -696,6 +703,7 @@ const updateRows = ref<UpdatesResponse["nodes"]>([]);
 const updateBaseline = ref<UpdatesResponse["baseline"]>(null);
 const updatePostureChip = (p: string): string => (p === "up to date" ? "chip chip--ok" : p === "behind" || p === "pending reboot" ? "chip chip--warn" : "chip");
 const refreshUpdates = (): void => {
+  if (!live.hubReady.value) return;
   void fetchUpdates()
     .then((r) => {
       updateRows.value = r.nodes;
@@ -703,7 +711,10 @@ const refreshUpdates = (): void => {
     })
     .catch(() => {});
 };
-onMounted(() => {
+
+/** IR-373: one entry point for the mount + degraded → ready reload. */
+function loadOverviewData(): void {
+  if (!live.hubReady.value) return;
   void refreshCards();
   void refreshSetups().then(() => {
     void refreshCharts();
@@ -713,6 +724,10 @@ onMounted(() => {
   void seedLiveCharts();
   void refreshDownloads();
   refreshUpdates();
+}
+
+onMounted(() => {
+  loadOverviewData();
   processTimer = setInterval(() => void refreshSetups(), 5_000);
   downloadTimer = setInterval(() => void refreshDownloads(), 10_000);
   // IR-324: only while a metrics-less hero exists; the fetch itself no-ops.
@@ -725,6 +740,9 @@ onMounted(() => {
     void refreshCapturedHeroes();
     void refreshUpdates(); // IR-243: the Updates panel is no longer mount-once
   }, 60_000);
+});
+watch(live.hubReady, (ready, was) => {
+  if (ready && !was) loadOverviewData();
 });
 onUnmounted(() => {
   if (processTimer !== null) clearInterval(processTimer);
@@ -773,6 +791,14 @@ watch(range, () => {
   void refreshCharts();
   if (range.value === "30m") void seedLiveCharts();
 });
+
+/** IR-373: while degraded, the global shell banner owns the db_unavailable
+ *  message; never render a second database-unavailable row here. */
+const bannerFindings = computed(() =>
+  live.hubReady.value
+    ? live.findings.value
+    : live.findings.value.filter((f) => f.metric !== "db_unavailable"),
+);
 
 // ─── formatting helpers ─────────────────────────────────────────────────────
 
@@ -957,7 +983,7 @@ function heroNote(p: HeroProcess): string | null {
   <!-- IR-203: global infra banner — open fleet-scoped health findings
        (database unavailable, hub disk) plus IR-204's node-disk rows with the
        clean-up-disk CTA, above everything else. -->
-  <HealthBanner :findings="live.findings.value" :nodes="sortedNodes" />
+  <HealthBanner :findings="bannerFindings" :nodes="sortedNodes" />
 
   <!-- IR-348: the fleet-temperatures card is gone on every tier — the page
        head's hottest summary names the hottest node, and the node cards keep
@@ -1011,8 +1037,8 @@ function heroNote(p: HeroProcess): string | null {
         </article>
       </section>
       <div v-else class="ghost-grid" style="min-height: 120px; flex-direction: column; gap: 8px;">
-        <span>nothing serving</span>
-        <span style="letter-spacing: 0; text-transform: none;">start a setup on the Serve page — it appears here while it runs</span>
+        <span>{{ live.hubReady.value ? "nothing serving" : "hub data unavailable until the hub is ready" }}</span>
+        <span v-if="live.hubReady.value" style="letter-spacing: 0; text-transform: none;">start a setup on the Serve page — it appears here while it runs</span>
       </div>
 
       <h2 class="h2-gap">Nodes</h2>
@@ -1022,8 +1048,8 @@ function heroNote(p: HeroProcess): string | null {
         <NodeCard v-for="node in sparkNodes" :key="node.id" :node="node" :snapshot="live.snapshots.get(node.id) ?? null" />
       </section>
       <div v-else class="ghost-grid" style="min-height: 120px; flex-direction: column; gap: 8px;">
-        <span>{{ totalCount === 0 ? "no nodes yet" : "no spark nodes" }}</span>
-        <span v-if="totalCount === 0" style="letter-spacing: 0; text-transform: none;">add your first node → register the nas → download a model → serve</span>
+        <span>{{ totalCount === 0 ? (live.hubReady.value ? "no nodes yet" : "hub data unavailable until the hub is ready") : "no spark nodes" }}</span>
+        <span v-if="totalCount === 0 && live.hubReady.value" style="letter-spacing: 0; text-transform: none;">add your first node → register the nas → download a model → serve</span>
       </div>
 
       <article class="card section-gap">

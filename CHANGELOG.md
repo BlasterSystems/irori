@@ -6,6 +6,42 @@ All notable changes to Irori are recorded here. Format follows
 
 ## [Unreleased]
 
+## [0.19.0] — 2026-12-23
+
+### Added
+
+- **Store-independent readiness and degraded state** (IR-371, IR-372, IR-373):
+  `GET /readyz` answers 200 only after boot wiring completes and PostgreSQL is
+  reachable, and 503 with `phase`, `reason`, `attempt` and `retryInMs` while
+  migrating/retrying or when `DATABASE_URL` is unset. `/healthz` stays
+  liveness-only. A `hub-status` SSE transition updates clients on outage and
+  recovery without polling.
+- **Global degraded banner in the web shell** (IR-373): while the hub is not
+  ready, every route shows one "Database unavailable" (or "No database
+  configured") banner, the shell status says "Degraded · database unavailable"
+  instead of "Live", store-backed pollers/fetches (Overview, Serve, Models,
+  NodeDetail, nav counts, settings, etc.) pause, and views reload automatically
+  when readiness returns.
+
+### Changed
+
+- **The dev CD health gate waits on `/readyz`** (IR-372) instead of the
+  always-200 `/healthz`, logging the readiness body on failure and keeping the
+  60 × 2 s budget and auto-rollback.
+- **A DB outage after a healthy boot answers 503** `database unavailable`
+  (IR-372) for connectivity-class Postgres failures; SQL/schema errors remain
+  500.
+- **Docs corrected** (IR-372): the Postgres-backed `db_unavailable` health
+  rule cannot evaluate during a full DB outage; `/readyz`, `hub-status` and the
+  web banner are the outage signals (webhook/Prometheus DB-outage reporting
+  remains decision-gated).
+
+### Fixed
+
+- **The web no longer reports "Live" or floods 503s during a DB outage**
+  (IR-373): SSE connectivity is separate from readiness, and the Overview hides
+  a duplicate database-unavailable row while the global shell banner owns it.
+
 ## [0.18.5] — 2026-12-17
 
 ### Changed

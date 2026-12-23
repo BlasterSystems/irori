@@ -29,6 +29,7 @@ import { thresholds } from "../thresholds";
 import { usageChart } from "../usage";
 import { fetchTokenReconciliation, fetchEfficiency } from "../api";
 import type { TokenReconciliation, EfficiencyRow } from "@irori/core";
+import { isHubReady, onHubReady } from "../hub-ready";
 import LensChart from "./LensChart.vue";
 
 const lens = ref<AnalyticsLensName>("decode");
@@ -48,6 +49,7 @@ const error = ref<string | null>(null);
 let loadSeq = 0;
 
 async function load(): Promise<void> {
+  if (!isHubReady()) return;
   const seq = ++loadSeq;
   loading.value = true;
   error.value = null;
@@ -78,6 +80,7 @@ async function load(): Promise<void> {
 
 onMounted(() => void load());
 watch([lens, range, groupBy], () => void load());
+onHubReady(load);
 watch(lens, (l) => {
   // Setup grouping exists only on the tokens lens.
   if (l !== "tokens" && groupBy.value === "setup") groupBy.value = "cluster";

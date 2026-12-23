@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { isHubReady, onHubReady } from "../hub-ready";
 import { fetchNodes } from "../api";
 import type { NodeInfo } from "@irori/core";
 import { formatP } from "@irori/core";
@@ -238,6 +239,7 @@ let pollTimer: ReturnType<typeof setInterval> | undefined;
 let loadSeq = 0;
 
 async function load(): Promise<void> {
+  if (!isHubReady()) return;
   const seq = ++loadSeq;
   try {
     const [active, all] = await Promise.all([fetchBenchActive(), fetchBenchRuns(tab.value, { limit: 30 })]);
@@ -254,7 +256,8 @@ async function load(): Promise<void> {
   }
 }
 
-onMounted(async () => {
+async function loadInitial(): Promise<void> {
+  if (!isHubReady()) return;
   try {
     nodes.value = await fetchNodes();
     const first = benchableNodes.value[0];
@@ -266,8 +269,16 @@ onMounted(async () => {
     /* registry unavailable — the form still renders */
   }
   await load();
-  pollTimer = setInterval(() => void load(), 2500);
+}
+
+onMounted(() => {
+  void loadInitial();
+  pollTimer = setInterval(() => {
+    if (!isHubReady()) return;
+    void load();
+  }, 2500);
 });
+onHubReady(loadInitial);
 
 onBeforeUnmount(() => {
   clearInterval(pollTimer);

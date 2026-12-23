@@ -4,6 +4,7 @@ import { fetchChat, fetchChats, type UsageRangeName } from "../api";
 import { costText } from "../cost-format";
 import { fmtTimeIso, fmtTokens, parseUsageHash, clientLabel, USAGE_RANGE_TABS } from "../usage";
 import type { ChatDetail, ChatSession, ChatsResponse } from "@irori/core";
+import { isHubReady, onHubReady } from "../hub-ready";
 
 /**
  * IR-53 Chats: sessions per client/day reconstructed from stored bodies
@@ -36,6 +37,7 @@ const dayGrouped = computed<Array<{ day: string; sessions: ChatSession[] }>>(() 
 });
 
 async function load(): Promise<void> {
+  if (!isHubReady()) return;
   const seq = ++loadSeq;
   loading.value = true;
   error.value = null;
@@ -89,6 +91,7 @@ watch(range, () => {
   syncHash();
   void load();
 });
+onHubReady(load);
 
 const turnRole = (turn: ChatDetail["turns"][number]): string => {
   if (turn.kind === "response") return "assistant";
