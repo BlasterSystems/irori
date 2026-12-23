@@ -46,9 +46,11 @@ deploys from the same runner:
    shown in the UI footer (`Irori <version> · <tag>`); manual dispatches from
    a branch carry no tag.
 4. Swap container `irori-dev` (port 3947, env from `deploy/.env`).
-5. Health gate: 60 × 2 s against `http://127.0.0.1:3947/healthz` inside the
-   container; on failure the previous image is retagged and restarted
-   (auto-rollback).
+5. Readiness gate (IR-372): 60 × 2 s against
+   `http://127.0.0.1:3947/readyz` inside the container; `/healthz` stays
+   liveness-only (200 even when `db:false`), so the gate waits for boot
+   wiring + a reachable database. On failure the previous image is retagged
+   and restarted (auto-rollback); the readiness JSON body is logged.
 
 Secrets/variables (repo `BlasterSystems/irori`, environment `development`):
 
@@ -273,10 +275,17 @@ strings (IR-205: banner hint text matches this runbook).
 Degraded routes keep answering: `/healthz` reports `db: false`, routes that
 need the DB return 503, and the live rings keep the running views alive
 (ADR-0002) — hub data on the page may be stale until the database returns.
+`/readyz` is the store-independent check (IR-372): 503 with `phase`,
+`reason`, `attempt` and `retryInMs` while it retries; the web shell shows the
+global degraded banner and pauses store-backed pollers until it recovers.
 Check the pg host (the Proxmox pgsql VM): `systemctl status postgresql`, disk
 and memory (`df -h`, `free -m`), then reachability from the deploy VM
-(`pg_isready -h <pg-host> -p 5432` against the hub's `DATABASE_URL`). Recovery
-is automatic: the rule clears on the first healthy sweep.
+(`pg_isready -h <pg-host> -p 5432` against the hub's `DATABASE_URL`).
+Recovery is automatic: boot migrations retry with backoff, the post-boot 10 s
+probe re-checks the DB, and the UI reloads on `hub-status` → ready. Note the
+Postgres-backed `db_unavailable` health rule cannot evaluate during a full DB
+outage (no webhook/Prometheus alert from that rule yet); `/readyz` and the web
+banner are the outage signals.
 
 ### Hub disk pressure (`hub_disk_pct`, fleet)
 

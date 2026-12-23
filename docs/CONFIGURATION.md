@@ -10,7 +10,7 @@ whenever `DATABASE_URL` is set (ADR-0002):
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `DATABASE_URL` | none (boots degraded) | PostgreSQL connection string (ADR-0002) |
+| `DATABASE_URL` | none (boots degraded) | PostgreSQL connection string (ADR-0002). Unset boots degraded: `/readyz` answers 503 `phase:"no-database"` and the web shows "No database configured". |
 | `ENCRYPTION_KEY` | required with `DATABASE_URL` | AES-256-GCM key for stored credentials/tokens (ADR-0002) |
 | `PORT` | `3947` | HTTP listen port |
 | `SNAPSHOT_RETENTION_HOURS` | `24` | DB snapshot pruning age (ADR-0006) |
@@ -26,6 +26,18 @@ whenever `DATABASE_URL` is set (ADR-0002):
 | `IRORI_AGENT_ARTIFACTS_DIR` | bundled | Served agent installer/unit/bundle (ADR-0007) |
 | `IRORI_GIT_TAG` | none | Deployed git tag surfaced in the version footer |
 | `IRORI_HUB_NODES` | none | Comma-separated node ids or names the hub itself runs on (IR-351). Fleet shutdown/restart and the daily power schedule never act on them. Set it when the hub runs in a container on a Spark: detection from inside a container cannot see the host. Without it, a node whose host is loopback, one of the hub's own addresses, or does not resolve is left out. |
+
+### Readiness and degraded mode (IR-372)
+
+`GET /healthz` is liveness only (always `200 {ok:true, db, version}`). The
+store-independent `GET /readyz` answers `200` only after boot wiring finishes
+and Postgres is reachable; otherwise it answers `503` with the status fields
+for the current phase (`starting`, `no-database`, `migrating`, `retrying`;
+`reason` is `null` while starting/migrating and only `retrying` carries
+`retryInMs`). A post-boot probe runs every 10 s (fixed `HUB_DB_PROBE_MS`),
+flipping readiness and emitting a `hub-status` SSE transition on
+outage/recovery. No extra environment variable is involved, and the wire
+status never includes `DATABASE_URL`, credentials, or raw driver messages.
 
 ## Agent
 

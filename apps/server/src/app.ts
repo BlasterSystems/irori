@@ -15,7 +15,7 @@ import { dispatchPower, POWER_GRACE_S, type PowerAction } from "./power.js";
 import { currentWindow } from "./power-schedule.js";
 import type { PowerRestoreService } from "./power-restore.js";
 import { dispatchFleet, fleetTargets, type FleetExcluded, type FleetTarget } from "./fleet-power.js";
-import { benchTypeSchema, bundleState, cadencePutSchema, nodeCreateSchema, nodeInfoSchema, nodePatchSchema, setupCreateSchema, setupPatchSchema, compareVersions, AGENT_UPDATE_MIN_VERSION, hfTokenPutSchema, auditQuerySchema, logQuerySchema, type HardwareSnapshot, type NodeInfo, type SetupInfo, type SseEvent } from "@irori/core";
+import { benchTypeSchema, bundleState, cadencePutSchema, nodeCreateSchema, nodeInfoSchema, nodePatchSchema, setupCreateSchema, setupPatchSchema, compareVersions, AGENT_UPDATE_MIN_VERSION, hfTokenPutSchema, auditQuerySchema, logQuerySchema, type HardwareSnapshot, type HubStatus, type NodeInfo, type SetupInfo, type SseEvent } from "@irori/core";
 import type { NodeRecord, NodeStore } from "@irori/db";
 import type { CadenceService } from "./cadence.js";
 import { isHistoryRange, type HistoryResponse, type HistoryRange } from "./history.js";
@@ -60,6 +60,7 @@ import type { AuditService } from "./audit.js";
 import type { EventJournalService } from "./event-journal.js";
 import type { LogStore } from "./logs-store.js";
 import { audit, auditActorOf, auditReadOnly } from "./audit-routes.js";
+import { isDatabaseConnectivityError, isDatabaseQueryError } from "./db-errors.js";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const NO_NODES_ONLINE: ReadonlySet<string> = new Set();
@@ -282,6 +283,8 @@ export interface AppDeps {
   /** IRI-016: read-only HF quantization listing; store-independent (works degraded). */
   hfQuants: HfQuantsService;
   dbHealthy: () => Promise<boolean>;
+  /** IR-372: store-independent hub readiness; absent in tests falls back to getStore(). */
+  getHubStatus?: () => HubStatus;
   rings: Rings;
   /** SSE hub; when wrapped in the IRI-013 recording feed it also serves /events/recent history. */
   sse: SseHub & { recent?(limit?: number): SseEvent[] };
@@ -338,6 +341,27 @@ export function createApp(deps: AppDeps): Express {
 
   app.get("/healthz", async (_req, res) => {
     res.json({ ok: true, db: await deps.dbHealthy(), version: deps.version });
+  });
+
+  const fallbackHubStatus = (): HubStatus => {
+    const ready = deps.getStore() !== null;
+    return {
+      ready,
+      phase: ready ? "ready" : "retrying",
+      reason: ready ? null : "database-unreachable",
+      attempt: 0,
+      retryInMs: null,
+      version: deps.version,
+      tag: deps.tag,
+    };
+  };
+
+  // IR-372 (ADR-0002): readiness is store-independent — 200 only after boot
+  // wiring completed and the DB is reachable; 503 with the current status
+  // while degrading/migrating. Never exposes connection strings or driver text.
+  app.get("/readyz", (_req, res) => {
+    const status = deps.getHubStatus?.() ?? fallbackHubStatus();
+    res.status(status.ready ? 200 : 503).json(status);
   });
 
   // IR-260: sha256 of the artifact the hub serves, cached by mtime so the
@@ -1082,7 +1106,8 @@ export function createApp(deps: AppDeps): Express {
       });
       res.locals.auditTargetId = created.id;
       res.status(201).json(created);
-    } catch {
+    } catch (err) {
+      if (isDatabaseQueryError(err)) throw err;
       // Validation already answered 400 above; everything else is a server fault.
       res.status(500).json({ error: "identity creation failed" });
     }
@@ -1263,6 +1288,7 @@ export function createApp(deps: AppDeps): Express {
       const jobId = await recipes.install((typeof req.params.id === "string" ? req.params.id : ""), parsed.data);
       res.status(202).json({ jobId });
     } catch (err) {
+      if (isDatabaseQueryError(err)) throw err;
       res.status(409).json({ error: err instanceof Error ? err.message : "install failed" });
     }
   });
@@ -1974,10 +2000,10 @@ export function createApp(deps: AppDeps): Express {
   // Prometheus export — 404 while the flag is off (default).
   app.get("/api/v1/metrics", async (_req, res) => {
     const health = deps.getHealth?.() ?? null;
-    if (health === null || !(await health.metricsEnabled().catch(() => false))) {
+    if (health === null || !(await health.metricsEnabled())) {
       return res.status(404).json({ error: "metrics export disabled" });
     }
-    const nodes = (await deps.getNodesSnapshot?.().catch(() => [])) ?? [];
+    const nodes = (await deps.getNodesSnapshot?.()) ?? [];
     res.type("text/plain; version=0.0.4").send(renderPrometheus(nodes, guardCounters()));
   });
 
@@ -2688,11 +2714,16 @@ export function createApp(deps: AppDeps): Express {
 
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     if (res.headersSent) return;
+    const databaseDown = isDatabaseConnectivityError(err);
     const e = err as { status?: number; type?: string; message?: string } | null;
-    const status = e?.type === "entity.parse.failed" ? 400 : (e?.status ?? 500);
+    const status = databaseDown ? 503 : e?.type === "entity.parse.failed" ? 400 : (e?.status ?? 500);
     // LAN-trust hub (ADR-0010 §8): a 5xx body carries the message so a fleet
     // operator can diagnose without shell access; stacks stay in the logs.
-    console.error(`[500] ${_req.method} ${_req.path}:`, err);
+    console.error(`[${status}] ${_req.method} ${_req.path}:`, err);
+    if (databaseDown) {
+      res.status(503).json({ error: "database unavailable" });
+      return;
+    }
     const body: Record<string, unknown> = { error: status >= 500 ? "internal server error" : "bad request" };
     if (status >= 500 && e instanceof Error && e.message) {
       // Drizzle wraps the driver error — walk to the deepest cause (the pg

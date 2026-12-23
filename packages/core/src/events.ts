@@ -198,6 +198,41 @@ export const powerEventSchema = z.object({
 });
 export type PowerEvent = z.infer<typeof powerEventSchema>;
 
+/**
+ * IR-372 (ADR-0002): store-independent hub readiness. Served by GET /readyz
+ * and emitted as a `hub-status` SSE transition frame. Values are fixed codes
+ * (never credentials or raw driver messages).
+ */
+export const hubStatusPhaseSchema = z.enum([
+  "starting",
+  "migrating",
+  "retrying",
+  "ready",
+  "no-database",
+]);
+export const hubStatusReasonSchema = z.enum([
+  "database-unreachable",
+  "migration-failed",
+  "no-database",
+]);
+export const hubStatusSchema = z.object({
+  ready: z.boolean(),
+  phase: hubStatusPhaseSchema,
+  reason: hubStatusReasonSchema.nullable(),
+  attempt: z.number().int().nonnegative(),
+  retryInMs: z.number().int().nonnegative().nullable(),
+  version: z.string(),
+  tag: z.string().nullable(),
+});
+export const hubStatusEventSchema = hubStatusSchema.extend({
+  type: z.literal("hub-status"),
+  serverTimeMs: z.number(),
+});
+export type HubStatusPhase = z.infer<typeof hubStatusPhaseSchema>;
+export type HubStatusReason = z.infer<typeof hubStatusReasonSchema>;
+export type HubStatus = z.infer<typeof hubStatusSchema>;
+export type HubStatusEvent = z.infer<typeof hubStatusEventSchema>;
+
 export const sseEventSchema = z.discriminatedUnion("type", [
   snapshotEventSchema,
   nodeStatusEventSchema,
@@ -221,6 +256,9 @@ export const sseEventSchema = z.discriminatedUnion("type", [
   netRatesEventSchema,
   // IRI-166: a link test started, advanced or finished (journaled).
   networkTestEventSchema,
+  // IR-372: store-independent hub readiness transitions (excluded from the
+  // feed ring and the journal, like heartbeat).
+  hubStatusEventSchema,
 ]);
 
 export type SnapshotEvent = z.infer<typeof snapshotEventSchema>;

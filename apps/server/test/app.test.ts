@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import request from "supertest";
-import { nodeInfoSchema } from "@irori/core";
+import { nodeInfoSchema, type HubStatus } from "@irori/core";
 import type { NodeStore } from "@irori/db";
 import { createApp, type AppDeps } from "../src/app.js";
 import { JobBusyError } from "../src/jobs-service.js";
@@ -8,7 +8,7 @@ import { createRings } from "../src/rings.js";
 import { createSseHub } from "../src/sse.js";
 import { makeFakeStore, makeSnapshot } from "./helpers.js";
 
-function makeApp(opts: { store?: NodeStore | null; dbHealthy?: () => Promise<boolean>; jobs?: unknown; inventory?: unknown; hfToken?: { get: () => Promise<string | null>; set: (t: string | null) => Promise<void> }; hfQuants?: { listQuants: (repo: string, token?: string | null) => Promise<unknown> }; modelctlPin?: { get: () => Promise<string | null>; set: (pin: string) => Promise<void> } } = {}) {
+function makeApp(opts: { store?: NodeStore | null; dbHealthy?: () => Promise<boolean>; hubStatus?: () => HubStatus; jobs?: unknown; inventory?: unknown; hfToken?: { get: () => Promise<string | null>; set: (t: string | null) => Promise<void> }; hfQuants?: { listQuants: (repo: string, token?: string | null) => Promise<unknown> }; modelctlPin?: { get: () => Promise<string | null>; set: (pin: string) => Promise<void> }; usageClients?: unknown; recipes?: unknown; health?: unknown; nodesSnapshot?: unknown } = {}) {
   const fake = makeFakeStore();
   const online = new Set<string>();
   const refreshed: string[] = [];
@@ -18,6 +18,7 @@ function makeApp(opts: { store?: NodeStore | null; dbHealthy?: () => Promise<boo
     getHistory: () => null,
     getLlmHistory: () => null,
     dbHealthy: opts.dbHealthy ?? (async () => true),
+    getHubStatus: opts.hubStatus,
     rings: createRings(),
     sse: createSseHub({ heartbeatMs: 0 }),
     getHub: () => ({
@@ -29,6 +30,10 @@ function makeApp(opts: { store?: NodeStore | null; dbHealthy?: () => Promise<boo
       },
     }),
     getJobs: opts.jobs === undefined ? () => null : () => (opts.jobs as never),
+    getUsageClients: () => (opts.usageClients ?? null) as never,
+    getRecipes: () => (opts.recipes ?? null) as never,
+    getHealth: () => (opts.health ?? null) as never,
+    getNodesSnapshot: opts.nodesSnapshot === undefined ? undefined : (opts.nodesSnapshot as never),
     getInventory: opts.inventory === undefined ? () => null : () => (opts.inventory as never),
     getHfToken: () => (opts.hfToken === undefined ? null : opts.hfToken),
     getModelctlPin: () => (opts.modelctlPin === undefined ? null : opts.modelctlPin),
@@ -60,6 +65,107 @@ describe("app", () => {
     const res = await request(app).get("/api/v1/nodes");
     expect(res.status).toBe(503);
     expect(res.body).toEqual({ error: "database unavailable" });
+  });
+
+  it("serves /readyz 200 only when the hub reports ready (IR-372)", async () => {
+    const status: HubStatus = {
+      ready: true,
+      phase: "ready",
+      reason: null,
+      attempt: 1,
+      retryInMs: null,
+      version: "test",
+      tag: "dev-test-1",
+    };
+    const { app } = makeApp({ hubStatus: () => status });
+    const res = await request(app).get("/readyz");
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual(status);
+  });
+
+  it("serves /readyz 503 with phase/reason/attempt/retryInMs while degraded (IR-372)", async () => {
+    const status: HubStatus = {
+      ready: false,
+      phase: "retrying",
+      reason: "database-unreachable",
+      attempt: 2,
+      retryInMs: 4_000,
+      version: "test",
+      tag: null,
+    };
+    const { app } = makeApp({ store: null, hubStatus: () => status });
+    const res = await request(app).get("/readyz");
+    expect(res.status).toBe(503);
+    expect(res.body).toEqual(status);
+    expect(JSON.stringify(res.body)).not.toContain("postgres://");
+  });
+
+  it("falls back to store presence for /readyz when no tracker is wired (IR-372)", async () => {
+    expect((await request(makeApp().app).get("/readyz")).status).toBe(200);
+    const degraded = await request(makeApp({ store: null }).app).get("/readyz");
+    expect(degraded.status).toBe(503);
+    expect(degraded.body).toMatchObject({ ready: false, phase: "retrying", reason: "database-unreachable", version: "test" });
+  });
+
+  it("maps connectivity-class DB failures to 503 while schema/SQL errors stay 500 (IR-372)", async () => {
+    const { app, fake } = makeApp();
+    const socket = Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" });
+    fake.store.list = async () => {
+      throw new Error("Failed query", { cause: socket });
+    };
+    const down = await request(app).get("/api/v1/nodes");
+    expect(down.status).toBe(503);
+    expect(down.body).toEqual({ error: "database unavailable" });
+
+    fake.store.list = async () => {
+      throw Object.assign(new Error('column "nope" does not exist'), { code: "42703" });
+    };
+    const sqlError = await request(app).get("/api/v1/nodes");
+    expect(sqlError.status).toBe(500);
+    expect(sqlError.body.error).toBe("internal server error");
+    expect(sqlError.body.detail).toContain("column");
+  });
+
+  it("maps connectivity 503 and SQL 500 on usage-client create, recipe install, and metrics (IR-372)", async () => {
+    const conn = () => new Error("Failed query", { cause: Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }) });
+    const sql = () => new Error("Failed query", { cause: Object.assign(new Error('column "nope" does not exist'), { code: "42703" }) });
+    const uuid = "11111111-1111-4111-8111-111111111111";
+
+    let thrown: unknown = conn();
+    const usageClients = { create: async () => { throw thrown; } };
+    let built = makeApp({ usageClients });
+    expect((await request(built.app).post("/api/v1/usage/clients").send({ name: "ci" })).status).toBe(503);
+    thrown = sql();
+    expect((await request(built.app).post("/api/v1/usage/clients").send({ name: "ci" })).status).toBe(500);
+
+    thrown = conn();
+    const recipes = { install: async () => { throw thrown; } };
+    built = makeApp({ recipes });
+    expect((await request(built.app).post(`/api/v1/recipes/${uuid}/install`).send({ headNodeId: uuid })).status).toBe(503);
+    thrown = sql();
+    expect((await request(built.app).post(`/api/v1/recipes/${uuid}/install`).send({ headNodeId: uuid })).status).toBe(500);
+
+    let metricsErr: unknown = conn();
+    const health = { metricsEnabled: async () => { throw metricsErr; } };
+    built = makeApp({ health });
+    expect((await request(built.app).get("/api/v1/metrics")).status).toBe(503);
+    metricsErr = sql();
+    expect((await request(built.app).get("/api/v1/metrics")).status).toBe(500);
+
+    let snapshotErr: unknown = conn();
+    const enabledHealth = { metricsEnabled: async () => true };
+    const nodesSnapshot = async () => { throw snapshotErr; };
+    built = makeApp({ health: enabledHealth, nodesSnapshot });
+    expect((await request(built.app).get("/api/v1/metrics")).status).toBe(503);
+    snapshotErr = sql();
+    expect((await request(built.app).get("/api/v1/metrics")).status).toBe(500);
+
+    const disabled = makeApp({ health: { metricsEnabled: async () => false } });
+    expect((await request(disabled.app).get("/api/v1/metrics")).status).toBe(404);
+    const ok = makeApp({ health: enabledHealth, nodesSnapshot: async () => [] });
+    const rendered = await request(ok.app).get("/api/v1/metrics");
+    expect(rendered.status).toBe(200);
+    expect(rendered.headers["content-type"]).toContain("text/plain");
   });
 
   it("creates a node and returns the token once", async () => {

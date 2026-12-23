@@ -48,6 +48,22 @@ describe("event feed", () => {
     expect(feed.recent()).toEqual([]);
   });
 
+  it("skips hub-status frames (IR-372)", () => {
+    const feed = createEventFeed(createSseHub({ heartbeatMs: 0 }), 10);
+    feed.send({
+      type: "hub-status",
+      serverTimeMs: 5,
+      ready: false,
+      phase: "retrying",
+      reason: "database-unreachable",
+      attempt: 1,
+      retryInMs: 2_000,
+      version: "test",
+      tag: null,
+    });
+    expect(feed.recent()).toEqual([]);
+  });
+
   it("bounds the ring at cap (drop oldest)", () => {
     const feed = createEventFeed(createSseHub({ heartbeatMs: 0 }), 3);
     for (let i = 0; i < 5; i++) feed.send(onlineEvent(i));

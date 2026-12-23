@@ -63,6 +63,8 @@ import { createNetLive, type NetLiveService } from "./network-live.js";
 import { createNetworkTests, createNetworkTestStore, type NetworkTestsService } from "./network-tests.js";
 import { createLinkHistory, createLinkHistoryStore, SAMPLE_MS as LINK_HISTORY_SAMPLE_MS, type LinkHistory } from "./network-history.js";
 import { isFabricEntry } from "@irori/core";
+import { createHubStatusTracker, HUB_DB_PROBE_MS, startDbProbe } from "./hub-status.js";
+import { migrateWithBackoff } from "./boot-migrations.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 /** Monorepo default: apps/web/dist next to the server. Containers override via IRORI_STATIC_DIR. */
@@ -198,6 +200,8 @@ const state: {
   linkHistory: null,
 };
 let dbHandle: DbHandle | null = null;
+/** IR-372: stops the post-boot DB health probe on shutdown. */
+let stopDbProbe: (() => void) | null = null;
 
 const config = loadConfig();
 /** The in-memory active cadence: settings row when present, else the env default. */
@@ -213,6 +217,14 @@ const rings = createRings();
 // is late-bound because boot() is async and the app/router exist before it.
 let journalSink: ((event: Parameters<EventJournalService["journal"]>[0]) => void) | null = null;
 const sse = createEventFeed(createSseHub(), EVENT_FEED_CAP, (event) => journalSink?.(event));
+
+// IR-372: store-independent hub readiness + SSE transitions (excluded from
+// the feed ring/journal). /readyz reads this; boot updates it below.
+const hubStatus = createHubStatusTracker({
+  version,
+  tag: gitTag,
+  onTransition: (event) => sse.send(event),
+});
 
 const app = createApp({
   getStore: () => state.store,
@@ -232,6 +244,7 @@ const app = createApp({
   getHistory: () => state.history,
   getLlmHistory: () => state.llmHistory,
   dbHealthy: () => state.dbHealthy(),
+  getHubStatus: () => hubStatus.snapshot(),
   rings,
   sse,
   getHub: () => state.hub,
@@ -295,11 +308,18 @@ const USAGE_BUCKET_KEEP_DAYS = 365;
 
 async function boot(): Promise<void> {
   if (config.databaseUrl === null) {
+    hubStatus.noDatabase();
     log.info("no DATABASE_URL — running degraded (rings + SSE only)");
     return;
   }
   dbHandle = createDbHandle(config.databaseUrl);
-  await migrateWithBackoff(dbHandle.migrate);
+  await migrateWithBackoff({
+    migrate: dbHandle.migrate,
+    tracker: hubStatus,
+    minDelayMs: BOOT_RETRY_MIN_MS,
+    maxDelayMs: BOOT_RETRY_MAX_MS,
+    log: (message) => log.error(message),
+  });
   log.info("database migrated");
 
   // loadConfig guarantees ENCRYPTION_KEY whenever DATABASE_URL is set.
@@ -862,24 +882,15 @@ async function boot(): Promise<void> {
   powerTimer.unref();
 
   startPruneLoop(store, llmStore, dbHandle.db, config, benchService, usageStore);
+  // IR-372: ready only after every boot-wired service exists; the probe then
+  // tracks post-boot DB loss/recovery and emits hub-status transitions.
+  hubStatus.ready();
+  stopDbProbe = startDbProbe({
+    isHealthy: dbHandle.isHealthy,
+    tracker: hubStatus,
+    intervalMs: HUB_DB_PROBE_MS,
+  });
   log.info(`agent hub ready on /agent-ws (cadence ${config.cadenceMs} ms)`);
-}
-
-async function migrateWithBackoff(migrate: () => Promise<void>): Promise<void> {
-  let delay = BOOT_RETRY_MIN_MS;
-  for (;;) {
-    try {
-      await migrate();
-      return;
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      log.error(`migrate failed (${message}) — retrying in ${Math.round(delay / 1000)}s`);
-      const { promise: retry, resolve: retryDone } = Promise.withResolvers<void>();
-      setTimeout(retryDone, delay);
-      await retry;
-      delay = Math.min(delay * 2, BOOT_RETRY_MAX_MS);
-    }
-  }
 }
 
 function startPruneLoop(store: NodeStore, llmStore: LlmStore, db: Db, config: Config, bench: BenchService, usage: UsageStore | null): void {
@@ -971,6 +982,8 @@ function shutdown(signal: string): void {
   if (shuttingDown) return;
   shuttingDown = true;
   log.info(`${signal} received — shutting down`);
+  stopDbProbe?.();
+  stopDbProbe = null;
   state.hub?.stop();
   sse.stop();
   server.close();
