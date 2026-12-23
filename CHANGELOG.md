@@ -6,6 +6,12 @@ All notable changes to Irori are recorded here. Format follows
 
 ## [Unreleased]
 
+## [0.19.1] — 2026-12-23
+
+### Changed
+
+- **Bump `@types/node` from 24.19.2 to 24.19.5** (devDependency).
+
 ## [0.19.0] — 2026-12-23
 
 ### Added
