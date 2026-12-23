@@ -74,6 +74,7 @@ let pollTimer: ReturnType<typeof setInterval> | undefined;
 let loadSeq = 0;
 
 async function load(): Promise<void> {
+  if (!live.hubReady.value) return;
   const seq = ++loadSeq;
   try {
     const rows = await fetchSetups();
@@ -138,6 +139,7 @@ function stateChip(setup: SetupInfo): { label: string; cls: string; dot: string 
 }
 
 async function refreshLlm(nodeIds: string[]): Promise<void> {
+  if (!live.hubReady.value) return;
   for (const nodeId of nodeIds) {
     try {
       probes.value.set(nodeId, await fetchNodeLlm(nodeId));
@@ -176,8 +178,8 @@ const props = defineProps<{ route?: { recipeJob?: string | null } }>();
  *  a reply that lands late must not pull the operator back here. */
 let unmounted = false;
 
-onMounted(async () => {
-  window.addEventListener("hashchange", onSetupHash);
+async function loadInitial(): Promise<void> {
+  if (!live.hubReady.value) return;
   try {
     nodes.value = await fetchNodes();
   } catch {
@@ -211,8 +213,13 @@ onMounted(async () => {
   if (location.hash === setupPageHash() && !wizardOpen.value) openWizard();
   await load();
   await refreshLlm(probeNodeIds());
-  if (unmounted) return;
+}
+
+onMounted(() => {
+  window.addEventListener("hashchange", onSetupHash);
+  void loadInitial();
   pollTimer = setInterval(() => {
+    if (!live.hubReady.value) return;
     void load();
     void fetchNodes()
       .then((rows) => {
@@ -223,6 +230,10 @@ onMounted(async () => {
     if (selected.value !== null) void refreshDetail();
     if (wizardOpen.value && activeTransfer.value !== null && created.value !== null) void refreshWizardTransfer();
   }, 2500);
+});
+// IR-373: degraded → ready reload without a page refresh.
+watch(live.hubReady, (ready, was) => {
+  if (ready && !was) void loadInitial();
 });
 
 onBeforeUnmount(() => {
@@ -390,7 +401,7 @@ async function openDetail(setup: SetupInfo): Promise<void> {
 }
 
 async function refreshDetail(): Promise<void> {
-  if (selected.value === null) return;
+  if (!live.hubReady.value || selected.value === null) return;
   const id = selected.value.id;
   try {
     const d = await fetchSetup(id);

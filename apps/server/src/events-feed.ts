@@ -36,6 +36,8 @@ export const FEED_EXCLUDED: Readonly<Record<string, true>> = {
   // IRI-164 (ADR-0021): up to 4 frames/s per Spark while a live lease runs —
   // high-rate telemetry that must never reach the ring or the journal.
   "net-rates": true,
+  // IR-372: hub readiness transitions are status, not feed history.
+  "hub-status": true,
 };
 
 export function createEventFeed(

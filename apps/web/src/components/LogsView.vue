@@ -43,6 +43,7 @@ function serverFilters(): LogFilters {
 }
 
 async function load(): Promise<void> {
+  if (!live.hubReady.value) return;
   const seq = ++loadSeq;
   loading.value = true;
   error.value = null;
@@ -71,6 +72,7 @@ function summaryFilters(): Omit<LogFilters, "range" | "cursor" | "after" | "leve
 }
 
 async function loadMore(): Promise<void> {
+  if (!live.hubReady.value) return;
   const cursor = page.value?.nextCursor;
   if (cursor === null || cursor === undefined || loadingMore.value) return;
   const seq = ++moreSeq;
@@ -88,6 +90,7 @@ async function loadMore(): Promise<void> {
 
 /** Live tail: ascending delta after the newest id we hold, merged newest-first. */
 async function tail(): Promise<void> {
+  if (!live.hubReady.value) return;
   const after = page.value?.latestId;
   if (!liveOn.value || after === null || after === undefined) return;
   const seq = ++tailSeq;
@@ -114,6 +117,9 @@ onUnmounted(() => {
 
 // Hub pulse → immediate tail (cheap: one delta request per batch).
 watch(live.logPulse, () => void tail());
+watch(live.hubReady, (ready, was) => {
+  if (ready && !was) void load();
+});
 
 watch(
   filters,

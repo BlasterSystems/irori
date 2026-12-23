@@ -65,5 +65,6 @@ describe("event feed ring", () => {
   it("exposes the documented cap and exclusion set", () => {
     expect(EVENT_FEED_CAP).toBe(500);
     expect(FEED_EXCLUDED["job-progress"]).toBe(true);
+    expect(FEED_EXCLUDED["hub-status"]).toBe(true);
   });
 });

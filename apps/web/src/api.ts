@@ -6,6 +6,8 @@ import {
   type HealthFinding,
   type HealthRule,
   type HealthRulePut,
+  type HubStatus,
+  hubStatusSchema,
   type UsageRetriesResponse,
   type UsageTrace,
   usageRetriesResponseSchema,
@@ -486,6 +488,30 @@ export async function fetchTokenReconciliation(range: AnalyticsRangeName): Promi
   const res = await fetch(`/api/v1/analytics/token-reconciliation?range=${encodeURIComponent(range)}`);
   if (!res.ok) throw new Error(`GET /api/v1/analytics/token-reconciliation failed: HTTP ${res.status}`);
   return (await res.json()) as TokenReconciliation;
+}
+
+/**
+ * IR-372: store-independent hub readiness. A 404 means an older hub without
+ * `/readyz` (legacy, no false degraded banner); 200 and 503 both carry the
+ * hub status payload (ready true/false).
+ */
+export async function fetchHubStatus(signal?: AbortSignal): Promise<HubStatus | null> {
+  const res = await fetch("/readyz", { headers: { accept: "application/json" }, signal });
+  if (res.status === 404) return null;
+  if (res.status !== 200 && res.status !== 503) {
+    throw new Error(`GET /readyz failed: HTTP ${res.status}`);
+  }
+  // Older hubs have no /readyz route; their SPA fallback answers index.html
+  // with HTTP 200. Treat that non-JSON response as legacy/unknown too.
+  const contentType = res.headers.get("content-type")?.toLowerCase() ?? "";
+  if (!contentType.includes("application/json")) {
+    if (res.status === 200) return null;
+    throw new Error("GET /readyz: unexpected content type");
+  }
+  const body: unknown = await res.json();
+  const parsed = hubStatusSchema.safeParse(body);
+  if (!parsed.success) throw new Error("GET /readyz: unexpected shape");
+  return parsed.data;
 }
 
 /** IRI-069: open health findings (per node). */

@@ -97,8 +97,9 @@ jobs:
 
           $SSH "cd '$VM_DEPLOY_DIR' && docker rm -f irori-dev 2>/dev/null || true; docker compose -f deploy/docker-compose.yml up -d --no-deps irori"
 
-          # Health gate: 60 x 2s against /healthz inside the container (PORT 3947).
-          if ! $SSH "cd '$VM_DEPLOY_DIR' && for i in \$(seq 1 60); do docker compose -f deploy/docker-compose.yml exec -T irori node -e \"fetch('http://127.0.0.1:3947/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\" && exit 0; sleep 2; done; exit 1"; then
+          # Readiness gate (IR-372): 60 x 2s against /readyz inside the container
+          # (PORT 3947). /healthz stays liveness-only (200 even when db:false).
+          if ! $SSH "cd '$VM_DEPLOY_DIR' && for i in \$(seq 1 60); do docker compose -f deploy/docker-compose.yml exec -T irori node -e \"fetch('http://127.0.0.1:3947/readyz').then(async r=>{if(r.ok)process.exit(0);console.error('readyz HTTP '+r.status+': '+await r.text());process.exit(1)}).catch(e=>{console.error('readyz probe failed: '+e.message);process.exit(1)})\" && exit 0; sleep 2; done; exit 1"; then
             echo "Health gate failed — rolling back to previous image"
             $SSH "cd '$VM_DEPLOY_DIR' && PREV=\$(cat /tmp/irori-dev.prev); if [ -n \"\$PREV\" ]; then docker tag \"\$PREV\" irori-dev:latest && docker compose -f deploy/docker-compose.yml up -d --no-deps irori; fi"
             exit 1

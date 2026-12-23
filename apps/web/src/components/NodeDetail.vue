@@ -100,6 +100,7 @@ const errorMessage = ref<string | null>(null);
 let controller: AbortController | null = null;
 
 async function load(): Promise<void> {
+  if (!live.hubReady.value) return;
   controller?.abort();
   controller = new AbortController();
   const { signal } = controller;
@@ -121,6 +122,28 @@ async function load(): Promise<void> {
 watch(
   () => props.nodeId,
   () => {
+    // IR-373 review: clear per-node reads and abort in-flight requests BEFORE
+    // the readiness guards run; a degraded switch must not show A's data under B.
+    controller?.abort();
+    controller = null;
+    history.value = null;
+    loadState.value = "loading";
+    errorMessage.value = null;
+    llmController?.abort();
+    llmController = null;
+    llmRest.value = null;
+    llmHistory.value = null;
+    llmState.value = "loading";
+    clocksSeq += 1;
+    clocks.value = null;
+    clocksLoaded.value = false;
+    versionsSeq += 1;
+    versions.value = null;
+    versionsState.value = "loading";
+    updatesSeq += 1;
+    updateState.value = null;
+    findingsSeq += 1;
+    findings.value = [];
     void load();
     void loadLlm();
     void loadClocks();
@@ -154,6 +177,7 @@ let llmController: AbortController | null = null;
 
 /** REST seed for the port panels + per-range history; SSE keeps them live. */
 async function loadLlm(): Promise<void> {
+  if (!live.hubReady.value) return;
   llmController?.abort();
   llmController = new AbortController();
   const { signal } = llmController;
@@ -327,6 +351,7 @@ const gpuCapOptions = computed(() => capOptions(GPU_CLOCK_CAP_PRESETS, node.valu
 const cpuCapOptions = computed(() => capOptions(CPU_CLOCK_CAP_PRESETS, node.value?.cpuClockCapMHz));
 
 async function loadClocks(): Promise<void> {
+  if (!live.hubReady.value) return;
   const seq = ++clocksSeq;
   try {
     const next = await fetchClocks(props.nodeId);
@@ -432,35 +457,36 @@ function findingTitle(f: HealthFinding): string {
 /* ── IRI-080: version provenance + drift ──────────────────────────────────── */
 const versions = ref<NodeVersionsResponse | null>(null);
 const versionsState = ref<"loading" | "ready" | "error">("loading");
-watch(
-  () => props.nodeId,
-  () => {
-    versionsState.value = "loading";
-    void fetchNodeVersions(props.nodeId)
-      .then((v) => {
-        versions.value = v;
-        versionsState.value = "ready";
-      })
-      .catch(() => {
-        versionsState.value = "error";
-      });
-  },
-  { immediate: true },
-);
+let versionsSeq = 0;
+function loadVersions(): void {
+  if (!live.hubReady.value) return;
+  const seq = ++versionsSeq;
+  versionsState.value = "loading";
+  void fetchNodeVersions(props.nodeId)
+    .then((v) => {
+      if (seq !== versionsSeq) return;
+      versions.value = v;
+      versionsState.value = "ready";
+    })
+    .catch(() => {
+      if (seq === versionsSeq) versionsState.value = "error";
+    });
+}
+watch(() => props.nodeId, loadVersions, { immediate: true });
 const staleScripts = computed(() => (versions.value?.versions?.scripts ?? []).filter((s) => !s.present));
 /** IRI-081: on-node update state (informational — Irori never installs). */
 const updateState = ref<UpdatesResponse["nodes"][number] | null>(null);
-watch(
-  () => props.nodeId,
-  () => {
-    void fetchUpdates()
-      .then((r) => {
-        updateState.value = r.nodes.find((n) => n.nodeId === props.nodeId) ?? null;
-      })
-      .catch(() => {});
-  },
-  { immediate: true },
-);
+let updatesSeq = 0;
+function loadUpdates(): void {
+  if (!live.hubReady.value) return;
+  const seq = ++updatesSeq;
+  void fetchUpdates()
+    .then((r) => {
+      if (seq === updatesSeq) updateState.value = r.nodes.find((n) => n.nodeId === props.nodeId) ?? null;
+    })
+    .catch(() => {});
+}
+watch(() => props.nodeId, loadUpdates, { immediate: true });
 const postureChip = computed(() => {
   const p = updateState.value?.posture ?? "unknown";
   if (p === "up to date") return "chip--ok";
@@ -476,17 +502,17 @@ const updatesReadLabel = computed(() => {
   const sameDay = d.toDateString() === new Date().toDateString();
   return sameDay ? d.toLocaleTimeString() : `${d.toLocaleDateString()} ${d.toLocaleTimeString()}`;
 });
-watch(
-  () => props.nodeId,
-  () => {
-    void fetchHealthFindings()
-      .then((rows) => {
-        findings.value = rows.filter((f) => f.nodeId === props.nodeId);
-      })
-      .catch(() => {});
-  },
-  { immediate: true },
-);
+let findingsSeq = 0;
+function loadFindings(): void {
+  if (!live.hubReady.value) return;
+  const seq = ++findingsSeq;
+  void fetchHealthFindings()
+    .then((rows) => {
+      if (seq === findingsSeq) findings.value = rows.filter((f) => f.nodeId === props.nodeId);
+    })
+    .catch(() => {});
+}
+watch(() => props.nodeId, loadFindings, { immediate: true });
 
 const linkLabel = (speedMbps: number | null): string =>
   speedMbps === null ? "?" : speedMbps >= 1000 ? `${(speedMbps / 1000).toLocaleString("en-US")} Gb/s` : `${speedMbps.toLocaleString("en-US")} Mb/s`;
@@ -541,6 +567,7 @@ const inventoryReadLabel = computed(() => {
 });
 
 async function loadInventory(): Promise<void> {
+  if (!live.hubReady.value) return;
   const seq = ++inventorySeq;
   inventoryState.value = "loading";
   try {
@@ -712,6 +739,7 @@ async function openJob(id: string, epoch: number): Promise<void> {
       clearInterval(jobPoll);
       return;
     }
+    if (!live.hubReady.value) return;
     const st = job.value.job.status;
     if (st === "succeeded" || st === "failed" || st === "canceled") {
       clearInterval(jobPoll);
@@ -1010,6 +1038,17 @@ watch(
     clearTimeout(deleteTimer);
   },
 );
+// IR-373: degraded → ready reload for this node's automatic reads.
+watch(live.hubReady, (ready, was) => {
+  if (!ready || was) return;
+  void load();
+  void loadLlm();
+  void loadClocks();
+  void loadInventory();
+  loadVersions();
+  loadUpdates();
+  loadFindings();
+});
 onUnmounted(() => {
   clearTimeout(deleteTimer);
   // IRI-044: the job-sheet poll is interval-based — stop it with the page.

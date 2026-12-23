@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { fetchNodes, fetchRecipes, installRecipe, fetchRecipeDraft, type RecipeRow } from "../api";
 import { RECIPE_CAVEATS } from "@irori/core";
 import { live } from "../live";
@@ -128,6 +128,7 @@ let jobPoll: ReturnType<typeof setInterval> | undefined;
 let loadSeq = 0;
 
 async function load(): Promise<void> {
+  if (!live.hubReady.value) return;
   const seq = ++loadSeq;
   loading.value = true;
   error.value = null;
@@ -202,6 +203,7 @@ const storeWriteNode = computed(() => storeWriter.value.nodeId);
 const storeWriteNodeInfo = computed(() => nodes.value.find((n) => n.id === storeWriteNode.value) ?? null);
 const writerSeq = { n: 0 };
 function refreshStoreWriter(): void {
+  if (!live.hubReady.value) return;
   const seq = ++writerSeq.n;
   void fetchStoreWriter()
     .then((w) => {
@@ -276,11 +278,14 @@ async function installRecipeCard(r: RecipeRow): Promise<void> {
     recipeBusy.value = null;
   }
 }
-void fetchRecipes().then((r) => { recipes.value = r.recipes; }).catch(() => {});
+function refreshRecipes(): void {
+  if (!live.hubReady.value) return;
+  void fetchRecipes().then((r) => { recipes.value = r.recipes; }).catch(() => {});
+}
 
-onMounted(() => {
-  document.addEventListener("click", onDocClick); // IRI-020: row-menu click-away
-  document.addEventListener("keydown", onDocKeydown); // IR-222: Escape closes the popover/menu
+/** IR-373: mount + degraded → ready reload for every automatic read. */
+function loadModelsData(): void {
+  if (!live.hubReady.value) return;
   void fetchNodes()
     .then((rows) => {
       nodes.value = rows;
@@ -289,10 +294,20 @@ onMounted(() => {
       /* registry unavailable: download modal surfaces "no model-ops node" */
     });
   void live.refreshJobs(); // IR-222: re-seed the jobs rows from the hub
+  refreshRecipes();
   void load();
   void refreshQueue();
   refreshStoreWriter();
+}
+
+onMounted(() => {
+  document.addEventListener("click", onDocClick); // IRI-020: row-menu click-away
+  document.addEventListener("keydown", onDocKeydown); // IR-222: Escape closes the popover/menu
+  loadModelsData();
   writerTimer = setInterval(refreshStoreWriter, 15_000);
+});
+watch(live.hubReady, (ready, was) => {
+  if (ready && !was) loadModelsData();
 });
 
 /** Maintenance verbs for the hygiene popover: kind → label; destructive ones ghosted. */
@@ -546,6 +561,7 @@ function scheduleSucceededClear(entries: DownloadQueueEntry[]): void {
 }
 
 async function refreshQueue(): Promise<void> {
+  if (!live.hubReady.value) return;
   const seq = ++queueSeq.n;
   refreshStoreWriter(); // IRI-174: who may write the store changes with the fleet
   try {
@@ -1251,7 +1267,7 @@ async function openJob(id: string): Promise<void> {
   // one more read before a watched failed push is taken as final.
   let settleReads = 1;
   jobPoll = setInterval(async () => {
-    if (job.value === null) return;
+    if (!live.hubReady.value || job.value === null) return;
     let next = jobSheetNext(job.value.job, watched);
     const j = job.value.job;
     if (next === "stop" && watched && j.kind === "push" && j.status === "failed" && (j.remediation ?? null) === null && settleReads > 0) {

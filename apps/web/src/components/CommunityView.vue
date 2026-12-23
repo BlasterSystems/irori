@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onMounted, ref } from "vue";
 import { fetchCommunity, type CommunityViewData } from "../api";
+import { isHubReady, onHubReady } from "../hub-ready";
 
 /** IRI-083: community intelligence — top topics, latest, releases, health. */
 const data = ref<CommunityViewData | null>(null);
@@ -22,20 +23,23 @@ async function curate(id: string, patch: { hidden?: boolean; pinned?: boolean; s
   if (data.value !== null) data.value.items = data.value.items.filter((i) => !(i.id === id && patch.hidden === true));
 }
 
+function load(): void {
+  if (!isHubReady()) return;
+  void fetchCommunity()
+    .then((d) => {
+      data.value = d;
+      error.value = null;
+    })
+    .catch(() => {
+      error.value = "community feed unavailable (pollers degrade gracefully — a dead source never blocks the panel)";
+    });
+}
+
 onMounted(() => {
-  const load = (): void => {
-    void fetchCommunity()
-      .then((d) => {
-        data.value = d;
-        error.value = null;
-      })
-      .catch(() => {
-        error.value = "community feed unavailable (pollers degrade gracefully — a dead source never blocks the panel)";
-      });
-  };
   load();
   void setInterval(load, 300_000);
 });
+onHubReady(load);
 </script>
 
 <template>

@@ -109,6 +109,35 @@ describe("sse events", () => {
     expect(sseEventSchema.parse({ type: "node-online", serverTimeMs: 1, nodeId: crypto.randomUUID(), agentVersion: "0.1.0" })).toMatchObject({ type: "node-online" });
     expect(sseEventSchema.parse({ type: "heartbeat", serverTimeMs: 1 })).toMatchObject({ type: "heartbeat" });
   });
+
+  it("IR-372: parses hub-status transition frames and rejects invalid phases", () => {
+    expect(
+      sseEventSchema.parse({
+        type: "hub-status",
+        serverTimeMs: 5,
+        ready: false,
+        phase: "retrying",
+        reason: "database-unreachable",
+        attempt: 2,
+        retryInMs: 4_000,
+        version: "0.19.0",
+        tag: "dev-0.19.0-1",
+      }),
+    ).toMatchObject({ type: "hub-status", phase: "retrying", reason: "database-unreachable", attempt: 2 });
+    expect(() =>
+      sseEventSchema.parse({
+        type: "hub-status",
+        serverTimeMs: 5,
+        ready: false,
+        phase: "offline",
+        reason: null,
+        attempt: 0,
+        retryInMs: null,
+        version: "0.19.0",
+        tag: null,
+      }),
+    ).toThrow();
+  });
 });
 
 describe("nodeCreateSchema", () => {

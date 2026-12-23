@@ -16,6 +16,7 @@ import {
   type AuditFilterState,
 } from "../audit-data";
 import { logsSetupHash } from "../logs-data";
+import { isHubReady, onHubReady } from "../hub-ready";
 
 /**
  * IRI-077 Audit: the durable record of who did what to what (audit_log) plus
@@ -56,6 +57,7 @@ function serverFilters(): AuditFilters {
 }
 
 async function load(): Promise<void> {
+  if (!isHubReady()) return;
   const seq = ++loadSeq;
   loading.value = true;
   error.value = null;
@@ -74,6 +76,7 @@ async function load(): Promise<void> {
 }
 
 async function loadMore(): Promise<void> {
+  if (!isHubReady()) return;
   const cursor = page.value?.nextCursor;
   if (cursor === null || cursor === undefined || loadingMore.value) return;
   const seq = ++moreSeq;
@@ -96,6 +99,7 @@ function journalNodeId(): string | null {
 }
 
 async function loadJournal(append = false): Promise<void> {
+  if (!isHubReady()) return;
   const seq = ++journalSeq;
   journalLoading.value = true;
   journalError.value = null;
@@ -140,6 +144,10 @@ function syncHash(): void {
 
 onMounted(() => {
   void load();
+});
+onHubReady(() => {
+  void load();
+  if (journalOpen.value) void loadJournal();
 });
 
 watch(

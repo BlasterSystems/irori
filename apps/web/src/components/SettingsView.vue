@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { auditDomainHash } from "../audit-data";
+import { live } from "../live";
 import { SETTINGS_SECTIONS, settingsHash, type SettingsSection } from "../settings-data";
 import HubAccessSection from "./settings/HubAccessSection.vue";
 import CadenceSection from "./settings/CadenceSection.vue";
@@ -16,6 +17,7 @@ import WebhooksSection from "./settings/WebhooksSection.vue";
  */
 const props = defineProps<{ section: SettingsSection }>();
 const heading = ref<HTMLElement | null>(null);
+const { hubReady } = live;
 
 function focusHeading(): void {
   void nextTick(() => {
@@ -75,11 +77,18 @@ onBeforeUnmount(() => {
       </nav>
 
       <div class="settings-pane">
-        <HubAccessSection v-if="section === 'hub'" />
-        <CadenceSection v-else-if="section === 'cadence'" />
-        <TimezoneSection v-else-if="section === 'timezone'" />
-        <CostsSection v-else-if="section === 'costs'" />
-        <WebhooksSection v-else />
+        <template v-if="hubReady">
+          <HubAccessSection v-if="section === 'hub'" />
+          <CadenceSection v-else-if="section === 'cadence'" />
+          <TimezoneSection v-else-if="section === 'timezone'" />
+          <CostsSection v-else-if="section === 'costs'" />
+          <WebhooksSection v-else />
+        </template>
+        <section v-else class="card" aria-label="Settings unavailable">
+          <div class="card__body">
+            <p class="stat__sub">Hub settings are unavailable until the hub is ready — see the status banner above.</p>
+          </div>
+        </section>
       </div>
     </div>
   </div>

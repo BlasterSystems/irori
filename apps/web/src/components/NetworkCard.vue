@@ -63,6 +63,7 @@ const loadError = ref<string | null>(null);
 let timer: ReturnType<typeof setInterval> | undefined;
 
 async function refresh(): Promise<void> {
+  if (!live.hubReady.value) return;
   try {
     topology.value = await fetchTopology();
     loadError.value = null;
@@ -89,6 +90,7 @@ const testMsg = ref<string | null>(null);
 const pendingGuard = ref<{ link: TopologyLink | null; reasons: string[]; error: string } | null>(null);
 
 async function refreshTests(): Promise<void> {
+  if (!live.hubReady.value) return;
   try {
     const out = await fetchLinkTests();
     tests.value = out.tests;
@@ -140,6 +142,7 @@ const HISTORY_REFRESH_MS = 300_000;
 const history = ref(new Map<string, Array<number | null>>());
 let historyTimer: ReturnType<typeof setInterval> | undefined;
 async function refreshHistory(): Promise<void> {
+  if (!live.hubReady.value) return;
   const links = topology.value?.links ?? [];
   const next = new Map<string, Array<number | null>>();
   await Promise.all(
@@ -207,6 +210,7 @@ async function startLive(): Promise<void> {
   if (!liveOn.value) return;
   clearInterval(renewTimer);
   renewTimer = setInterval(() => {
+    if (!live.hubReady.value) return;
     // Renew only while the page is visible; a hidden tab lets the lease lapse.
     if (typeof document === "undefined" || document.visibilityState !== "hidden") void takeLease();
   }, LIVE_RENEW_MS);
@@ -383,6 +387,14 @@ const healthText = computed(() => {
 });
 
 // ─── cross-highlight (diagram ⇄ table) ───────────────────────────────────────
+// IR-373: degraded → ready reload for the card's three store-backed reads.
+watch(live.hubReady, (ready, was) => {
+  if (!ready || was) return;
+  void refresh();
+  void refreshTests();
+  void refreshHistory();
+  if (liveOn.value) void takeLease();
+});
 const hover = ref<HoverTarget>(null);
 const highlight = computed(() => {
   const h = hover.value;

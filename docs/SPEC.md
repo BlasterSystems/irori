@@ -166,14 +166,19 @@ flowchart LR
   findings GET is the single source), journal rows, and one webhook POST per
   cooldown window per rule. Per-rule webhook URLs are set/cleared from the
   hub settings surface (encrypted at rest; the wire exposes only
-  `hasWebhook`) — IR-241. The Overview carries a global banner for open
-  infra findings: fleet rows (database unavailable with a stale-data note,
-  hub disk naming its measured filesystem with a copyable runbook —
-  `docs/DEPLOYMENT.md`) and node-disk rows with a deep link plus the
-  "Clean up disk — est. +N GB" CTA (read-only: dispatch happens only inside
-  the per-node cleanup drawer); a NAS-origin row (summary marked
-  `NAS share <mount>`) carries no cleanup CTA — local cleanup cannot
-  reclaim a remote mount (IR-242).
+  `hasWebhook`) — IR-241. The Postgres-backed rules, findings, webhook config
+  and `/api/v1/metrics` require a reachable database; a full DB outage is
+  reported store-independently by `GET /readyz`, the `hub-status` SSE frame,
+  and the web shell's global degraded banner (IR-372/IR-373), while the
+  `db_unavailable` rule remains for reachable-DB probe failures; webhook /
+  Prometheus DB-outage reporting is decision-gated. The Overview keeps the
+  `HealthBanner` for reachable-DB infra findings (hub disk naming its
+  measured filesystem with a copyable runbook — `docs/DEPLOYMENT.md`; node
+  disk rows with a deep link plus the "Clean up disk — est. +N GB" CTA,
+  read-only: dispatch happens only inside the per-node cleanup drawer; a
+  NAS-origin row — `NAS share <mount>` — carries no cleanup CTA, IR-242).
+  While degraded the shell banner owns the database-unavailable message and
+  the Overview hides a duplicate `db_unavailable` row.
 
 ### 4.1 Fleet network (IR-273, ADR-0021)
 
@@ -704,7 +709,7 @@ reported in every snapshot; upgrade = re-run install.
 | Power | `POST /api/v1/nodes/:id/shutdown` and `/reboot` (armed two-step), `POST /api/v1/nodes/:id/wake` (WoL), `PUT /api/v1/nodes/:id/clock-cap` (IRI-068) |
 | Health & metrics | `GET /api/v1/health/{rules,findings,thresholds}`, `PUT /api/v1/health/rules/:id`, `GET/PUT /api/v1/settings/metrics`, `GET /api/v1/metrics` (Prometheus, IRI-069) |
 | Efficiency | `GET /api/v1/analytics/efficiency?range=&groupBy=node\|model` (Wh/ktok read-time join, NAS excluded, IRI-073) |
-| Meta | `GET /healthz`, `GET /api/v1/version`, `GET /api/v1/settings`, `PUT /api/v1/settings`, `GET/PUT /api/v1/settings/hf-token` (global HF token, ADR-0009), `GET/PUT /api/v1/settings/cadence-ms` (snapshot cadence, IR-87), `GET/PUT /api/v1/settings/energy-cost` + `/token-cost` (cost settings, IRI-025), `GET/PUT /api/v1/settings/modelctl-pin` (modelctl pin + auto-provisioning, IR-105), WS `/agent-ws` |
+| Meta | `GET /healthz` (liveness, always 200), `GET /readyz` (store-independent readiness 200/503, IR-372), `GET /api/v1/version`, `GET /api/v1/settings`, `PUT /api/v1/settings`, `GET/PUT /api/v1/settings/hf-token` (global HF token, ADR-0009), `GET/PUT /api/v1/settings/cadence-ms` (snapshot cadence, IR-87), `GET/PUT /api/v1/settings/energy-cost` + `/token-cost` (cost settings, IRI-025), `GET/PUT /api/v1/settings/modelctl-pin` (modelctl pin + auto-provisioning, IR-105), WS `/agent-ws` |
 
 ## 14. Deviations & deferred
 

@@ -717,6 +717,34 @@ costs, and alert webhooks (IR-362). The endpoints below are unchanged.
   fallback. ollama and LM Studio publish no cumulative token counters over
   their HTTP APIs — the ledger records no-coverage for them (never a guess).
 
+## Hub readiness & degraded status (IR-372/IR-373)
+
+- `GET /readyz` is **store-independent**: `200 {ready:true, phase:"ready",
+  reason:null, attempt, retryInMs:null, version, tag}` only after boot wiring
+  completed and the DB is reachable; otherwise `503` with the same status
+  shape. Per-phase fields: `starting` (`reason:null`, `attempt:0`,
+  `retryInMs:null`); `no-database` (`reason:"no-database"`, `attempt:0`,
+  `retryInMs:null`); `migrating` (`reason:null`, `attempt` 1-based,
+  `retryInMs:null`); `retrying` (`reason:"database-unreachable"` or
+  `"migration-failed"`, `attempt` 1-based during boot or `0` for a post-boot
+  probe outage, `retryInMs` in ms). Never exposes the connection string,
+  credentials, or driver error text.
+- `GET /healthz` stays liveness-only: always `200 {ok:true, db, version}`.
+- `hub-status` SSE frames carry the same readiness snapshot on every status
+  transition (`{type:"hub-status", serverTimeMs, ready, phase, reason,
+  attempt, retryInMs, version, tag}`); they are ephemeral — excluded from the
+  feed ring and journal like `heartbeat`. A post-boot DB probe (10 s) flips
+  readiness on outage/recovery. Older browsers ignore the unknown frame type.
+- Connectivity-class Postgres failures on store-backed routes (socket codes
+  such as `ECONNREFUSED`/`CONNECT_TIMEOUT`, SQLSTATE class `08`, shutdown
+  `57P0x`, `53300`) answer `503 {error:"database unavailable"}` even after a
+  healthy boot; SQL/schema errors remain `500`.
+- The web shell seeds from `/readyz`, listens for `hub-status`, shows a global
+  degraded banner on every route (and a "Degraded · database unavailable" /
+  "No database configured" shell status instead of "Live"), pauses
+  store-backed pollers/fetches while not ready, and reloads on recovery. A
+  404 `/readyz` marks an older hub as legacy-ready (no false banner).
+
 ## Health rules, findings & metrics (IRI-069)
 
 - `GET /api/v1/health/rules` — the seeded rule set (GPU temp warn/critical,
@@ -747,7 +775,11 @@ costs, and alert webhooks (IR-362). The endpoints below are unchanged.
   hub's own filesystem (`hub_disk_pct` via `HUB_DISK_PATH`, IR-201) and
   database availability (`db_unavailable`, 1 = the same boolean `/healthz`
   reports, IR-202) — a failed gauge resolves to not-measurable and skips the
-  rule.
+  rule. **Limitation (IR-372):** rule evaluation, findings storage, webhook
+  config and `/api/v1/metrics` all require Postgres, so the `db_unavailable`
+  rule cannot evaluate or be read during a full DB outage; that outage is
+  surfaced by `/readyz`, `hub-status` and the web degraded banner instead.
+  Webhook/Prometheus DB-outage reporting remains decision-gated.
 - `GET /api/v1/metrics` — Prometheus text exposition (irori_up, per-node
   gauges, irori_collector_last_success_timestamp_seconds). **404 while
   disabled**; `GET/PUT /api/v1/settings/metrics` flips the flag (audited).

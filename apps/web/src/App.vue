@@ -18,17 +18,19 @@ import TransfersDock from "./components/TransfersDock.vue";
 import PowerDock from "./components/PowerDock.vue";
 import BsIcon from "./components/BsIcon.vue";
 import NodeModal from "./components/NodeModal.vue";
+import HubStatusBanner from "./components/HubStatusBanner.vue";
 import { parseHash, chatsHash, usageHash, type Route } from "./router";
 import { tier } from "./tiers";
 import { loadServerVersion, serverCadenceMs, serverTag, serverVersion } from "./version";
 import { loadCostSettings } from "./cost-settings";
+import { loadThresholds } from "./thresholds";
 import { fetchModelsPage } from "./models";
 import { fetchSetups } from "./serve";
 import { fmtTps, fmtWatts } from "./analytics";
 import { OVERVIEW_RANGES, pickPrimaryPort, snapshotNodeWatts } from "./overview";
 import { overviewRange, setOverviewRange } from "./range";
 
-const { connected } = live;
+const { connected, hubStatus, hubReady } = live;
 
 /** Fleet power now: per reporting node gpu + cpu package + base overhead,
  *  clamped to the GB10 envelope — the same math as the server power analytics
@@ -44,9 +46,15 @@ const fleetWatts = computed<number | null>(() => {
 });
 const wattsText = computed(() => (fleetWatts.value === null ? null : fmtWatts(fleetWatts.value)));
 
-/** Sidebar-foot / mobile-menu status line: connection plus the hub cadence. */
+/** Sidebar-foot / mobile-menu status line: connection, readiness, cadence.
+ *  IR-373: SSE being open is not the same as the store-backed hub being usable. */
 const liveStatusText = computed(() => {
   if (!connected.value) return "Offline";
+  if (!hubReady.value) {
+    return hubStatus.value?.phase === "no-database" || hubStatus.value?.reason === "no-database"
+      ? "No database configured"
+      : "Degraded · database unavailable";
+  }
   return serverCadenceMs.value === null ? "Live" : `Live · ${Math.round(serverCadenceMs.value / 1000)} s`;
 });
 
@@ -64,6 +72,7 @@ function onHashChange(): void {
 const modelsTotal = ref<number | null>(null);
 const setupsTotal = ref<number | null>(null);
 async function refreshNavCounts(): Promise<void> {
+  if (!hubReady.value) return;
   try {
     modelsTotal.value = (await fetchModelsPage(1, "", "recent")).total;
   } catch {
@@ -74,6 +83,13 @@ async function refreshNavCounts(): Promise<void> {
   } catch {
     /* same */
   }
+}
+
+function loadShellData(): void {
+  if (!hubReady.value) return;
+  void refreshNavCounts();
+  void loadCostSettings().catch(() => {});
+  void loadThresholds().catch(() => {});
 }
 
 // IR-128: below the sidebar breakpoint the nav collapses into a hamburger
@@ -105,7 +121,12 @@ watch(
   },
 );
 watch(connected, () => {
-  void refreshNavCounts();
+  if (connected.value && hubReady.value) void refreshNavCounts();
+});
+// IR-373: when degraded → ready, refresh shell totals/settings/thresholds
+// without waiting for navigation or a reload (route views watch hubReady too).
+watch(hubReady, (ready, was) => {
+  if (ready && !was) loadShellData();
 });
 watch(tier, () => closeNav());
 
@@ -211,8 +232,7 @@ onMounted(() => {
   document.addEventListener("keydown", onDocKeydown);
   void live.init().catch(() => {});
   void loadServerVersion().catch(() => {});
-  void loadCostSettings().catch(() => {});
-  void refreshNavCounts();
+  loadShellData();
 });
 onUnmounted(() => {
   window.removeEventListener("hashchange", onHashChange);
@@ -334,6 +354,7 @@ onUnmounted(() => {
       </header>
 
       <main class="content">
+        <HubStatusBanner :status="hubStatus" />
         <ModelsView v-if="route.view === 'models'" />
         <ServeView v-else-if="route.view === 'serve'" :route="route" />
         <CommunityView v-else-if="route.view === 'community'" />

@@ -1,7 +1,26 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { HealthFinding, NodeInfo } from "@irori/core";
+import type { HealthFinding, HubStatus, NodeInfo } from "@irori/core";
 import { createLiveStore } from "../src/live";
 import { feedLines } from "../src/overview";
+
+const READY_STATUS: HubStatus = {
+  ready: true,
+  phase: "ready",
+  reason: null,
+  attempt: 1,
+  retryInMs: null,
+  version: "test",
+  tag: null,
+};
+const DEGRADED_STATUS: HubStatus = {
+  ready: false,
+  phase: "retrying",
+  reason: "database-unreachable",
+  attempt: 2,
+  retryInMs: 4_000,
+  version: "test",
+  tag: null,
+};
 
 function nodeFixture(overrides: Partial<NodeInfo> = {}): NodeInfo {
   return {
@@ -90,7 +109,9 @@ async function startedStore(nodes: NodeInfo[]) {
   const fetchNodesFn = vi.fn(async () => nodes);
   const store = createLiveStore({
     fetchNodesFn,
+    fetchHealthFindingsFn: async () => [],
     fetchRecentJobsFn: async () => [],
+    fetchHubStatusFn: async () => READY_STATUS,
     EventSourceCtor: MockEventSource as unknown as typeof EventSource,
   });
   await store.init();
@@ -128,6 +149,7 @@ describe("health findings (IR-203)", () => {
       fetchNodesFn: async () => [],
       fetchRecentJobsFn: async () => [],
       fetchHealthFindingsFn,
+      fetchHubStatusFn: async () => READY_STATUS,
       EventSourceCtor: MockEventSource as unknown as typeof EventSource,
     });
     await store.init();
@@ -161,6 +183,7 @@ describe("health findings (IR-203)", () => {
       fetchNodesFn: async () => [],
       fetchRecentJobsFn: async () => [],
       fetchHealthFindingsFn,
+      fetchHubStatusFn: async () => READY_STATUS,
       EventSourceCtor: MockEventSource as unknown as typeof EventSource,
     });
     await store.init();
@@ -261,19 +284,22 @@ describe("createLiveStore", () => {
     store.stop();
   });
 
-  it("sorts by sortOrder then name, and re-fetches on SSE open", async () => {
+  it("sorts by sortOrder then name, and re-fetches on SSE reconnect", async () => {
     const b = nodeFixture({ id: "00000000-0000-4000-8000-000000000002", name: "b", sortOrder: 1 });
     const a = nodeFixture({ id: "00000000-0000-4000-8000-000000000003", name: "a", sortOrder: 1 });
     const { store, es, fetchNodesFn } = await startedStore([b, a]);
     expect(store.sortedNodes.value.map((n) => n.name)).toEqual(["a", "b"]);
 
     const calls = fetchNodesFn.mock.calls.length;
-    es.open();
-    await vi.waitFor(() => expect(fetchNodesFn.mock.calls.length).toBe(calls + 1));
+    es.open(); // first open follows the boot seed; no duplicate fetch
+    for (let i = 0; i < 5; i++) await Promise.resolve();
+    expect(fetchNodesFn.mock.calls.length).toBe(calls);
     expect(store.connected.value).toBe(true);
 
     es.error();
     expect(store.connected.value).toBe(false);
+    es.open(); // reconnect reconciles frames missed while disconnected
+    await vi.waitFor(() => expect(fetchNodesFn.mock.calls.length).toBe(calls + 1));
     store.stop();
   });
 
@@ -387,6 +413,242 @@ describe("createLiveStore", () => {
     const entry = store.getLlmLive(nodeFixture().id);
     expect(entry?.ports[0]).toMatchObject({ port: 8081, inFlight: 2, decodeTpsTotal: 118.9, prefillTps: 8360 });
     expect(entry?.updatedAt).toBe(new Date(1_760_000_000_000).toISOString());
+    store.stop();
+  });
+
+  it("seeds a 503 /readyz as degraded and skips store-backed fetches until hub-status is ready (IR-372/373)", async () => {
+    const fetchNodesFn = vi.fn(async () => [nodeFixture()]);
+    const fetchHealthFindingsFn = vi.fn(async () => [findingFixture]);
+    const fetchRecentJobsFn = vi.fn(async () => []);
+    const fetchHubStatusFn = vi.fn(async () => DEGRADED_STATUS);
+    const store = createLiveStore({
+      fetchNodesFn,
+      fetchHealthFindingsFn,
+      fetchRecentJobsFn,
+      fetchHubStatusFn,
+      fetchEventsRecentFn: async () => [],
+      EventSourceCtor: MockEventSource as unknown as typeof EventSource,
+    });
+    await store.init();
+    expect(store.hubStatus.value).toEqual(DEGRADED_STATUS);
+    expect(store.hubReady.value).toBe(false);
+    expect(fetchNodesFn).not.toHaveBeenCalled();
+    expect(fetchHealthFindingsFn).not.toHaveBeenCalled();
+    expect(fetchRecentJobsFn).not.toHaveBeenCalled();
+
+    const es = MockEventSource.instances.at(-1)!;
+    es.emit(JSON.stringify({ type: "hub-status", serverTimeMs: 10, ...READY_STATUS }));
+    expect(store.hubStatus.value).toEqual(READY_STATUS);
+    expect(store.hubReady.value).toBe(true);
+    await vi.waitFor(() => expect(fetchNodesFn).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(fetchHealthFindingsFn).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(fetchRecentJobsFn).toHaveBeenCalledTimes(1));
+    // hub-status is a status frame, never a feed-ring event.
+    expect(store.events.value.some((e) => e.type === "hub-status")).toBe(false);
+    store.stop();
+  });
+
+  it("blocks store refreshes again on a post-boot outage and re-seeds on recovery (IR-373)", async () => {
+    const fetchNodesFn = vi.fn(async () => [nodeFixture()]);
+    const fetchHealthFindingsFn = vi.fn(async () => []);
+    const fetchRecentJobsFn = vi.fn(async () => []);
+    const store = createLiveStore({
+      fetchNodesFn,
+      fetchHealthFindingsFn,
+      fetchRecentJobsFn,
+      fetchHubStatusFn: async () => READY_STATUS,
+      fetchEventsRecentFn: async () => [],
+      EventSourceCtor: MockEventSource as unknown as typeof EventSource,
+    });
+    await store.init();
+    expect(store.hubReady.value).toBe(true);
+    const nodeCalls = fetchNodesFn.mock.calls.length;
+    const findingCalls = fetchHealthFindingsFn.mock.calls.length;
+    const es = MockEventSource.instances.at(-1)!;
+
+    es.emit(JSON.stringify({ type: "hub-status", serverTimeMs: 20, ...DEGRADED_STATUS }));
+    expect(store.hubReady.value).toBe(false);
+    await store.refreshNodes();
+    await store.refreshFindings();
+    expect(fetchNodesFn).toHaveBeenCalledTimes(nodeCalls);
+    expect(fetchHealthFindingsFn).toHaveBeenCalledTimes(findingCalls);
+
+    es.emit(JSON.stringify({ type: "hub-status", serverTimeMs: 30, ...READY_STATUS }));
+    expect(store.hubReady.value).toBe(true);
+    await vi.waitFor(() => expect(fetchNodesFn).toHaveBeenCalledTimes(nodeCalls + 1));
+    await vi.waitFor(() => expect(fetchHealthFindingsFn).toHaveBeenCalledTimes(findingCalls + 1));
+    store.stop();
+  });
+
+  it("treats /readyz 404 as a legacy hub (ready, no false degraded state) (IR-372/373)", async () => {
+    const fetchNodesFn = vi.fn(async () => [nodeFixture()]);
+    const fetchHealthFindingsFn = vi.fn(async () => []);
+    const store = createLiveStore({
+      fetchNodesFn,
+      fetchHealthFindingsFn,
+      fetchRecentJobsFn: async () => [],
+      fetchHubStatusFn: async () => null,
+      fetchEventsRecentFn: async () => [],
+      EventSourceCtor: MockEventSource as unknown as typeof EventSource,
+    });
+    await store.init();
+    expect(store.hubStatus.value).toBeNull();
+    expect(store.hubReady.value).toBe(true);
+    expect(fetchNodesFn).toHaveBeenCalledTimes(1);
+    expect(fetchHealthFindingsFn).toHaveBeenCalledTimes(1);
+    store.stop();
+  });
+
+  it("re-fetches /readyz on every SSE open and loads store data once ready (IR-373)", async () => {
+    let current: HubStatus = DEGRADED_STATUS;
+    const fetchNodesFn = vi.fn(async () => [nodeFixture()]);
+    const fetchHealthFindingsFn = vi.fn(async () => []);
+    const fetchHubStatusFn = vi.fn(async () => current);
+    const store = createLiveStore({
+      fetchNodesFn,
+      fetchHealthFindingsFn,
+      fetchRecentJobsFn: async () => [],
+      fetchHubStatusFn,
+      fetchEventsRecentFn: async () => [],
+      EventSourceCtor: MockEventSource as unknown as typeof EventSource,
+    });
+    await store.init();
+    expect(store.hubReady.value).toBe(false);
+    const es = MockEventSource.instances.at(-1)!;
+    es.open(); // first SSE open re-probes (still degraded)
+    await vi.waitFor(() => expect(fetchHubStatusFn).toHaveBeenCalledTimes(2));
+    expect(fetchNodesFn).not.toHaveBeenCalled();
+
+    current = READY_STATUS;
+    es.open(); // reconnect re-fetches /readyz and reloads store data
+    await vi.waitFor(() => expect(store.hubReady.value).toBe(true));
+    await vi.waitFor(() => expect(fetchNodesFn).toHaveBeenCalledTimes(1));
+    expect(fetchHubStatusFn).toHaveBeenCalledTimes(3); // boot + first open + reconnect
+    expect(fetchHealthFindingsFn).toHaveBeenCalledTimes(1);
+    store.stop();
+  });
+
+  it("re-probes on first SSE open so a transition before subscribe is not lost (IR-373)", async () => {
+    let current: HubStatus = DEGRADED_STATUS;
+    const fetchNodesFn = vi.fn(async () => [nodeFixture()]);
+    const fetchHealthFindingsFn = vi.fn(async () => []);
+    const fetchRecentJobsFn = vi.fn(async () => []);
+    const fetchHubStatusFn = vi.fn(async () => current);
+    const store = createLiveStore({
+      fetchNodesFn,
+      fetchHealthFindingsFn,
+      fetchRecentJobsFn,
+      fetchHubStatusFn,
+      fetchEventsRecentFn: async () => [],
+      EventSourceCtor: MockEventSource as unknown as typeof EventSource,
+    });
+    await store.init();
+    expect(store.hubReady.value).toBe(false);
+
+    // Boot wiring finishes after the boot /readyz snapshot but before the SSE
+    // handshake; the ready transition frame is not replayed.
+    current = READY_STATUS;
+    const es = MockEventSource.instances.at(-1)!;
+    es.open();
+    await vi.waitFor(() => expect(store.hubReady.value).toBe(true));
+    await vi.waitFor(() => expect(fetchNodesFn).toHaveBeenCalledTimes(1));
+    expect(fetchHealthFindingsFn).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(fetchRecentJobsFn).toHaveBeenCalledTimes(1));
+    store.stop();
+  });
+
+  it("ignores a stale /readyz response that resolves after a newer hub-status frame (IR-373)", async () => {
+    let resolveProbe: ((status: HubStatus) => void) | undefined;
+    const fetchNodesFn = vi.fn(async () => [nodeFixture()]);
+    const fetchHealthFindingsFn = vi.fn(async () => []);
+    const fetchRecentJobsFn = vi.fn(async () => []);
+    const fetchHubStatusFn = vi
+      .fn()
+      .mockResolvedValueOnce(DEGRADED_STATUS)
+      .mockImplementationOnce(() => new Promise<HubStatus>((resolve) => { resolveProbe = resolve; }));
+    const store = createLiveStore({
+      fetchNodesFn,
+      fetchHealthFindingsFn,
+      fetchRecentJobsFn,
+      fetchHubStatusFn,
+      fetchEventsRecentFn: async () => [],
+      EventSourceCtor: MockEventSource as unknown as typeof EventSource,
+    });
+    await store.init();
+    const es = MockEventSource.instances.at(-1)!;
+    es.open();
+    await vi.waitFor(() => expect(fetchHubStatusFn).toHaveBeenCalledTimes(2));
+    es.emit(JSON.stringify({ type: "hub-status", serverTimeMs: 10, ...READY_STATUS }));
+    expect(store.hubReady.value).toBe(true);
+    await vi.waitFor(() => expect(fetchNodesFn).toHaveBeenCalledTimes(1));
+
+    resolveProbe!(DEGRADED_STATUS);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(store.hubReady.value).toBe(true);
+    expect(fetchNodesFn).toHaveBeenCalledTimes(1);
+    store.stop();
+  });
+
+  it("retries a failed boot store seed on the first SSE open (IR-373)", async () => {
+    let failNodes = true;
+    const fetchNodesFn = vi.fn(async () => {
+      if (failNodes) {
+        failNodes = false;
+        throw new Error("transient node fetch failure");
+      }
+      return [nodeFixture()];
+    });
+    const fetchHealthFindingsFn = vi.fn(async () => []);
+    const fetchRecentJobsFn = vi.fn(async () => []);
+    const fetchHubStatusFn = vi.fn(async () => READY_STATUS);
+    const store = createLiveStore({
+      fetchNodesFn,
+      fetchHealthFindingsFn,
+      fetchRecentJobsFn,
+      fetchHubStatusFn,
+      fetchEventsRecentFn: async () => [],
+      EventSourceCtor: MockEventSource as unknown as typeof EventSource,
+    });
+    await store.init();
+    expect(store.hubReady.value).toBe(true);
+    expect(fetchNodesFn).toHaveBeenCalledTimes(1);
+    expect(store.nodes.size).toBe(0);
+
+    const es = MockEventSource.instances.at(-1)!;
+    es.open();
+    await vi.waitFor(() => expect(fetchNodesFn).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(store.nodes.size).toBe(1));
+    expect(fetchHealthFindingsFn).toHaveBeenCalledTimes(2);
+    expect(fetchRecentJobsFn).toHaveBeenCalledTimes(2);
+    store.stop();
+  });
+
+  it("does not double-fetch store data on the first SSE open when already ready (IR-373)", async () => {
+    const fetchNodesFn = vi.fn(async () => [nodeFixture()]);
+    const fetchHealthFindingsFn = vi.fn(async () => []);
+    const fetchRecentJobsFn = vi.fn(async () => []);
+    const fetchHubStatusFn = vi.fn(async () => READY_STATUS);
+    const store = createLiveStore({
+      fetchNodesFn,
+      fetchHealthFindingsFn,
+      fetchRecentJobsFn,
+      fetchHubStatusFn,
+      fetchEventsRecentFn: async () => [],
+      EventSourceCtor: MockEventSource as unknown as typeof EventSource,
+    });
+    await store.init();
+    expect(fetchNodesFn).toHaveBeenCalledTimes(1);
+    expect(fetchHealthFindingsFn).toHaveBeenCalledTimes(1);
+    expect(fetchRecentJobsFn).toHaveBeenCalledTimes(1);
+    const es = MockEventSource.instances.at(-1)!;
+    es.open();
+    await vi.waitFor(() => expect(fetchHubStatusFn).toHaveBeenCalledTimes(2));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(fetchNodesFn).toHaveBeenCalledTimes(1);
+    expect(fetchHealthFindingsFn).toHaveBeenCalledTimes(1);
+    expect(fetchRecentJobsFn).toHaveBeenCalledTimes(1);
     store.stop();
   });
 

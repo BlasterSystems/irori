@@ -48,6 +48,7 @@ vi.mock("../src/models", async (importOriginal) => {
 };
 });
 vi.mock("../src/scrim", () => ({ vScrimClose: {} }));
+vi.mock("../src/live", async () => ({ live: (await import("./live-mock")).liveMock }));
 vi.mock("../src/api", () => ({
   fetchCleanup: vi.fn(async () => ({ latestAudit: null, history: [], prevention: { weeklySafePass: false, logRotationApplied: false } })),
   setWeeklySafePass: vi.fn(async () => ({ weeklySafePass: true, logRotationApplied: true })),

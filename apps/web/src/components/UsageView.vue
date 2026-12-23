@@ -90,6 +90,7 @@ const clientsBusy = ref(false);
 const clientsError = ref<string | null>(null);
 
 async function loadClients(): Promise<void> {
+  if (!live.hubReady.value) return;
   try {
     clients.value = (await fetchUsageClients()).clients;
     clientsError.value = null;
@@ -161,6 +162,7 @@ function syncHash(): void {
 }
 
 async function load(): Promise<void> {
+  if (!live.hubReady.value) return;
   const seq = ++loadSeq;
   loading.value = true;
   error.value = null;
@@ -239,6 +241,11 @@ watch([tab, range, errorOnly, statusFilter, projectFilter, agentTypeFilter], () 
   void load();
 });
 watch(page, () => void load());
+watch(live.hubReady, (ready, was) => {
+  if (!ready || was) return;
+  void loadClients();
+  void load();
+});
 
 /** Live: merge SSE-captured requests into the visible page (newest first). */
 const REQUESTS_MERGE_CAP = 200;

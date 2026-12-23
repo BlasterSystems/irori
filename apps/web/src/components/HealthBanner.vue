@@ -5,6 +5,7 @@ import { fetchCleanup } from "../api";
 import { fmtBytes } from "../analytics";
 import { nodeHash } from "../router";
 import { copyToClipboard } from "../clipboard";
+import { live } from "../live";
 import CleanupDrawer from "./CleanupDrawer.vue";
 
 /**
@@ -71,6 +72,7 @@ async function copyHubRunbook(): Promise<void> {
  *  without a reload. */
 const reclaim = ref<Map<string, number>>(new Map());
 async function refreshReclaim(): Promise<void> {
+  if (!live.hubReady.value) return;
   for (const row of nodeDiskFindings.value) {
     // IR-242: a NAS-sourced finding gets no cleanup CTA — don't fetch a
     // reclaim est. that local cleanup can never reclaim.
@@ -95,6 +97,9 @@ watch(
   },
   { immediate: true },
 );
+watch(live.hubReady, (ready, was) => {
+  if (ready && !was) void refreshReclaim();
+});
 
 /** The reuseable per-node drawer; dispatch happens INSIDE it (typed
  *  confirms), never from the banner. */
