@@ -6,6 +6,12 @@ All notable changes to Irori are recorded here. Format follows
 
 ## [Unreleased]
 
+## [0.19.3] — 2026-12-23
+
+### Changed
+
+- **Bump `@opentelemetry/resources` from 3.0.0 to 3.1.2**.
+
 ## [0.19.2] — 2026-12-23
 
 ### Changed
